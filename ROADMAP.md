@@ -1,27 +1,27 @@
 # rustmgr Roadmap
 
 ## Phase 0 — Core Foundation & Architecture
-- [ ] Cargo workspace (`crates/sys-core` with zero GUI dependencies)
-- [ ] Structured error handling and RAII Win32/NTAPI handle wrappers
-- [ ] Lock-free immutable snapshot polling architecture (`ArcSwap<SystemSnapshot>`) with pause/resume and repaint callback hook
-- [ ] Single-instance enforcement (Named Mutex + Named Pipe IPC forwarding)
-- [ ] Safe Failover hooks (panic crash log + GPU-init failure fallback to native `taskmgr.exe`)
+- [x] Cargo workspace (`crates/sys-core` with zero GUI dependencies)
+- [x] Structured error handling and RAII Win32/NTAPI handle wrappers
+- [x] Lock-free immutable snapshot polling architecture (`ArcSwap<SystemSnapshot>`) with pause/resume and repaint callback hook
+- [x] Single-instance enforcement (Named Mutex + Named Pipe IPC forwarding)
+- [x] Safe Failover hooks (panic crash log + GPU-init failure fallback to native `taskmgr.exe`)
 
 ## Phase 1 — Process Engine (Backend)
-- [ ] Single-syscall process enumeration via `NtQuerySystemInformation(SystemProcessInformation)`
-- [ ] Per-process CPU%, Private/Working Set/Commit RAM, Disk I/O rates, Suspended & Efficiency Mode status
-- [ ] Asynchronous metadata cache (executable path, file description/company/version, extracted RGBA icon)
-- [ ] Flat, Grouped (Apps / Background / Windows), and creation-time-safe PPID Tree views
-- [ ] High-speed fuzzy search (`nucleo-matcher`)
-- [ ] Process actions: Kill, Kill Process Tree, Suspend/Resume, Priority, Affinity, Efficiency Mode (EcoQoS), Open File Location
+- [x] Single-syscall process enumeration via `NtQuerySystemInformation(SystemProcessInformation)`
+- [x] Per-process CPU%, Private/Working Set/Commit RAM, Disk I/O rates, Suspended & Efficiency Mode status
+- [x] Asynchronous metadata cache (executable path, file description/company/version, extracted RGBA icon)
+- [x] Flat, Grouped (Apps / Background / Windows), and creation-time-safe PPID Tree views
+- [x] High-speed fuzzy search (`nucleo-matcher`)
+- [x] Process actions: Kill, Kill Process Tree, Suspend/Resume, Priority, Affinity, Efficiency Mode (EcoQoS), Open File Location
 
 ## Phase 2 — Performance Telemetry & History (Backend)
-- [ ] 60-second generic `RingBuffer<T>` history
-- [ ] System & per-core CPU telemetry (`SystemProcessorPerformanceInformation`) + topology/CPU info
-- [ ] RAM telemetry (In Use, Available, Commit, Cached, Paged/Non-Paged Pool)
-- [ ] Disk I/O (locale-independent `PdhAddEnglishCounterW`) + volume capacities
-- [ ] Network adapter throughput (`GetIfTable2` 64-bit counters + adapter addresses)
-- [ ] GPU adapters, Dedicated/Shared VRAM (DXGI `IDXGIAdapter3`) & 3D/Video/Copy engine utilization (PDH)
+- [x] 60-second generic `RingBuffer<T>` history
+- [x] System & per-core CPU telemetry (`SystemProcessorPerformanceInformation`) + topology/CPU info
+- [x] RAM telemetry (In Use, Available, Commit, Cached, Paged/Non-Paged Pool)
+- [x] Disk I/O (locale-independent `PdhAddEnglishCounterW`) + volume capacities
+- [x] Network adapter throughput (`GetIfTable2` 64-bit counters + adapter addresses)
+- [x] GPU adapters, Dedicated/Shared VRAM (DXGI `IDXGIAdapter3`) & 3D/Video/Copy engine utilization (PDH)
 
 ## Phase 3 — Deep Process Inspector (Process Hacker Capabilities)
 - [ ] PEB reader (64-bit & WoW64 32-bit): command line, working directory, environment variables
@@ -41,4 +41,6 @@
 - [ ] Windows Services enumeration (SCM) & Start / Stop / Restart / Start-Type control
 
 ## Phase 6 — UI Frontend (`crates/app`)
-- [ ] Decide UI engine, visual design, layout, and feature surface with the user before implementation begins
+- [x] GPUI desktop application (`rustmgr.exe`) wired to Phases 0–2 (`Processes` & `Performance`)
+- [x] Multi-theme system: Liquid Glass (Acrylic), Strict UI (Antigravity), and Windows Task Manager+ in both Dark and Light modes
+- [ ] Wire Phases 3–5 views (Deep Process Inspector, IFEO / Escape Hatch settings, Startup & Services tabs) once backends are implemented

@@ -1,0 +1,27 @@
+[package]
+name = "rustmgr"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "GPUI desktop frontend for rustmgr — fast, themed Windows Task Manager replacement"
+
+[[bin]]
+name = "rustmgr"
+path = "src/main.rs"
+
+[dependencies]
+flume.workspace = true
+gpui.workspace = true
+image.workspace = true
+rustc-hash.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+smallvec.workspace = true
+sys-core = { path = "../sys-core" }
+tracing.workspace = true
+unicode-segmentation.workspace = true
+
+[lints]
+workspace = true

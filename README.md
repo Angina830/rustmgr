@@ -19,21 +19,23 @@ A fast, zero-freeze Rust replacement for the Windows 11 Task Manager, combining 
 ```text
 rustmgr/
 ├── Cargo.toml            # Cargo workspace manifest
+├── rust-toolchain.toml   # Pinned stable-x86_64-pc-windows-msvc toolchain
 ├── ROADMAP.md            # Development phases and progress
 └── crates/
     ├── sys-core/         # Zero-GUI Windows telemetry, process control, deep inspector, IFEO & escape hatch
     ├── service/          # (Phase 4) Optional Windows helper service for seamless unprivileged IFEO toggle
-    └── app/              # (Upcoming) GUI frontend — engine & design to be finalized next
+    └── app/              # GPUI desktop frontend (Liquid Glass, Strict UI, Task Manager+ in Dark & Light modes)
 ```
 
-## Building & Testing
+## Building & Running
 
-Requires Rust (1.85+) on Windows (`x86_64-pc-windows-msvc` or `x86_64-pc-windows-gnu`).
+Requires Rust (1.95+) on Windows (`x86_64-pc-windows-msvc`, automatically selected via `rust-toolchain.toml`).
 
 ```powershell
+cargo run --release
 cargo build --workspace
 cargo test --workspace
-cargo clippy --workspace --all-targets
+cargo clippy --workspace --all-targets -- -D warnings
 ```
 
 ## License
