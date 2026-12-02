@@ -1,0 +1,20 @@
+# Rust / Cargo
+/target
+**/*.rs.bk
+*.pdb
+
+# IDEs & Editors
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# OS & Windows artifacts
+Thumbs.db
+Desktop.ini
+*.log
+*.dmp
+
+# Local test/debug artifacts
+/graphify-out/
