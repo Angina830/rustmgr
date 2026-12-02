@@ -9,7 +9,10 @@ use std::time::{Duration, SystemTime};
 use serde::{Deserialize, Serialize};
 
 use crate::process::ProcessInfo;
-use crate::telemetry::RingBuffer;
+use crate::telemetry::{
+    CpuTelemetry, DiskTelemetry, GpuTelemetry, MemoryTelemetry, NetworkTelemetry,
+    PerformanceHistory,
+};
 
 /// Immutable system-wide snapshot published atomically on each polling tick.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -22,10 +25,18 @@ pub struct SystemSnapshot {
     pub collection_duration: Duration,
     /// Full process list collected via `NtQuerySystemInformation(SystemProcessInformation)`.
     pub processes: Vec<ProcessInfo>,
-    /// Rolling total CPU utilization history (0.0..=100.0) for quick sparklines.
-    pub cpu_history: RingBuffer<f32>,
-    /// Rolling RAM utilization percentage history (0.0..=100.0).
-    pub memory_history: RingBuffer<f32>,
+    /// System-wide and per-core CPU metrics.
+    pub cpu: CpuTelemetry,
+    /// Physical, commit, cached, and kernel pool memory metrics.
+    pub memory: MemoryTelemetry,
+    /// Physical disk PDH activity/throughput and logical volume capacities.
+    pub disk: DiskTelemetry,
+    /// Per-interface and total network throughput.
+    pub network: NetworkTelemetry,
+    /// DXGI VRAM + PDH 3D/Copy/Video/Compute GPU metrics.
+    pub gpu: GpuTelemetry,
+    /// Rolling 60-sample history buffers for graphs and sparklines.
+    pub history: PerformanceHistory,
 }
 
 impl SystemSnapshot {
@@ -37,8 +48,12 @@ impl SystemSnapshot {
             captured_at: SystemTime::now(),
             collection_duration: Duration::ZERO,
             processes: Vec::new(),
-            cpu_history: RingBuffer::default_history(),
-            memory_history: RingBuffer::default_history(),
+            cpu: CpuTelemetry::default(),
+            memory: MemoryTelemetry::default(),
+            disk: DiskTelemetry::default(),
+            network: NetworkTelemetry::default(),
+            gpu: GpuTelemetry::default(),
+            history: PerformanceHistory::default(),
         }
     }
 
