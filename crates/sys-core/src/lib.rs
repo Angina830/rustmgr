@@ -1,15 +1,20 @@
 //! `sys-core` — Zero-GUI Windows telemetry, process management, deep inspection,
 //! and IFEO / native Task Manager escape hatch engine for `rustmgr`.
 
+pub mod error;
+pub mod failover;
+pub mod poller;
+pub mod process;
+pub mod single_instance;
+pub mod snapshot;
+pub mod telemetry;
+pub mod win32;
+
 /// Crate version string.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn version_is_populated() {
-        assert!(!VERSION.is_empty());
-    }
-}
+pub use error::{Result, SysError};
+pub use poller::{PollerConfig, SnapshotProducer, TelemetryPoller};
+pub use single_instance::{IpcCommand, SingleInstanceGuard, SingleInstanceOutcome};
+pub use snapshot::SystemSnapshot;
+pub use telemetry::RingBuffer;
