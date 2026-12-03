@@ -9,12 +9,11 @@ use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_MORE_DATA,
 use windows_sys::Win32::System::Services::{
     ControlService, ENUM_SERVICE_STATUS_PROCESSW, EnumServicesStatusExW, OpenSCManagerW,
     OpenServiceW, QUERY_SERVICE_CONFIGW, QueryServiceConfigW, QueryServiceStatusEx,
-    SC_ENUM_PROCESS_INFO, SC_MANAGER_ENUMERATE_SERVICE, SC_STATUS_PROCESS_INFO,
-    SERVICE_AUTO_START, SERVICE_BOOT_START, SERVICE_CONTROL_STOP, SERVICE_DEMAND_START,
-    SERVICE_DISABLED, SERVICE_PAUSED, SERVICE_QUERY_CONFIG, SERVICE_QUERY_STATUS, SERVICE_RUNNING,
-    SERVICE_START, SERVICE_START_PENDING, SERVICE_STATE_ALL, SERVICE_STATUS,
-    SERVICE_STATUS_PROCESS, SERVICE_STOP, SERVICE_STOP_PENDING, SERVICE_STOPPED,
-    SERVICE_SYSTEM_START, SERVICE_WIN32, StartServiceW,
+    SC_ENUM_PROCESS_INFO, SC_MANAGER_ENUMERATE_SERVICE, SC_STATUS_PROCESS_INFO, SERVICE_AUTO_START,
+    SERVICE_BOOT_START, SERVICE_CONTROL_STOP, SERVICE_DEMAND_START, SERVICE_DISABLED,
+    SERVICE_PAUSED, SERVICE_QUERY_CONFIG, SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START,
+    SERVICE_START_PENDING, SERVICE_STATE_ALL, SERVICE_STATUS, SERVICE_STATUS_PROCESS, SERVICE_STOP,
+    SERVICE_STOP_PENDING, SERVICE_STOPPED, SERVICE_SYSTEM_START, SERVICE_WIN32, StartServiceW,
 };
 
 use crate::error::{Result, SysError};
@@ -172,8 +171,13 @@ pub fn stop_service(service_name: &str) -> Result<()> {
 
     let wide = to_wide_null(service_name);
     // SAFETY: Standard SCM open with `SERVICE_STOP | SERVICE_QUERY_STATUS`.
-    let raw_svc =
-        unsafe { OpenServiceW(scm.raw(), wide.as_ptr(), SERVICE_STOP | SERVICE_QUERY_STATUS) };
+    let raw_svc = unsafe {
+        OpenServiceW(
+            scm.raw(),
+            wide.as_ptr(),
+            SERVICE_STOP | SERVICE_QUERY_STATUS,
+        )
+    };
     let svc = OwnedServiceHandle::new(raw_svc).ok_or_else(|| {
         SysError::last_win32(format!("OpenServiceW('{service_name}', SERVICE_STOP)"))
     })?;
@@ -203,9 +207,8 @@ pub fn restart_service(service_name: &str) -> Result<()> {
             SERVICE_STOP | SERVICE_START | SERVICE_QUERY_STATUS,
         )
     };
-    let svc = OwnedServiceHandle::new(raw_svc).ok_or_else(|| {
-        SysError::last_win32(format!("OpenServiceW('{service_name}', RESTART)"))
-    })?;
+    let svc = OwnedServiceHandle::new(raw_svc)
+        .ok_or_else(|| SysError::last_win32(format!("OpenServiceW('{service_name}', RESTART)")))?;
 
     let mut status: SERVICE_STATUS = unsafe { std::mem::zeroed() };
     let _ = unsafe { ControlService(svc.raw(), SERVICE_CONTROL_STOP, &mut status) };

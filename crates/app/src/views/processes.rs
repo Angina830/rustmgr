@@ -28,8 +28,8 @@ use gpui_component::{
     Disableable as _, Icon, IconName, Side, Sizable as _, WindowExt as _, h_flex, v_flex,
 };
 use sys_core::process::{
-    ProcessInfo, ProcessPriority, ProcessSortColumn, ProcessStatus, SearchMatchField, SortDirection,
-    is_windows_explorer,
+    ProcessInfo, ProcessPriority, ProcessSortColumn, ProcessStatus, SearchMatchField,
+    SortDirection, is_windows_explorer,
 };
 
 use crate::app::{AffinityEditorState, ResizableColumn, RunTaskDialogState, RustMgrApp};
@@ -39,9 +39,7 @@ use crate::format::{
     ALL_PRIORITIES, format_bytes, format_count, format_memory_compact, format_percent,
     format_percent_int, format_rate, heat_ratio,
 };
-use crate::i18n::{
-    Language, category_label_i18n, priority_label_i18n, status_label_i18n, tr,
-};
+use crate::i18n::{Language, category_label_i18n, priority_label_i18n, status_label_i18n, tr};
 use crate::process_model::{
     ProcessDisplayRow, ProcessViewMode, UiSortColumn, project_less_details_apps,
 };
@@ -263,7 +261,13 @@ fn render_less_details_view(
                         gpui::transparent_black()
                     })
                     .cursor_pointer()
-                    .hover(|st| if is_selected { st } else { st.bg(p.row_hover_bg) })
+                    .hover(|st| {
+                        if is_selected {
+                            st
+                        } else {
+                            st.bg(p.row_hover_bg)
+                        }
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.select_process_row(Some(key), Some(pid), None, None, cx);
                     }))
@@ -462,9 +466,10 @@ fn render_toolbar(
             }
         })
         .icon(Icon::new(AppIcon::FolderTree))
-        .when(layout_mode != ToolbarLayoutMode::TwoRowCompactGroup, |btn| {
-            btn.label(s.group_by_type)
-        })
+        .when(
+            layout_mode != ToolbarLayoutMode::TwoRowCompactGroup,
+            |btn| btn.label(s.group_by_type),
+        )
         .tooltip(s.group_by_type_tip)
         .on_click(cx.listener(|this, _, _, cx| {
             this.toggle_toolbar_group_by_type(cx);
@@ -494,11 +499,7 @@ fn render_toolbar(
         .whitespace_nowrap()
         .font_features(tabular_font_features())
         .text_size(px(12.0))
-        .text_color(if is_searching {
-            p.accent
-        } else {
-            p.text_muted
-        })
+        .text_color(if is_searching { p.accent } else { p.text_muted })
         .child(count_text);
 
     let actions_el = h_flex()
@@ -750,11 +751,7 @@ fn render_table_header(
                                 .font_features(tnum.clone())
                                 .text_size(px(12.5))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(if is_sorted {
-                                    p.accent
-                                } else {
-                                    p.text_primary
-                                })
+                                .text_color(if is_sorted { p.accent } else { p.text_primary })
                                 .child(sum),
                         )
                     })
@@ -770,11 +767,7 @@ fn render_table_header(
                                     .whitespace_nowrap()
                                     .text_size(px(11.0))
                                     .font_weight(gpui::FontWeight::MEDIUM)
-                                    .text_color(if is_sorted {
-                                        p.accent
-                                    } else {
-                                        p.text_muted
-                                    })
+                                    .text_color(if is_sorted { p.accent } else { p.text_muted })
                                     .child(label),
                             )
                             .when_some(icon, |el, ic| {
@@ -1005,8 +998,7 @@ fn render_visible_rows(
                     .as_deref()
                     .and_then(|m| m.icon.as_ref())
                     .and_then(|ic| app.icon_cache.get_or_insert(ic, window));
-                let is_selected =
-                    selected_group.is_none() && selected_key == Some(proc.key());
+                let is_selected = selected_group.is_none() && selected_key == Some(proc.key());
                 let cur_prio = selected_prio
                     .filter(|(pid, _)| *pid == proc.pid)
                     .map(|(_, pr)| pr);
@@ -1142,7 +1134,13 @@ fn render_group_row(
             )
         })
         .cursor_pointer()
-        .hover(|st| if is_selected { st } else { st.bg(p.row_hover_bg) })
+        .hover(|st| {
+            if is_selected {
+                st
+            } else {
+                st.bg(p.row_hover_bg)
+            }
+        })
         // Single-click selects the main/root process of the group; double-click expands/collapses!
         .on_mouse_down(
             MouseButton::Left,
@@ -1217,7 +1215,13 @@ fn render_group_row(
             p.text_muted,
             true,
         ))
-        .child(metric_cell(cw.status, String::new(), None, p.text_muted, false))
+        .child(metric_cell(
+            cw.status,
+            String::new(),
+            None,
+            p.text_muted,
+            false,
+        ))
         .child(metric_cell(
             cw.cpu,
             format_percent(total_cpu),
@@ -1358,7 +1362,13 @@ fn render_process_row(
             )
         })
         .cursor_pointer()
-        .hover(|st| if is_selected { st } else { st.bg(p.row_hover_bg) })
+        .hover(|st| {
+            if is_selected {
+                st
+            } else {
+                st.bg(p.row_hover_bg)
+            }
+        })
         .on_click(cx.listener(move |this, _, _, cx| {
             this.select_process_row(Some(key), Some(proc_pid), None, Some(row_idx), cx);
         }))
@@ -1503,7 +1513,15 @@ fn render_process_row(
         ))
         .child(div().flex_1().min_w_0().h_full())
         .context_menu(move |menu, window, cx| {
-            populate_process_menu(menu, &proc_for_ctx, cur_prio, lang, entity.clone(), window, cx)
+            populate_process_menu(
+                menu,
+                &proc_for_ctx,
+                cur_prio,
+                lang,
+                entity.clone(),
+                window,
+                cx,
+            )
         })
 }
 
@@ -1538,7 +1556,9 @@ fn render_status_cell(
 ) -> impl IntoElement {
     let badge = match status {
         ProcessStatus::Running => None,
-        ProcessStatus::Suspended => Some((status_label_i18n(status, lang), p.warning, p.warning_soft)),
+        ProcessStatus::Suspended => {
+            Some((status_label_i18n(status, lang), p.warning, p.warning_soft))
+        }
         ProcessStatus::EfficiencyMode => Some((status_label_i18n(status, lang), p.eco, p.eco_soft)),
     };
     h_flex()
@@ -1812,11 +1832,7 @@ fn render_process_inspector(
                                     format_rate(proc.disk_total_bytes_per_sec()),
                                     p.chart_disk,
                                 ))
-                                .child(stat_tile(
-                                    s.col_gpu,
-                                    format_percent(gpu_pct),
-                                    p.chart_gpu,
-                                )),
+                                .child(stat_tile(s.col_gpu, format_percent(gpu_pct), p.chart_gpu)),
                         )
                         // Balanced action controls (2 clean rows)
                         .child(
@@ -1829,7 +1845,15 @@ fn render_process_inspector(
                                             Button::new("insp-primary-kill-or-restart")
                                                 .flex_1()
                                                 .xsmall()
-                                                .map(|b| if is_exp { b.primary() } else { b.danger() })
+                                                .map(
+                                                    |b| {
+                                                        if is_exp {
+                                                            b.primary()
+                                                        } else {
+                                                            b.danger()
+                                                        }
+                                                    },
+                                                )
                                                 .icon(Icon::new(if is_exp {
                                                     AppIcon::RefreshCw
                                                 } else {
@@ -1840,18 +1864,22 @@ fn render_process_inspector(
                                                 } else {
                                                     s.end_task
                                                 })
-                                                .on_click(cx.listener(move |this, _, window, cx| {
-                                                    if is_exp {
-                                                        this.action_restart_explorer(pid, window, cx);
-                                                    } else {
-                                                        this.action_kill(
-                                                            pid,
-                                                            name_for_kill.clone(),
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    }
-                                                })),
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        if is_exp {
+                                                            this.action_restart_explorer(
+                                                                pid, window, cx,
+                                                            );
+                                                        } else {
+                                                            this.action_kill(
+                                                                pid,
+                                                                name_for_kill.clone(),
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        }
+                                                    },
+                                                )),
                                         )
                                         .when(!is_exp, |el| {
                                             el.child(
@@ -1912,7 +1940,15 @@ fn render_process_inspector(
                                         .child(
                                             Button::new("insp-eco")
                                                 .xsmall()
-                                                .map(|b| if is_eco { b.primary() } else { b.outline() })
+                                                .map(
+                                                    |b| {
+                                                        if is_eco {
+                                                            b.primary()
+                                                        } else {
+                                                            b.outline()
+                                                        }
+                                                    },
+                                                )
                                                 .icon(Icon::new(AppIcon::Leaf))
                                                 .label("EcoQoS")
                                                 .on_click(cx.listener(
@@ -1975,7 +2011,10 @@ fn render_process_inspector(
                                 .border_1()
                                 .border_color(p.border_subtle)
                                 .child(inspector_section_label(s.insp_memory, p))
-                                .child(kv_row(s.insp_private, format_bytes(proc.memory_private_bytes)))
+                                .child(kv_row(
+                                    s.insp_private,
+                                    format_bytes(proc.memory_private_bytes),
+                                ))
                                 .child(kv_row(
                                     s.insp_working_set,
                                     format_bytes(proc.memory_working_set_bytes),
@@ -1984,7 +2023,10 @@ fn render_process_inspector(
                                     s.insp_peak_ws,
                                     format_bytes(proc.memory_peak_working_set_bytes),
                                 ))
-                                .child(kv_row(s.insp_commit, format_bytes(proc.memory_commit_bytes))),
+                                .child(kv_row(
+                                    s.insp_commit,
+                                    format_bytes(proc.memory_commit_bytes),
+                                )),
                         )
                         // Activity card
                         .child(
@@ -1997,8 +2039,14 @@ fn render_process_inspector(
                                 .border_1()
                                 .border_color(p.border_subtle)
                                 .child(inspector_section_label(s.insp_activity, p))
-                                .child(kv_row(s.insp_total_read, format_bytes(proc.total_read_bytes)))
-                                .child(kv_row(s.insp_total_write, format_bytes(proc.total_write_bytes)))
+                                .child(kv_row(
+                                    s.insp_total_read,
+                                    format_bytes(proc.total_read_bytes),
+                                ))
+                                .child(kv_row(
+                                    s.insp_total_write,
+                                    format_bytes(proc.total_write_bytes),
+                                ))
                                 .child(kv_row(s.col_threads, proc.thread_count.to_string()))
                                 .child(kv_row(
                                     s.col_handles,
@@ -2045,7 +2093,8 @@ fn render_process_inspector(
                                                             ),
                                                         );
                                                         this.notify_info(
-                                                            tr(this.prefs.language).notif_copied_path,
+                                                            tr(this.prefs.language)
+                                                                .notif_copied_path,
                                                             window,
                                                             cx,
                                                         );
@@ -2248,11 +2297,7 @@ pub fn populate_process_menu(
                     if let Some(ref ep) = path_copy {
                         cx.write_to_clipboard(ClipboardItem::new_string(ep.display().to_string()));
                         e9.update(cx, |this, cx| {
-                            this.notify_info(
-                                tr(this.prefs.language).notif_copied_path,
-                                window,
-                                cx,
-                            );
+                            this.notify_info(tr(this.prefs.language).notif_copied_path, window, cx);
                         });
                     }
                 }),

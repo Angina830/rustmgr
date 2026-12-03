@@ -127,87 +127,83 @@ pub fn render_sidebar(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> impl In
                 )),
         )
         .footer(
-            SidebarFooter::new()
-                .p_0()
-                .child(
-                    v_flex()
-                        .w_full()
-                        .gap_1p5()
-                        .when(show_labels, |el| {
-                            el.child(
-                                v_flex()
-                                    .w_full()
-                                    .px_2p5()
-                                    .py_2()
-                                    .gap_1p5()
-                                    .rounded(p.radius_control)
-                                    .bg(p.surface_bg)
-                                    .border_1()
-                                    .border_color(p.border_subtle)
-                                    .child(mini_meter(s.cpu_short, cpu_pct, p.chart_cpu, p))
-                                    .child(mini_meter(s.ram_short, mem_pct, p.chart_memory, p))
-                                    .child(mini_meter(s.col_gpu, gpu_pct, p.chart_gpu, p)),
-                            )
-                        })
-                        .child(
-                            h_flex()
-                                .id("sidebar-settings-btn")
+            SidebarFooter::new().p_0().child(
+                v_flex()
+                    .w_full()
+                    .gap_1p5()
+                    .when(show_labels, |el| {
+                        el.child(
+                            v_flex()
                                 .w_full()
-                                .px_2()
-                                .py_1p5()
+                                .px_2p5()
+                                .py_2()
+                                .gap_1p5()
                                 .rounded(p.radius_control)
-                                .bg(if settings_active {
-                                    p.accent_soft
+                                .bg(p.surface_bg)
+                                .border_1()
+                                .border_color(p.border_subtle)
+                                .child(mini_meter(s.cpu_short, cpu_pct, p.chart_cpu, p))
+                                .child(mini_meter(s.ram_short, mem_pct, p.chart_memory, p))
+                                .child(mini_meter(s.col_gpu, gpu_pct, p.chart_gpu, p)),
+                        )
+                    })
+                    .child(
+                        h_flex()
+                            .id("sidebar-settings-btn")
+                            .w_full()
+                            .px_2()
+                            .py_1p5()
+                            .rounded(p.radius_control)
+                            .bg(if settings_active {
+                                p.accent_soft
+                            } else {
+                                gpui::transparent_black()
+                            })
+                            .items_center()
+                            .when(!show_labels, |el| el.justify_center())
+                            .gap_2()
+                            .cursor_pointer()
+                            .hover(|st| {
+                                if settings_active {
+                                    st
                                 } else {
-                                    gpui::transparent_black()
-                                })
-                                .items_center()
-                                .when(!show_labels, |el| el.justify_center())
-                                .gap_2()
-                                .cursor_pointer()
-                                .hover(|st| {
-                                    if settings_active {
-                                        st
-                                    } else {
-                                        st.bg(p.row_hover_bg)
-                                    }
-                                })
-                                .on_click(move |_, _, cx| {
-                                    entity_settings.update(cx, |this, cx| {
-                                        this.set_active_tab(ActiveTab::Settings, cx);
-                                    });
-                                })
-                                .child(
-                                    Icon::new(IconName::Settings)
-                                        .small()
+                                    st.bg(p.row_hover_bg)
+                                }
+                            })
+                            .on_click(move |_, _, cx| {
+                                entity_settings.update(cx, |this, cx| {
+                                    this.set_active_tab(ActiveTab::Settings, cx);
+                                });
+                            })
+                            .child(Icon::new(IconName::Settings).small().text_color(
+                                if settings_active {
+                                    p.accent
+                                } else {
+                                    p.text_secondary
+                                },
+                            ))
+                            .when(show_labels, |el| {
+                                el.child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .text_size(px(13.0))
+                                        .font_weight(if settings_active {
+                                            gpui::FontWeight::MEDIUM
+                                        } else {
+                                            gpui::FontWeight::NORMAL
+                                        })
                                         .text_color(if settings_active {
-                                            p.accent
+                                            p.text_primary
                                         } else {
                                             p.text_secondary
-                                        }),
+                                        })
+                                        .child(ellipsis_text(s.tab_settings)),
                                 )
-                                .when(show_labels, |el| {
-                                    el.child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .overflow_hidden()
-                                            .text_size(px(13.0))
-                                            .font_weight(if settings_active {
-                                                gpui::FontWeight::MEDIUM
-                                            } else {
-                                                gpui::FontWeight::NORMAL
-                                            })
-                                            .text_color(if settings_active {
-                                                p.text_primary
-                                            } else {
-                                                p.text_secondary
-                                            })
-                                            .child(ellipsis_text(s.tab_settings)),
-                                    )
-                                }),
-                        ),
-                ),
+                            }),
+                    ),
+            ),
         )
 }
 

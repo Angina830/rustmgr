@@ -1,43 +1,46 @@
-# rustmgr
+﻿# rustmgr
 
-A fast, zero-freeze Rust replacement for the Windows 11 Task Manager, combining everyday task management with Process Hacker–grade deep inspection and a safe Escape Hatch back to native `taskmgr.exe`.
+A fast, GPU-rendered Task Manager alternative for Windows, written in Rust with [GPUI](https://www.gpui.rs/).
+Process data comes straight from `NtQuerySystemInformation`, is collected on background threads, and reaches the UI as immutable snapshots, so the interface never blocks on system calls.
 
-## Goals
+> **Status: early alpha (v0.1.0).** The Task Manager part works. The IFEO "replace system Task Manager" mode and the Process Hacker-style deep inspector are planned but **not implemented yet** (see [ROADMAP.md](ROADMAP.md)).
 
-- **Zero UI-thread blocking**: All NTAPI, Win32, DXGI, PDH, and shell metadata collection runs on dedicated background threads, publishing immutable `Arc<SystemSnapshot>` state via lock-free atomic swaps.
-- **Native speed**: Direct `NtQuerySystemInformation` process/thread/CPU snapshots instead of slow WMI or per-process polling loops.
-- **Deep Process Inspection**: On-demand PEB inspection (command line, working directory, environment variables), security token & integrity level, threads, loaded DLLs & digital signatures, TCP/UDP sockets, and open file handles ("who locks this file?").
-- **Safe System Replacement (IFEO + 3-Level Escape Hatch)**:
-  - Integrates as the system Task Manager via `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\taskmgr.exe`.
-  - **Level 1**: Hold `Shift` during launch to bypass directly into native `taskmgr.exe` before any GUI initialization.
-  - **Level 2**: Temporary IFEO toggle + `ShellExecuteExW` (with RAII restore guard, optionally delegated to the helper service) to launch native `taskmgr.exe` with `autoElevate` and `uiAccess` intact.
-  - **Level 3**: Unprivileged fallback via `CreateProcessW(..., DEBUG_ONLY_THIS_PROCESS)` + `DebugActiveProcessStop`.
-  - **Automatic Failover**: Panic hook and GPU-init failover hook automatically fall back to native `taskmgr.exe` so you are never locked out of a Task Manager.
+## What works today
 
-## Workspace Layout
+- **Processes**: Grouped (Apps / Background / Windows), flat and PPID-tree views; resizable columns; sorting; fuzzy search (name, PID, description); "keep selected process in place"; per-process CPU / memory / disk / GPU.
+- **Process actions**: End task, end process tree, suspend / resume, priority, CPU affinity, Efficiency Mode (EcoQoS), open file location (respects a custom default file manager), safe restart for `explorer.exe`.
+- **Performance**: live 60-second charts for CPU (overall and per core), memory, every physical disk, every network adapter and GPU (3D / copy / video engines, dedicated and shared VRAM).
+- **App history, Startup apps, Users, Details, Services** tabs, with start / stop / restart for services and enable / disable for startup entries.
+- **Escape hatch**: `Ctrl+Shift+M` (or the titlebar button) opens the native Windows Task Manager. Starting with `Shift` held, or with `--native-taskmgr`, launches `taskmgr.exe` directly. A panic or GPU-init failure writes a crash log to `%LOCALAPPDATA%\rustmgr\`.
+- **Run new task**, **always on top**, compact "Fewer details" mode, single instance.
+- **Themes**: Strict UI and Task Manager+, each in Dark and Light. **Languages**: English and Russian.
 
-```text
-rustmgr/
-├── Cargo.toml            # Cargo workspace manifest
-├── rust-toolchain.toml   # Pinned stable-x86_64-pc-windows-msvc toolchain
-├── ROADMAP.md            # Development phases and progress
-└── crates/
-    ├── sys-core/         # Zero-GUI Windows telemetry, process control, deep inspector, IFEO & escape hatch
-    ├── service/          # (Phase 4) Optional Windows helper service for seamless unprivileged IFEO toggle
-    └── app/              # GPUI desktop frontend (Liquid Glass, Strict UI, Task Manager+ in Dark & Light modes)
-```
+## Build and run
 
-## Building & Running
-
-Requires Rust (1.95+) on Windows (`x86_64-pc-windows-msvc`, automatically selected via `rust-toolchain.toml`).
+Requires Rust 1.95+ on Windows (`x86_64-pc-windows-msvc`, selected by `rust-toolchain.toml`) and the MSVC build tools.
 
 ```powershell
 cargo run --release
-cargo build --workspace
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
+Use the **release** build. Debug builds of GPUI apps are very slow and will stutter.
+
+## Workspace layout
+
+```text
+crates/
+  sys-core/   Windows telemetry and process control (no GUI dependencies)
+  app/        GPUI desktop frontend (rustmgr.exe)
+```
+
+## Notes
+
+- Some actions on protected or other-user processes need administrator rights; rustmgr reports access errors instead of failing silently.
+- Tools that enumerate and control other processes can trigger antivirus heuristics. The source is here to read and build yourself.
+- Unaffiliated with Process Hacker / System Informer or Microsoft.
+
 ## License
 
-MIT — see [LICENSE-MIT](LICENSE-MIT).
+MIT, see [LICENSE-MIT](LICENSE-MIT).

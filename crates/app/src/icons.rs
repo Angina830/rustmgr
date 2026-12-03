@@ -125,10 +125,7 @@ mod tests {
         };
         let img = icon_to_render_image(&valid).expect("valid icon must convert");
         let bytes = img.as_bytes(0).expect("frame 0 must exist");
-        assert_eq!(
-            bytes,
-            &[0x33, 0x22, 0x11, 0xFF, 0xCC, 0xBB, 0xAA, 0x80]
-        );
+        assert_eq!(bytes, &[0x33, 0x22, 0x11, 0xFF, 0xCC, 0xBB, 0xAA, 0x80]);
 
         let zero_dim = IconImage {
             width: 0,

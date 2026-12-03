@@ -18,3 +18,8 @@ Desktop.ini
 
 # Local test/debug artifacts
 /graphify-out/
+
+# Tooling state and release artifacts
+/.impeccable/
+/PRODUCT.md
+/dist/

@@ -22,10 +22,7 @@ use crate::i18n::{Language, tr};
 use crate::theme::{ColorMode, ThemeId, ThemePalette, ThemeStyle};
 
 /// Renders the categorized Settings workspace.
-pub fn render_settings_view(
-    app: &RustMgrApp,
-    cx: &mut Context<RustMgrApp>,
-) -> impl IntoElement {
+pub fn render_settings_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> impl IntoElement {
     let p = &app.palette;
     let lang = app.prefs.language;
     let s = tr(lang);
@@ -147,20 +144,16 @@ pub fn render_settings_view(
                                         .text_color(p.text_primary)
                                         .child(s.settings_visual_style),
                                 )
-                                .child(
-                                    div()
-                                        .grid()
-                                        .grid_cols(2)
-                                        .gap_3()
-                                        .children(ThemeStyle::ALL.into_iter().map(|style| {
-                                            render_style_preview_card(
-                                                app,
-                                                style,
-                                                p,
-                                                entity_style.clone(),
-                                            )
-                                        })),
-                                ),
+                                .child(div().grid().grid_cols(2).gap_3().children(
+                                    ThemeStyle::ALL.into_iter().map(|style| {
+                                        render_style_preview_card(
+                                            app,
+                                            style,
+                                            p,
+                                            entity_style.clone(),
+                                        )
+                                    }),
+                                )),
                         )
                         .child(Divider::horizontal().color(p.divider))
                         .child(setting_row(
@@ -179,7 +172,9 @@ pub fn render_settings_view(
                                         .small()
                                         .icon(Icon::new(IconName::Moon).xsmall())
                                         .label(s.mode_dark)
-                                        .map(|btn| if is_dark { btn.primary() } else { btn.ghost() })
+                                        .map(
+                                            |btn| if is_dark { btn.primary() } else { btn.ghost() },
+                                        )
                                         .on_click(move |_, window, cx| {
                                             entity_mode_dark.update(cx, |this, cx| {
                                                 this.set_color_mode(ColorMode::Dark, window, cx);
@@ -191,7 +186,11 @@ pub fn render_settings_view(
                                         .small()
                                         .icon(Icon::new(IconName::Sun).xsmall())
                                         .label(s.mode_light)
-                                        .map(|btn| if !is_dark { btn.primary() } else { btn.ghost() })
+                                        .map(
+                                            |btn| {
+                                                if !is_dark { btn.primary() } else { btn.ghost() }
+                                            },
+                                        )
                                         .on_click(move |_, window, cx| {
                                             entity_mode_light.update(cx, |this, cx| {
                                                 this.set_color_mode(ColorMode::Light, window, cx);
@@ -579,7 +578,13 @@ fn render_style_preview_card(
                         .bg(preview.sidebar_bg)
                         .border_r_1()
                         .border_color(preview.border_subtle)
-                        .child(div().h(px(5.0)).w_full().rounded(px(2.0)).bg(preview.accent))
+                        .child(
+                            div()
+                                .h(px(5.0))
+                                .w_full()
+                                .rounded(px(2.0))
+                                .bg(preview.accent),
+                        )
                         .child(
                             div()
                                 .h(px(5.0))
@@ -649,17 +654,13 @@ fn render_style_preview_card(
                                                 .rounded_t(px(1.5))
                                                 .bg(preview.chart_memory.alpha(0.65)),
                                         )
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .h(px(13.0))
-                                                .rounded_t(px(1.5))
-                                                .bg(if preview.use_heat_map_cells {
-                                                    gpui::hsla(0.09, 0.90, 0.52, 0.78)
-                                                } else {
-                                                    preview.chart_disk.alpha(0.65)
-                                                }),
-                                        ),
+                                        .child(div().flex_1().h(px(13.0)).rounded_t(px(1.5)).bg(
+                                            if preview.use_heat_map_cells {
+                                                gpui::hsla(0.09, 0.90, 0.52, 0.78)
+                                            } else {
+                                                preview.chart_disk.alpha(0.65)
+                                            },
+                                        )),
                                 ),
                         ),
                 ),

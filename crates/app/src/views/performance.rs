@@ -274,7 +274,13 @@ fn render_rail_item(
                     .bg(color),
             )
         })
-        .child(div().w(px(56.0)).h(px(36.0)).flex_shrink_0().child(chart_el))
+        .child(
+            div()
+                .w(px(56.0))
+                .h(px(36.0))
+                .flex_shrink_0()
+                .child(chart_el),
+        )
         .child(
             v_flex()
                 .flex_1()
@@ -857,11 +863,7 @@ fn render_cpu_detail(
         )
 }
 
-fn render_memory_detail(
-    app: &RustMgrApp,
-    detail_w: f32,
-    p: &ThemePalette,
-) -> impl IntoElement {
+fn render_memory_detail(app: &RustMgrApp, detail_w: f32, p: &ThemePalette) -> impl IntoElement {
     let mem = &app.snapshot.memory;
     let cache = &app.perf_chart_cache;
     let s = tr(app.prefs.language);
@@ -993,11 +995,7 @@ fn render_memory_detail(
                                 ))
                                 .child(legend_dot(
                                     p.chart_memory.alpha(0.42),
-                                    format!(
-                                        "{} {}",
-                                        s.perf_cached,
-                                        format_bytes(cached_clamped)
-                                    ),
+                                    format!("{} {}", s.perf_cached, format_bytes(cached_clamped)),
                                     p,
                                 ))
                                 .child(legend_dot(
@@ -1180,7 +1178,9 @@ fn render_disk_detail(
     // Match logical volumes belonging to this physical disk (only show all volumes as fallback
     // when there is a single physical disk; otherwise unlettered drives like Disk 0 should not
     // falsely display another drive's C:\ partition).
-    let letters = selected.map(|d| disk_drive_letters(&d.name)).unwrap_or_default();
+    let letters = selected
+        .map(|d| disk_drive_letters(&d.name))
+        .unwrap_or_default();
     let matching_volumes: Vec<_> = if letters.is_empty() {
         if disk.disks.len() <= 1 {
             disk.volumes.iter().collect()
@@ -1350,7 +1350,12 @@ fn render_disk_detail(
                     p,
                 ))
                 .child(metric_readout(s.perf_read, format_rate(read_bps), None, p))
-                .child(metric_readout(s.perf_write, format_rate(write_bps), None, p))
+                .child(metric_readout(
+                    s.perf_write,
+                    format_rate(write_bps),
+                    None,
+                    p,
+                ))
                 .child(metric_readout(
                     s.perf_avg_response,
                     format!("{} ms", format_nonneg_1dp(f64::from(avg_ms))),
@@ -1374,72 +1379,71 @@ fn render_disk_detail(
                             .grid()
                             .grid_cols(if detail_w >= 520.0 { 2 } else { 1 })
                             .gap_3()
-                            .children(
-                        matching_volumes.into_iter().map(|v| {
-                            let used = v.total_bytes.saturating_sub(v.free_bytes);
-                            let pct = if v.total_bytes > 0 {
-                                ((used as f64 / v.total_bytes as f64) * 100.0) as f32
-                            } else {
-                                0.0
-                            };
-                            let bar_color = if pct > 90.0 {
-                                p.danger
-                            } else if pct > 75.0 {
-                                p.warning
-                            } else {
-                                p.chart_disk
-                            };
-                            v_flex()
-                                .p_3()
-                                .gap_2()
-                                .rounded(p.radius_control)
-                                .bg(p.surface_brush())
-                                .border_1()
-                                .border_color(p.border_subtle)
-                                .child(
-                                    h_flex()
-                                        .justify_between()
-                                        .items_center()
-                                        .child(
-                                            div()
-                                                .text_size(px(13.0))
-                                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                .text_color(p.text_primary)
-                                                .child(v.root_path.clone()),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(11.5))
-                                                .text_color(p.text_muted)
-                                                .child(
-                                                    drive_type_label_i18n(
-                                                        &v.drive_type,
-                                                        app.prefs.language,
-                                                    )
-                                                    .to_string(),
-                                                ),
-                                        ),
-                                )
-                                .child(Progress::new().h(px(6.0)).bg(bar_color).value(pct))
-                                .child(
-                                    h_flex()
-                                        .justify_between()
-                                        .font_features(tabular_font_features())
-                                        .text_size(px(11.5))
-                                        .text_color(p.text_secondary)
-                                        .child(format!(
-                                            "{} / {}",
-                                            format_bytes(used),
-                                            format_bytes(v.total_bytes)
-                                        ))
-                                        .child(format!(
-                                            "{} {}",
-                                            format_bytes(v.free_bytes),
-                                            s.perf_free.to_lowercase()
-                                        )),
-                                )
-                        }),
-                    )),
+                            .children(matching_volumes.into_iter().map(|v| {
+                                let used = v.total_bytes.saturating_sub(v.free_bytes);
+                                let pct = if v.total_bytes > 0 {
+                                    ((used as f64 / v.total_bytes as f64) * 100.0) as f32
+                                } else {
+                                    0.0
+                                };
+                                let bar_color = if pct > 90.0 {
+                                    p.danger
+                                } else if pct > 75.0 {
+                                    p.warning
+                                } else {
+                                    p.chart_disk
+                                };
+                                v_flex()
+                                    .p_3()
+                                    .gap_2()
+                                    .rounded(p.radius_control)
+                                    .bg(p.surface_brush())
+                                    .border_1()
+                                    .border_color(p.border_subtle)
+                                    .child(
+                                        h_flex()
+                                            .justify_between()
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .text_size(px(13.0))
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .text_color(p.text_primary)
+                                                    .child(v.root_path.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.5))
+                                                    .text_color(p.text_muted)
+                                                    .child(
+                                                        drive_type_label_i18n(
+                                                            &v.drive_type,
+                                                            app.prefs.language,
+                                                        )
+                                                        .to_string(),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(Progress::new().h(px(6.0)).bg(bar_color).value(pct))
+                                    .child(
+                                        h_flex()
+                                            .justify_between()
+                                            .font_features(tabular_font_features())
+                                            .text_size(px(11.5))
+                                            .text_color(p.text_secondary)
+                                            .child(format!(
+                                                "{} / {}",
+                                                format_bytes(used),
+                                                format_bytes(v.total_bytes)
+                                            ))
+                                            .child(format!(
+                                                "{} {}",
+                                                format_bytes(v.free_bytes),
+                                                s.perf_free.to_lowercase()
+                                            )),
+                                    )
+                            })),
+                    ),
             )
         })
 }
@@ -1465,46 +1469,56 @@ fn render_network_detail(
             .or_else(|| net.interfaces.first())
     };
 
-    let (title, description, recv_bps, sent_bps, total_recv, total_sent, link_speed, is_up, recv, sent) =
-        if let Some(ad) = selected {
-            let ns = cache.networks.get(&ad.interface_luid);
-            let r_s = ns
-                .map(|s| Arc::clone(&s.recv))
-                .unwrap_or_else(|| Arc::from([ad.recv_bytes_per_sec as f32]));
-            let s_s = ns
-                .map(|s| Arc::clone(&s.sent))
-                .unwrap_or_else(|| Arc::from([ad.sent_bytes_per_sec as f32]));
-            let name = if ad.alias.is_empty() {
-                ad.description.clone()
-            } else {
-                ad.alias.clone()
-            };
-            (
-                name,
-                ad.description.clone(),
-                ad.recv_bytes_per_sec,
-                ad.sent_bytes_per_sec,
-                ad.total_recv_bytes,
-                ad.total_sent_bytes,
-                ad.link_speed_bps,
-                ad.is_up,
-                r_s,
-                s_s,
-            )
+    let (
+        title,
+        description,
+        recv_bps,
+        sent_bps,
+        total_recv,
+        total_sent,
+        link_speed,
+        is_up,
+        recv,
+        sent,
+    ) = if let Some(ad) = selected {
+        let ns = cache.networks.get(&ad.interface_luid);
+        let r_s = ns
+            .map(|s| Arc::clone(&s.recv))
+            .unwrap_or_else(|| Arc::from([ad.recv_bytes_per_sec as f32]));
+        let s_s = ns
+            .map(|s| Arc::clone(&s.sent))
+            .unwrap_or_else(|| Arc::from([ad.sent_bytes_per_sec as f32]));
+        let name = if ad.alias.is_empty() {
+            ad.description.clone()
         } else {
-            (
-                s.perf_network.to_string(),
-                s.perf_no_adapter.to_string(),
-                net.total_recv_bytes_per_sec,
-                net.total_sent_bytes_per_sec,
-                0,
-                0,
-                0,
-                false,
-                Arc::clone(&cache.network_recv),
-                Arc::clone(&cache.network_sent),
-            )
+            ad.alias.clone()
         };
+        (
+            name,
+            ad.description.clone(),
+            ad.recv_bytes_per_sec,
+            ad.sent_bytes_per_sec,
+            ad.total_recv_bytes,
+            ad.total_sent_bytes,
+            ad.link_speed_bps,
+            ad.is_up,
+            r_s,
+            s_s,
+        )
+    } else {
+        (
+            s.perf_network.to_string(),
+            s.perf_no_adapter.to_string(),
+            net.total_recv_bytes_per_sec,
+            net.total_sent_bytes_per_sec,
+            0,
+            0,
+            0,
+            false,
+            Arc::clone(&cache.network_recv),
+            Arc::clone(&cache.network_sent),
+        )
+    };
 
     let max_val = auto_scale_max(&recv, Some(&sent), 64.0 * 1024.0);
     let window_lbl = history_window_label(
@@ -1883,7 +1897,11 @@ fn chart_axis_header(left: &str, right: &str, p: &ThemePalette) -> impl IntoElem
         .text_size(px(11.5))
         .text_color(p.text_muted)
         .child(left.to_string())
-        .child(div().font_features(tabular_font_features()).child(right.to_string()))
+        .child(
+            div()
+                .font_features(tabular_font_features())
+                .child(right.to_string()),
+        )
 }
 
 fn chart_axis_footer(left: &str, right: &str, p: &ThemePalette) -> impl IntoElement {
@@ -1940,12 +1958,7 @@ fn legend_dot(color: Hsla, text: String, p: &ThemePalette) -> impl IntoElement {
         .child(div().text_color(p.text_secondary).child(text))
 }
 
-fn engine_meter(
-    label: &'static str,
-    pct: f32,
-    color: Hsla,
-    p: &ThemePalette,
-) -> impl IntoElement {
+fn engine_meter(label: &'static str, pct: f32, color: Hsla, p: &ThemePalette) -> impl IntoElement {
     v_flex()
         .gap_1p5()
         .min_w_0()

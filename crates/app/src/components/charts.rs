@@ -576,30 +576,35 @@ pub fn area_chart(config: ChartConfig) -> impl IntoElement {
                         )
                     });
 
-                    window.with_content_mask(Some(ContentMask { bounds: clip_bounds }), |window| {
-                        paint_series(
-                            window,
-                            bounds,
-                            &primary_pts,
-                            config.primary_color,
-                            config.stroke_width,
-                            0.22,
-                            false,
-                            config.smooth,
-                        );
-                        if let Some(ref sec_pts) = sec_pts_opt {
+                    window.with_content_mask(
+                        Some(ContentMask {
+                            bounds: clip_bounds,
+                        }),
+                        |window| {
                             paint_series(
                                 window,
                                 bounds,
-                                sec_pts,
-                                config.secondary_color,
-                                (config.stroke_width * 0.85).max(1.2),
-                                0.12,
-                                true,
+                                &primary_pts,
+                                config.primary_color,
+                                config.stroke_width,
+                                0.22,
+                                false,
                                 config.smooth,
                             );
-                        }
-                    });
+                            if let Some(ref sec_pts) = sec_pts_opt {
+                                paint_series(
+                                    window,
+                                    bounds,
+                                    sec_pts,
+                                    config.secondary_color,
+                                    (config.stroke_width * 0.85).max(1.2),
+                                    0.12,
+                                    true,
+                                    config.smooth,
+                                );
+                            }
+                        },
+                    );
 
                     paint_hover_crosshair(
                         window,
@@ -710,7 +715,10 @@ mod tests {
         let right = f32::from(bounds.origin.x) + f32::from(bounds.size.width) - 1.5;
         let (_pt, _val, ago) =
             sample_at_cursor(right, bounds, 10, &pts, &samples, true).expect("must hit right edge");
-        assert!(ago < 0.01, "right edge should read 'now' (ago~0), got {ago}");
+        assert!(
+            ago < 0.01,
+            "right edge should read 'now' (ago~0), got {ago}"
+        );
     }
 
     #[test]

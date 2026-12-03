@@ -339,7 +339,10 @@ fn query_reg_sz_at_hklm(subkey: &str, value_name: &str) -> Option<String> {
     query_reg_sz(key.raw(), value_name)
 }
 
-fn query_reg_sz(key: windows_sys::Win32::System::Registry::HKEY, value_name: &str) -> Option<String> {
+fn query_reg_sz(
+    key: windows_sys::Win32::System::Registry::HKEY,
+    value_name: &str,
+) -> Option<String> {
     let val_wide = to_wide_null(value_name);
     let mut reg_type = 0u32;
     let mut buf = vec![0u16; 256];
@@ -429,11 +432,8 @@ pub(crate) fn add_english_counter(query: PDH_HQUERY, path: &str) -> PDH_HCOUNTER
 
 /// Iterates over every formatted PDH array item without allocating a `HashMap` or per-item `String`s,
 /// reusing a single UTF-8 scratch buffer for instance names.
-pub(crate) fn for_each_pdh_array_item<F>(
-    counter: PDH_HCOUNTER,
-    raw: &mut Vec<u8>,
-    mut on_item: F,
-) where
+pub(crate) fn for_each_pdh_array_item<F>(counter: PDH_HCOUNTER, raw: &mut Vec<u8>, mut on_item: F)
+where
     F: FnMut(&str, f64),
 {
     if counter.is_null() {

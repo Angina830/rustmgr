@@ -209,7 +209,8 @@ impl Element for EllipsisText {
             .to_pixels(font_size.into(), window.rem_size());
         let font = text_style.font();
 
-        let (full_text, mut base_runs): (SharedString, SmallVec<[TextRun; 2]>) = match &self.suffix {
+        let (full_text, mut base_runs): (SharedString, SmallVec<[TextRun; 2]>) = match &self.suffix
+        {
             Some((sub, sub_color)) if !sub.is_empty() => {
                 let sep = "  ";
                 let full = SharedString::from(format!("{}{sep}{sub}", self.primary));
@@ -325,9 +326,10 @@ impl Element for EllipsisText {
         let mut runs: SmallVec<[TextRun; 2]> = raw_runs.into_iter().collect();
         sanitize_runs(&trunc_text, &mut runs, &fallback_run);
 
-        let mut shaped = window
-            .text_system()
-            .shape_line(trunc_text.clone(), st.font_size, &runs, None);
+        let mut shaped =
+            window
+                .text_system()
+                .shape_line(trunc_text.clone(), st.font_size, &runs, None);
 
         // Guard against minor kerning/bold advance discrepancies between per-char
         // wrapper widths and actual DirectWrite shaped width using binary search
@@ -337,8 +339,10 @@ impl Element for EllipsisText {
             if prefix_end > 0 {
                 // `prefix_end` itself was already shaped above and exceeded `avail_w`,
                 // so only strictly shorter char-boundary prefixes need to be searched.
-                let boundaries: SmallVec<[usize; 64]> =
-                    trunc_text[..prefix_end].char_indices().map(|(i, _)| i).collect();
+                let boundaries: SmallVec<[usize; 64]> = trunc_text[..prefix_end]
+                    .char_indices()
+                    .map(|(i, _)| i)
+                    .collect();
 
                 let mut lo = 0usize;
                 let mut hi = boundaries.len().saturating_sub(1);

@@ -24,7 +24,12 @@ pub const MONO_FONT_FAMILY: &str = "JetBrains Mono";
 pub fn tabular_font_features() -> FontFeatures {
     static TABULAR: OnceLock<FontFeatures> = OnceLock::new();
     TABULAR
-        .get_or_init(|| FontFeatures(Arc::new(vec![("tnum".to_string(), 1), ("cv05".to_string(), 1)])))
+        .get_or_init(|| {
+            FontFeatures(Arc::new(vec![
+                ("tnum".to_string(), 1),
+                ("cv05".to_string(), 1),
+            ]))
+        })
         .clone()
 }
 

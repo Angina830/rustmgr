@@ -102,7 +102,13 @@ pub fn render_titlebar(
                 .child(
                     Button::new("titlebar-always-on-top")
                         .xsmall()
-                        .map(|btn| if is_topmost { btn.primary() } else { btn.ghost() })
+                        .map(|btn| {
+                            if is_topmost {
+                                btn.primary()
+                            } else {
+                                btn.ghost()
+                            }
+                        })
                         .icon(Icon::new(AppIcon::Pin))
                         .tooltip(s.always_on_top_tip)
                         .on_click(cx.listener(|this, _, window, cx| {

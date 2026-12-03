@@ -41,10 +41,7 @@ const SCROLLBAR_GUTTER: f32 = 16.0;
 // ============================================================================
 
 /// Renders the App History tab (`Журнал приложений`).
-pub fn render_app_history_view(
-    app: &RustMgrApp,
-    cx: &mut Context<RustMgrApp>,
-) -> impl IntoElement {
+pub fn render_app_history_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> impl IntoElement {
     let p = app.palette.clone();
     let s = tr(app.prefs.language);
     let q = app.extra_search_query.as_ref().trim().to_ascii_lowercase();
@@ -81,7 +78,11 @@ pub fn render_app_history_view(
     });
 
     let total_count = entries.len();
-    let sort_hdr = |id: &'static str, label: &'static str, col: AppHistorySort, width: Option<f32>, right: bool| {
+    let sort_hdr = |id: &'static str,
+                    label: &'static str,
+                    col: AppHistorySort,
+                    width: Option<f32>,
+                    right: bool| {
         let active = sort_col == col;
         let arrow = if active {
             match sort_dir {
@@ -137,7 +138,13 @@ pub fn render_app_history_view(
                 .bg(p.header_bg)
                 .border_b_1()
                 .border_color(p.border_subtle)
-                .child(sort_hdr("ah-name", s.col_name, AppHistorySort::Name, None, false))
+                .child(sort_hdr(
+                    "ah-name",
+                    s.col_name,
+                    AppHistorySort::Name,
+                    None,
+                    false,
+                ))
                 .child(
                     div()
                         .w(px(90.0))
@@ -150,10 +157,34 @@ pub fn render_app_history_view(
                         .text_color(p.text_muted)
                         .child(s.col_status),
                 )
-                .child(sort_hdr("ah-cpu", s.hist_cpu_time, AppHistorySort::CpuTime, Some(108.0), true))
-                .child(sort_hdr("ah-read", s.hist_disk_read, AppHistorySort::DiskRead, Some(112.0), true))
-                .child(sort_hdr("ah-write", s.hist_disk_write, AppHistorySort::DiskWrite, Some(112.0), true))
-                .child(sort_hdr("ah-ram", s.hist_peak_ram, AppHistorySort::PeakMemory, Some(116.0), true)),
+                .child(sort_hdr(
+                    "ah-cpu",
+                    s.hist_cpu_time,
+                    AppHistorySort::CpuTime,
+                    Some(108.0),
+                    true,
+                ))
+                .child(sort_hdr(
+                    "ah-read",
+                    s.hist_disk_read,
+                    AppHistorySort::DiskRead,
+                    Some(112.0),
+                    true,
+                ))
+                .child(sort_hdr(
+                    "ah-write",
+                    s.hist_disk_write,
+                    AppHistorySort::DiskWrite,
+                    Some(112.0),
+                    true,
+                ))
+                .child(sort_hdr(
+                    "ah-ram",
+                    s.hist_peak_ram,
+                    AppHistorySort::PeakMemory,
+                    Some(116.0),
+                    true,
+                )),
         )
         .child(
             div()
@@ -217,7 +248,9 @@ pub fn render_app_history_view(
                                                         .text_size(px(12.5))
                                                         .font_weight(gpui::FontWeight::MEDIUM)
                                                         .text_color(pal.text_primary)
-                                                        .child(ellipsis_text(entry.display_name.clone())),
+                                                        .child(ellipsis_text(
+                                                            entry.display_name.clone(),
+                                                        )),
                                                 )
                                                 .when(entry.active_instances > 1, |el| {
                                                     el.child(
@@ -229,7 +262,10 @@ pub fn render_app_history_view(
                                                             .font_features(tnum.clone())
                                                             .text_size(px(10.5))
                                                             .text_color(pal.text_muted)
-                                                            .child(format!("×{}", entry.active_instances)),
+                                                            .child(format!(
+                                                                "×{}",
+                                                                entry.active_instances
+                                                            )),
                                                     )
                                                 })
                                                 .when_some(path_opt, |el, path| {
@@ -239,36 +275,50 @@ pub fn render_app_history_view(
                                                             .xsmall()
                                                             .icon(Icon::new(IconName::FolderOpen))
                                                             .tooltip(s.ctx_open_location)
-                                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                                this.action_open_location(
-                                                                    Some(path.clone()),
-                                                                    name_for_open.clone(),
-                                                                    window,
-                                                                    cx,
-                                                                );
-                                                            })),
+                                                            .on_click(cx.listener(
+                                                                move |this, _, window, cx| {
+                                                                    this.action_open_location(
+                                                                        Some(path.clone()),
+                                                                        name_for_open.clone(),
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            )),
                                                     )
                                                 }),
                                         )
-                                        .child(
-                                            div()
-                                                .w(px(90.0))
-                                                .flex_shrink_0()
-                                                .px_2p5()
-                                                .child(status_pill(
-                                                    if active {
-                                                        s.hist_state_active
-                                                    } else {
-                                                        s.hist_state_exited
-                                                    },
-                                                    active,
-                                                    pal,
-                                                )),
-                                        )
-                                        .child(num_cell(108.0, format_cpu_time_ms(entry.total_cpu_ms), pal.text_primary))
-                                        .child(num_cell(112.0, format_bytes(entry.total_read_bytes), pal.text_secondary))
-                                        .child(num_cell(112.0, format_bytes(entry.total_write_bytes), pal.text_secondary))
-                                        .child(num_cell(116.0, format_bytes(entry.peak_memory_bytes), pal.text_primary))
+                                        .child(div().w(px(90.0)).flex_shrink_0().px_2p5().child(
+                                            status_pill(
+                                                if active {
+                                                    s.hist_state_active
+                                                } else {
+                                                    s.hist_state_exited
+                                                },
+                                                active,
+                                                pal,
+                                            ),
+                                        ))
+                                        .child(num_cell(
+                                            108.0,
+                                            format_cpu_time_ms(entry.total_cpu_ms),
+                                            pal.text_primary,
+                                        ))
+                                        .child(num_cell(
+                                            112.0,
+                                            format_bytes(entry.total_read_bytes),
+                                            pal.text_secondary,
+                                        ))
+                                        .child(num_cell(
+                                            112.0,
+                                            format_bytes(entry.total_write_bytes),
+                                            pal.text_secondary,
+                                        ))
+                                        .child(num_cell(
+                                            116.0,
+                                            format_bytes(entry.peak_memory_bytes),
+                                            pal.text_primary,
+                                        ))
                                         .into_any_element()
                                 })
                                 .collect()
@@ -326,7 +376,13 @@ pub fn render_startup_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> im
             el.child(
                 Button::new("startup-toggle-btn")
                     .small()
-                    .map(|b| if sel.enabled { b.warning() } else { b.primary() })
+                    .map(|b| {
+                        if sel.enabled {
+                            b.warning()
+                        } else {
+                            b.primary()
+                        }
+                    })
                     .label(toggle_label)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.action_toggle_startup(sel_toggle.clone(), window, cx);
@@ -404,10 +460,9 @@ pub fn render_startup_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> im
                             range
                                 .map(|idx| {
                                     let entry = &entries[idx];
-                                    let is_sel = this
-                                        .selected_startup_key
-                                        .as_ref()
-                                        .is_some_and(|(src, nm)| *src == entry.source && nm == &entry.name);
+                                    let is_sel = this.selected_startup_key.as_ref().is_some_and(
+                                        |(src, nm)| *src == entry.source && nm == &entry.name,
+                                    );
                                     let sel_src = entry.source;
                                     let sel_name = entry.name.clone();
                                     let toggle_entry = entry.clone();
@@ -428,9 +483,12 @@ pub fn render_startup_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> im
                                         .border_b_1()
                                         .border_color(pal.divider.alpha(0.5))
                                         .cursor_pointer()
-                                        .hover(|st| if is_sel { st } else { st.bg(pal.row_hover_bg) })
+                                        .hover(
+                                            |st| if is_sel { st } else { st.bg(pal.row_hover_bg) },
+                                        )
                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.selected_startup_key = Some((sel_src, sel_name.clone()));
+                                            this.selected_startup_key =
+                                                Some((sel_src, sel_name.clone()));
                                             cx.notify();
                                         }))
                                         .child(
@@ -462,28 +520,36 @@ pub fn render_startup_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> im
                                                         .child(ellipsis_text(entry.name.clone())),
                                                 ),
                                         )
-                                        .child(text_cell(160.0, if entry.publisher.is_empty() { "—".to_string() } else { entry.publisher.clone() }, pal.text_secondary))
-                                        .child(
-                                            div()
-                                                .w(px(104.0))
-                                                .flex_shrink_0()
-                                                .px_2p5()
-                                                .child(status_pill(
-                                                    if entry.enabled {
-                                                        s.startup_enabled
-                                                    } else {
-                                                        s.startup_disabled
-                                                    },
-                                                    entry.enabled,
-                                                    pal,
-                                                )),
-                                        )
+                                        .child(text_cell(
+                                            160.0,
+                                            if entry.publisher.is_empty() {
+                                                "—".to_string()
+                                            } else {
+                                                entry.publisher.clone()
+                                            },
+                                            pal.text_secondary,
+                                        ))
+                                        .child(div().w(px(104.0)).flex_shrink_0().px_2p5().child(
+                                            status_pill(
+                                                if entry.enabled {
+                                                    s.startup_enabled
+                                                } else {
+                                                    s.startup_disabled
+                                                },
+                                                entry.enabled,
+                                                pal,
+                                            ),
+                                        ))
                                         .child(text_cell(
                                             146.0,
                                             startup_source_label(entry.source, lang).to_string(),
                                             pal.text_muted,
                                         ))
-                                        .child(text_cell(220.0, entry.command.clone(), pal.text_muted))
+                                        .child(text_cell(
+                                            220.0,
+                                            entry.command.clone(),
+                                            pal.text_muted,
+                                        ))
                                         .child(
                                             h_flex()
                                                 .w(px(96.0))
@@ -499,13 +565,15 @@ pub fn render_startup_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> im
                                                         } else {
                                                             s.startup_enable
                                                         })
-                                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                                            this.action_toggle_startup(
-                                                                toggle_entry.clone(),
-                                                                window,
-                                                                cx,
-                                                            );
-                                                        })),
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                this.action_toggle_startup(
+                                                                    toggle_entry.clone(),
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        )),
                                                 ),
                                         )
                                         .into_any_element()
@@ -563,7 +631,10 @@ pub fn render_users_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> impl
         {
             continue;
         }
-        groups.entry((proc.session_id, user_lbl)).or_default().push(idx);
+        groups
+            .entry((proc.session_id, user_lbl))
+            .or_default()
+            .push(idx);
     }
 
     let user_count = groups.len();
@@ -773,14 +844,32 @@ pub fn render_users_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> impl
                                                     ),
                                             )
                                             .child(num_cell(78.0, "—".to_string(), pal.text_muted))
-                                            .child(num_cell(82.0, format_percent(*total_cpu), pal.text_primary))
-                                            .child(num_cell(106.0, format_memory_compact(*total_mem), pal.text_primary))
-                                            .child(num_cell(104.0, format_rate(*total_disk), pal.text_secondary))
-                                            .child(num_cell(78.0, format_percent(*total_gpu), pal.text_secondary))
+                                            .child(num_cell(
+                                                82.0,
+                                                format_percent(*total_cpu),
+                                                pal.text_primary,
+                                            ))
+                                            .child(num_cell(
+                                                106.0,
+                                                format_memory_compact(*total_mem),
+                                                pal.text_primary,
+                                            ))
+                                            .child(num_cell(
+                                                104.0,
+                                                format_rate(*total_disk),
+                                                pal.text_secondary,
+                                            ))
+                                            .child(num_cell(
+                                                78.0,
+                                                format_percent(*total_gpu),
+                                                pal.text_secondary,
+                                            ))
                                             .into_any_element()
                                     }
                                     UserDisplayRow::Process(proc_idx) => {
-                                        let Some(proc) = this.snapshot.processes.get(*proc_idx).cloned() else {
+                                        let Some(proc) =
+                                            this.snapshot.processes.get(*proc_idx).cloned()
+                                        else {
                                             return div().h(px(ROW_HEIGHT)).into_any_element();
                                         };
                                         let pkey = proc.key();
@@ -797,7 +886,9 @@ pub fn render_users_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> impl
                                             .metadata
                                             .as_deref()
                                             .and_then(|m| m.icon.as_ref())
-                                            .and_then(|ic| this.icon_cache.get_or_insert(ic, window));
+                                            .and_then(|ic| {
+                                                this.icon_cache.get_or_insert(ic, window)
+                                            });
                                         let cur_prio = this
                                             .selected_priority
                                             .filter(|(p, _)| *p == pid)
@@ -819,7 +910,9 @@ pub fn render_users_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> impl
                                             .border_b_1()
                                             .border_color(pal.divider.alpha(0.4))
                                             .cursor_pointer()
-                                            .hover(|st| if is_sel { st } else { st.bg(pal.row_hover_bg) })
+                                            .hover(|st| {
+                                                if is_sel { st } else { st.bg(pal.row_hover_bg) }
+                                            })
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.select_process_row(
                                                     Some(pkey),
@@ -852,17 +945,30 @@ pub fn render_users_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> impl
                                                     ),
                                             )
                                             .child(num_cell(78.0, pid.to_string(), pal.text_muted))
-                                            .child(num_cell(82.0, format_percent(proc.cpu_percent), pal.text_primary))
-                                            .child(num_cell(106.0, format_memory_compact(proc.memory_private_bytes), pal.text_primary))
+                                            .child(num_cell(
+                                                82.0,
+                                                format_percent(proc.cpu_percent),
+                                                pal.text_primary,
+                                            ))
+                                            .child(num_cell(
+                                                106.0,
+                                                format_memory_compact(proc.memory_private_bytes),
+                                                pal.text_primary,
+                                            ))
                                             .child(num_cell(
                                                 104.0,
                                                 format_rate(
-                                                    proc.disk_read_bytes_per_sec
-                                                        .saturating_add(proc.disk_write_bytes_per_sec),
+                                                    proc.disk_read_bytes_per_sec.saturating_add(
+                                                        proc.disk_write_bytes_per_sec,
+                                                    ),
                                                 ),
                                                 pal.text_secondary,
                                             ))
-                                            .child(num_cell(78.0, format_percent(gpu_val), pal.text_secondary))
+                                            .child(num_cell(
+                                                78.0,
+                                                format_percent(gpu_val),
+                                                pal.text_secondary,
+                                            ))
                                             .context_menu(move |menu, window, cx| {
                                                 populate_process_menu(
                                                     menu,
@@ -926,7 +1032,10 @@ pub fn render_details_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> im
         let a = &app.snapshot.processes[ai];
         let b = &app.snapshot.processes[bi];
         let ord = match sort_col {
-            DetailsSort::Name => a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()),
+            DetailsSort::Name => a
+                .name
+                .to_ascii_lowercase()
+                .cmp(&b.name.to_ascii_lowercase()),
             DetailsSort::Pid => a.pid.cmp(&b.pid),
             DetailsSort::Status => (a.status as u8).cmp(&(b.status as u8)),
             DetailsSort::User => a
@@ -992,7 +1101,11 @@ pub fn render_details_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> im
         })
         .into_any_element();
 
-    let sort_hdr = |id: &'static str, label: &'static str, col: DetailsSort, width: Option<f32>, right: bool| {
+    let sort_hdr = |id: &'static str,
+                    label: &'static str,
+                    col: DetailsSort,
+                    width: Option<f32>,
+                    right: bool| {
         let active = sort_col == col;
         let arrow = if active {
             match sort_dir {
@@ -1055,16 +1168,76 @@ pub fn render_details_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> im
                 .bg(p.header_bg)
                 .border_b_1()
                 .border_color(p.border_subtle)
-                .child(sort_hdr("det-name", s.col_name, DetailsSort::Name, Some(164.0), false))
-                .child(sort_hdr("det-pid", s.col_pid, DetailsSort::Pid, Some(60.0), true))
-                .child(sort_hdr("det-status", s.col_status, DetailsSort::Status, Some(90.0), false))
-                .child(sort_hdr("det-user", s.col_user, DetailsSort::User, Some(106.0), false))
-                .child(sort_hdr("det-cpu", s.col_cpu, DetailsSort::Cpu, Some(62.0), true))
-                .child(sort_hdr("det-mem", s.col_memory, DetailsSort::PrivateMem, Some(82.0), true))
-                .child(sort_hdr("det-ws", s.col_working_set, DetailsSort::WorkingSet, Some(106.0), true))
-                .child(sort_hdr("det-thr", s.col_threads, DetailsSort::Threads, Some(68.0), true))
-                .child(sort_hdr("det-hdl", s.col_handles, DetailsSort::Handles, Some(98.0), true))
-                .child(sort_hdr("det-prio", s.col_priority, DetailsSort::Priority, Some(82.0), true))
+                .child(sort_hdr(
+                    "det-name",
+                    s.col_name,
+                    DetailsSort::Name,
+                    Some(164.0),
+                    false,
+                ))
+                .child(sort_hdr(
+                    "det-pid",
+                    s.col_pid,
+                    DetailsSort::Pid,
+                    Some(60.0),
+                    true,
+                ))
+                .child(sort_hdr(
+                    "det-status",
+                    s.col_status,
+                    DetailsSort::Status,
+                    Some(90.0),
+                    false,
+                ))
+                .child(sort_hdr(
+                    "det-user",
+                    s.col_user,
+                    DetailsSort::User,
+                    Some(106.0),
+                    false,
+                ))
+                .child(sort_hdr(
+                    "det-cpu",
+                    s.col_cpu,
+                    DetailsSort::Cpu,
+                    Some(62.0),
+                    true,
+                ))
+                .child(sort_hdr(
+                    "det-mem",
+                    s.col_memory,
+                    DetailsSort::PrivateMem,
+                    Some(82.0),
+                    true,
+                ))
+                .child(sort_hdr(
+                    "det-ws",
+                    s.col_working_set,
+                    DetailsSort::WorkingSet,
+                    Some(106.0),
+                    true,
+                ))
+                .child(sort_hdr(
+                    "det-thr",
+                    s.col_threads,
+                    DetailsSort::Threads,
+                    Some(68.0),
+                    true,
+                ))
+                .child(sort_hdr(
+                    "det-hdl",
+                    s.col_handles,
+                    DetailsSort::Handles,
+                    Some(98.0),
+                    true,
+                ))
+                .child(sort_hdr(
+                    "det-prio",
+                    s.col_priority,
+                    DetailsSort::Priority,
+                    Some(82.0),
+                    true,
+                ))
                 .child(plain_hdr(s.col_description, None, false, &p)),
         )
         .child(
@@ -1084,11 +1257,8 @@ pub fn render_details_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> im
                             let entity = cx.entity();
                             range
                                 .map(|idx| {
-                                    let Some(proc): Option<ProcessInfo> = this
-                                        .snapshot
-                                        .processes
-                                        .get(indices[idx])
-                                        .cloned()
+                                    let Some(proc): Option<ProcessInfo> =
+                                        this.snapshot.processes.get(indices[idx]).cloned()
                                     else {
                                         return div().h(px(ROW_HEIGHT)).into_any_element();
                                     };
@@ -1106,11 +1276,7 @@ pub fn render_details_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> im
                                         .and_then(|m| m.file_description.as_deref())
                                         .unwrap_or("")
                                         .to_string();
-                                    let user = proc
-                                        .username
-                                        .as_deref()
-                                        .unwrap_or("—")
-                                        .to_string();
+                                    let user = proc.username.as_deref().unwrap_or("—").to_string();
                                     let cur_prio = this
                                         .selected_priority
                                         .filter(|(p, _)| *p == pid)
@@ -1135,7 +1301,9 @@ pub fn render_details_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> im
                                         .border_b_1()
                                         .border_color(pal.divider.alpha(0.45))
                                         .cursor_pointer()
-                                        .hover(|st| if is_sel { st } else { st.bg(pal.row_hover_bg) })
+                                        .hover(
+                                            |st| if is_sel { st } else { st.bg(pal.row_hover_bg) },
+                                        )
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.select_process_row(
                                                 Some(pkey),
@@ -1166,14 +1334,42 @@ pub fn render_details_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> im
                                                 ),
                                         )
                                         .child(num_cell(60.0, pid.to_string(), pal.text_muted))
-                                        .child(text_cell(90.0, status_label_i18n(proc.status, lang).to_string(), pal.text_secondary))
+                                        .child(text_cell(
+                                            90.0,
+                                            status_label_i18n(proc.status, lang).to_string(),
+                                            pal.text_secondary,
+                                        ))
                                         .child(text_cell(106.0, user, pal.text_secondary))
-                                        .child(num_cell(62.0, format_percent(proc.cpu_percent), pal.text_primary))
-                                        .child(num_cell(82.0, format_memory_compact(proc.memory_private_bytes), pal.text_primary))
-                                        .child(num_cell(106.0, format_memory_compact(proc.memory_working_set_bytes), pal.text_secondary))
-                                        .child(num_cell(68.0, format_count(u64::from(proc.thread_count)), pal.text_muted))
-                                        .child(num_cell(98.0, format_count(u64::from(proc.handle_count)), pal.text_muted))
-                                        .child(num_cell(82.0, proc.base_priority.to_string(), pal.text_muted))
+                                        .child(num_cell(
+                                            62.0,
+                                            format_percent(proc.cpu_percent),
+                                            pal.text_primary,
+                                        ))
+                                        .child(num_cell(
+                                            82.0,
+                                            format_memory_compact(proc.memory_private_bytes),
+                                            pal.text_primary,
+                                        ))
+                                        .child(num_cell(
+                                            106.0,
+                                            format_memory_compact(proc.memory_working_set_bytes),
+                                            pal.text_secondary,
+                                        ))
+                                        .child(num_cell(
+                                            68.0,
+                                            format_count(u64::from(proc.thread_count)),
+                                            pal.text_muted,
+                                        ))
+                                        .child(num_cell(
+                                            98.0,
+                                            format_count(u64::from(proc.handle_count)),
+                                            pal.text_muted,
+                                        ))
+                                        .child(num_cell(
+                                            82.0,
+                                            proc.base_priority.to_string(),
+                                            pal.text_muted,
+                                        ))
                                         .child(
                                             div()
                                                 .flex_1()
@@ -1244,12 +1440,19 @@ pub fn render_services_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> i
         .collect();
 
     services.sort_by(|a, b| {
-        let state_ord = match (a.state == ServiceState::Running, b.state == ServiceState::Running) {
+        let state_ord = match (
+            a.state == ServiceState::Running,
+            b.state == ServiceState::Running,
+        ) {
             (true, false) => Ordering::Less,
             (false, true) => Ordering::Greater,
             _ => Ordering::Equal,
         };
-        state_ord.then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+        state_ord.then_with(|| {
+            a.name
+                .to_ascii_lowercase()
+                .cmp(&b.name.to_ascii_lowercase())
+        })
     });
 
     let total_count = services.len();
@@ -1421,7 +1624,9 @@ pub fn render_services_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> i
                                         .border_b_1()
                                         .border_color(pal.divider.alpha(0.45))
                                         .cursor_pointer()
-                                        .hover(|st| if is_sel { st } else { st.bg(pal.row_hover_bg) })
+                                        .hover(
+                                            |st| if is_sel { st } else { st.bg(pal.row_hover_bg) },
+                                        )
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.selected_service_name = Some(sv_name.clone());
                                             cx.notify();
@@ -1473,17 +1678,13 @@ pub fn render_services_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> i
                                                 .text_color(pal.text_secondary)
                                                 .child(ellipsis_text(sv.display_name.clone())),
                                         )
-                                        .child(
-                                            div()
-                                                .w(px(112.0))
-                                                .flex_shrink_0()
-                                                .px_2p5()
-                                                .child(status_pill(
-                                                    service_state_label(sv.state, lang),
-                                                    is_running,
-                                                    pal,
-                                                )),
-                                        )
+                                        .child(div().w(px(112.0)).flex_shrink_0().px_2p5().child(
+                                            status_pill(
+                                                service_state_label(sv.state, lang),
+                                                is_running,
+                                                pal,
+                                            ),
+                                        ))
                                         .child(text_cell(
                                             102.0,
                                             service_start_type_label(sv.start_type, lang)
@@ -1504,29 +1705,56 @@ pub fn render_services_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> i
                                                 menu = menu
                                                     .item(
                                                         PopupMenuItem::new(s.services_stop)
-                                                            .icon(Icon::new(AppIcon::Pause).size(px(13.5)).my_auto().mr_1())
+                                                            .icon(
+                                                                Icon::new(AppIcon::Pause)
+                                                                    .size(px(13.5))
+                                                                    .my_auto()
+                                                                    .mr_1(),
+                                                            )
                                                             .on_click(move |_, window, cx| {
                                                                 e_stop.update(cx, |this, cx| {
-                                                                    this.action_stop_service(n2.clone(), window, cx);
+                                                                    this.action_stop_service(
+                                                                        n2.clone(),
+                                                                        window,
+                                                                        cx,
+                                                                    );
                                                                 });
                                                             }),
                                                     )
                                                     .item(
                                                         PopupMenuItem::new(s.services_restart)
-                                                            .icon(Icon::new(AppIcon::RefreshCw).size(px(13.5)).my_auto().mr_1())
+                                                            .icon(
+                                                                Icon::new(AppIcon::RefreshCw)
+                                                                    .size(px(13.5))
+                                                                    .my_auto()
+                                                                    .mr_1(),
+                                                            )
                                                             .on_click(move |_, window, cx| {
                                                                 e_restart.update(cx, |this, cx| {
-                                                                    this.action_restart_service(n3.clone(), window, cx);
+                                                                    this.action_restart_service(
+                                                                        n3.clone(),
+                                                                        window,
+                                                                        cx,
+                                                                    );
                                                                 });
                                                             }),
                                                     );
                                             } else {
                                                 menu = menu.item(
                                                     PopupMenuItem::new(s.services_start)
-                                                        .icon(Icon::new(AppIcon::Play).size(px(13.5)).my_auto().mr_1())
+                                                        .icon(
+                                                            Icon::new(AppIcon::Play)
+                                                                .size(px(13.5))
+                                                                .my_auto()
+                                                                .mr_1(),
+                                                        )
                                                         .on_click(move |_, window, cx| {
                                                             e_start.update(cx, |this, cx| {
-                                                                this.action_start_service(n1.clone(), window, cx);
+                                                                this.action_start_service(
+                                                                    n1.clone(),
+                                                                    window,
+                                                                    cx,
+                                                                );
                                                             });
                                                         }),
                                                 );
@@ -1534,10 +1762,17 @@ pub fn render_services_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> i
                                             if let Some(pid) = sv_pid {
                                                 menu = menu.separator().item(
                                                     PopupMenuItem::new(s.services_go_details)
-                                                        .icon(Icon::new(AppIcon::List).size(px(13.5)).my_auto().mr_1())
+                                                        .icon(
+                                                            Icon::new(AppIcon::List)
+                                                                .size(px(13.5))
+                                                                .my_auto()
+                                                                .mr_1(),
+                                                        )
                                                         .on_click(move |_, window, cx| {
                                                             e_det.update(cx, |this, cx| {
-                                                                this.jump_to_details_pid(pid, window, cx);
+                                                                this.jump_to_details_pid(
+                                                                    pid, window, cx,
+                                                                );
                                                             });
                                                         }),
                                                 );
@@ -1626,25 +1861,28 @@ fn render_tab_header(
                         .gap_2()
                         .flex_shrink_0()
                         .child(
-                            div()
-                                .w(px(210.0))
-                                .child(
-                                    Input::new(&app.extra_search_input)
-                                        .small()
-                                        .cleanable(true)
-                                        .prefix(
-                                            Icon::new(IconName::Search)
-                                                .xsmall()
-                                                .text_color(p.text_muted),
-                                        ),
-                                ),
+                            div().w(px(210.0)).child(
+                                Input::new(&app.extra_search_input)
+                                    .small()
+                                    .cleanable(true)
+                                    .prefix(
+                                        Icon::new(IconName::Search)
+                                            .xsmall()
+                                            .text_color(p.text_muted),
+                                    ),
+                            ),
                         )
                         .child(actions),
                 ),
         )
 }
 
-fn plain_hdr(label: &'static str, width: Option<f32>, right: bool, p: &ThemePalette) -> impl IntoElement {
+fn plain_hdr(
+    label: &'static str,
+    width: Option<f32>,
+    right: bool,
+    p: &ThemePalette,
+) -> impl IntoElement {
     h_flex()
         .map(|el| match width {
             Some(w) => el.w(px(w)).flex_shrink_0(),

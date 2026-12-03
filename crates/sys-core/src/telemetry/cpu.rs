@@ -200,7 +200,8 @@ impl CpuCollector {
                     // Update per-core percentages from `"<group>,<core>"` instances when present.
                     for (inst, &val) in &util_map {
                         if let Some((grp_s, core_s)) = inst.split_once(',')
-                            && let (Ok(grp), Ok(core)) = (grp_s.parse::<usize>(), core_s.parse::<usize>())
+                            && let (Ok(grp), Ok(core)) =
+                                (grp_s.parse::<usize>(), core_s.parse::<usize>())
                         {
                             let idx = grp.saturating_mul(64).saturating_add(core);
                             if let Some(slot) = per_core_percent.get_mut(idx) {

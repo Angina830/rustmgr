@@ -147,37 +147,35 @@ impl AppHistoryTracker {
             }
             let key = proc.key();
             let fallback_name_key = proc.name.to_ascii_lowercase();
-            let app_key = if let Some(path) =
-                proc.metadata.as_deref().and_then(|m| m.exe_path.as_deref())
-            {
-                let path_key = path.to_string_lossy().to_ascii_lowercase();
-                if path_key != fallback_name_key {
-                    self.name_to_path_key
-                        .insert(fallback_name_key.clone(), path_key.clone());
-                }
-                path_key
-            } else if let Some(known_path) = self.name_to_path_key.get(&fallback_name_key) {
-                known_path.clone()
-            } else {
-                fallback_name_key.clone()
-            };
+            let app_key =
+                if let Some(path) = proc.metadata.as_deref().and_then(|m| m.exe_path.as_deref()) {
+                    let path_key = path.to_string_lossy().to_ascii_lowercase();
+                    if path_key != fallback_name_key {
+                        self.name_to_path_key
+                            .insert(fallback_name_key.clone(), path_key.clone());
+                    }
+                    path_key
+                } else if let Some(known_path) = self.name_to_path_key.get(&fallback_name_key) {
+                    known_path.clone()
+                } else {
+                    fallback_name_key.clone()
+                };
 
             let cur_cpu_ms = proc.cpu_time_100ns / 10_000;
             let cur_read = proc.total_read_bytes;
             let cur_write = proc.total_write_bytes;
 
-            let (d_cpu_ms, d_read, d_write) = if let Some(&(p_cpu, p_read, p_write)) =
-                self.prev_proc_totals.get(&key)
-            {
-                (
-                    cur_cpu_ms.saturating_sub(p_cpu),
-                    cur_read.saturating_sub(p_read),
-                    cur_write.saturating_sub(p_write),
-                )
-            } else {
-                // First time seeing this running process: seed its already-accumulated totals.
-                (cur_cpu_ms, cur_read, cur_write)
-            };
+            let (d_cpu_ms, d_read, d_write) =
+                if let Some(&(p_cpu, p_read, p_write)) = self.prev_proc_totals.get(&key) {
+                    (
+                        cur_cpu_ms.saturating_sub(p_cpu),
+                        cur_read.saturating_sub(p_read),
+                        cur_write.saturating_sub(p_write),
+                    )
+                } else {
+                    // First time seeing this running process: seed its already-accumulated totals.
+                    (cur_cpu_ms, cur_read, cur_write)
+                };
             next_proc_totals.insert(key, (cur_cpu_ms, cur_read, cur_write));
 
             let mem_sum = active_mem_by_app.entry(app_key.clone()).or_insert(0);
@@ -190,10 +188,7 @@ impl AppHistoryTracker {
                     app_key: app_key.clone(),
                     display_name: proc.display_name().to_string(),
                     image_name: proc.name.clone(),
-                    exe_path: proc
-                        .metadata
-                        .as_deref()
-                        .and_then(|m| m.exe_path.clone()),
+                    exe_path: proc.metadata.as_deref().and_then(|m| m.exe_path.clone()),
                     ..AppHistoryEntry::default()
                 });
             if entry.display_name.eq_ignore_ascii_case(&entry.image_name) {
@@ -203,10 +198,7 @@ impl AppHistoryTracker {
                 }
             }
             if entry.exe_path.is_none() {
-                entry.exe_path = proc
-                    .metadata
-                    .as_deref()
-                    .and_then(|m| m.exe_path.clone());
+                entry.exe_path = proc.metadata.as_deref().and_then(|m| m.exe_path.clone());
             }
             entry.total_cpu_ms = entry.total_cpu_ms.saturating_add(d_cpu_ms);
             entry.total_read_bytes = entry.total_read_bytes.saturating_add(d_read);
@@ -231,8 +223,9 @@ impl AppHistoryTracker {
             if let Some(old_entry) = self.entries.remove(&old_key)
                 && let Some(new_entry) = self.entries.get_mut(&new_key)
             {
-                new_entry.total_cpu_ms =
-                    new_entry.total_cpu_ms.saturating_add(old_entry.total_cpu_ms);
+                new_entry.total_cpu_ms = new_entry
+                    .total_cpu_ms
+                    .saturating_add(old_entry.total_cpu_ms);
                 new_entry.total_read_bytes = new_entry
                     .total_read_bytes
                     .saturating_add(old_entry.total_read_bytes);

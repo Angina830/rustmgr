@@ -122,10 +122,8 @@ impl ProcessCollector {
             self.prev_samples.len().max(128),
             Default::default(),
         );
-        let mut next_eco = FxHashMap::with_capacity_and_hasher(
-            self.eco_cache.len().max(128),
-            Default::default(),
-        );
+        let mut next_eco =
+            FxHashMap::with_capacity_and_hasher(self.eco_cache.len().max(128), Default::default());
         let mut active_keys = FxHashSet::with_capacity_and_hasher(
             self.prev_samples.len().max(128),
             Default::default(),

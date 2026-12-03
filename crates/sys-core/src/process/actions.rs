@@ -723,7 +723,8 @@ mod tests {
 
         let expanded = expand_env_vars(r"%SystemRoot%\explorer.exe");
         assert!(
-            !expanded.contains("%SystemRoot%") && expanded.to_ascii_lowercase().ends_with("explorer.exe"),
+            !expanded.contains("%SystemRoot%")
+                && expanded.to_ascii_lowercase().ends_with("explorer.exe"),
             "expected SystemRoot expansion, got '{expanded}'"
         );
         assert_eq!(

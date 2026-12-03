@@ -575,9 +575,8 @@ impl RustMgrApp {
                     let measured_ms = now.duration_since(app.last_tick_at).as_secs_f32() * 1000.0;
                     let target_ms = app.prefs.poll_interval_ms as f32;
                     if measured_ms >= target_ms * 0.5 && measured_ms <= target_ms * 1.8 {
-                        app.tick_interval_ms =
-                            (app.tick_interval_ms * 0.7 + measured_ms * 0.3)
-                                .clamp(target_ms * 0.75, target_ms * 1.35);
+                        app.tick_interval_ms = (app.tick_interval_ms * 0.7 + measured_ms * 0.3)
+                            .clamp(target_ms * 0.75, target_ms * 1.35);
                     } else {
                         app.tick_interval_ms = target_ms;
                     }
@@ -645,24 +644,25 @@ impl RustMgrApp {
                 .clean_on_escape()
         });
 
-        let search_sub =
-            cx.subscribe(&search_input, |this, input, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Change) {
-                    this.search_query = input.read(cx).value();
-                    this.pinned_anchor = None;
-                    this.projected_dirty = true;
-                    this.reset_process_scroll_to_top();
-                    cx.notify();
-                }
-            });
+        let search_sub = cx.subscribe(&search_input, |this, input, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.search_query = input.read(cx).value();
+                this.pinned_anchor = None;
+                this.projected_dirty = true;
+                this.reset_process_scroll_to_top();
+                cx.notify();
+            }
+        });
 
-        let extra_search_sub =
-            cx.subscribe(&extra_search_input, |this, input, event: &InputEvent, cx| {
+        let extra_search_sub = cx.subscribe(
+            &extra_search_input,
+            |this, input, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
                     this.extra_search_query = input.read(cx).value();
                     cx.notify();
                 }
-            });
+            },
+        );
 
         let initial_sidebar_w = if prefs.sidebar_collapsed {
             SIDEBAR_COLLAPSED_WIDTH
@@ -749,8 +749,12 @@ impl RustMgrApp {
     /// Prunes exited process keys from sets so long-running sessions never grow unbounded.
     fn prune_stale_state(&mut self) {
         if self.collapsed_tree_nodes.len() > 64 {
-            let live: FxHashSet<ProcessKey> =
-                self.snapshot.processes.iter().map(ProcessInfo::key).collect();
+            let live: FxHashSet<ProcessKey> = self
+                .snapshot
+                .processes
+                .iter()
+                .map(ProcessInfo::key)
+                .collect();
             self.collapsed_tree_nodes.retain(|k| live.contains(k));
         }
         // If selected process exited, keep closing snapshot briefly and animate inspector shut.
@@ -1050,11 +1054,7 @@ impl RustMgrApp {
     }
 
     /// Resets all process table columns back to their default widths.
-    pub(crate) fn reset_all_column_widths(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn reset_all_column_widths(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.prefs.column_widths = ProcessColumnWidths::default();
         self.prefs.save();
         self.notify_info(tr(self.prefs.language).notif_columns_reset, window, cx);
@@ -1174,11 +1174,7 @@ impl RustMgrApp {
         self.tick_interval_ms = ms as f32;
         self.poller.set_interval(Duration::from_millis(ms));
         self.prefs.save();
-        self.notify_info(
-            format!("{:.1}s", ms as f64 / 1000.0),
-            window,
-            cx,
-        );
+        self.notify_info(format!("{:.1}s", ms as f64 / 1000.0), window, cx);
         cx.notify();
     }
 
@@ -1868,11 +1864,7 @@ impl RustMgrApp {
     ) {
         let s = tr(self.prefs.language);
         let Some(path) = path else {
-            self.notify_error(
-                format!("{}: {name}", s.notif_path_unavailable),
-                window,
-                cx,
-            );
+            self.notify_error(format!("{}: {name}", s.notif_path_unavailable), window, cx);
             return;
         };
         self.run_process_action(
@@ -1905,8 +1897,8 @@ impl RustMgrApp {
                 if matches!(event, InputEvent::PressEnter { .. }) {
                     let cmd = input.read(cx).value().to_string();
                     if !cmd.trim().is_empty() {
-                        let (claimed, elevated) =
-                            state_for_enter.update(cx, |st, _| (st.try_claim_submit(), st.elevated));
+                        let (claimed, elevated) = state_for_enter
+                            .update(cx, |st, _| (st.try_claim_submit(), st.elevated));
                         if claimed {
                             window.close_dialog(cx);
                             this.action_run_new_task(cmd, elevated, window, cx);
@@ -2296,10 +2288,7 @@ impl RustMgrApp {
                                             .items_center()
                                             .gap_1()
                                             .child(
-                                                div()
-                                                    .size(px(6.0))
-                                                    .rounded_full()
-                                                    .bg(p.chart_cpu),
+                                                div().size(px(6.0)).rounded_full().bg(p.chart_cpu),
                                             )
                                             .child(format!(
                                                 "{} {}",
@@ -2324,13 +2313,11 @@ impl RustMgrApp {
                                             )),
                                     )
                                     .when(show_uptime, |el| {
-                                        el.child(
-                                            div().whitespace_nowrap().child(format!(
-                                                "{} {}",
-                                                s.uptime_word,
-                                                format_uptime(snap.cpu.uptime_seconds)
-                                            )),
-                                        )
+                                        el.child(div().whitespace_nowrap().child(format!(
+                                            "{} {}",
+                                            s.uptime_word,
+                                            format_uptime(snap.cpu.uptime_seconds)
+                                        )))
                                     }),
                             )
                     }),
@@ -2355,7 +2342,13 @@ impl RustMgrApp {
                     .child(
                         Button::new("footer-pause")
                             .xsmall()
-                            .map(|b| if self.is_paused { b.warning() } else { b.ghost() })
+                            .map(|b| {
+                                if self.is_paused {
+                                    b.warning()
+                                } else {
+                                    b.ghost()
+                                }
+                            })
                             .icon(Icon::new(if self.is_paused {
                                 AppIcon::Play
                             } else {
@@ -2751,7 +2744,11 @@ mod tests {
         // processes (like webwallpaper64.exe) appear directly at the top!
         assert!(!effective_group_by_type_for_sort(true, None, cpu));
         assert!(!effective_group_by_type_for_sort(true, None, mem));
-        assert!(!effective_group_by_type_for_sort(true, None, UiSortColumn::Gpu));
+        assert!(!effective_group_by_type_for_sort(
+            true,
+            None,
+            UiSortColumn::Gpu
+        ));
 
         // Name sort honors persisted preference.
         assert!(effective_group_by_type_for_sort(true, None, name));

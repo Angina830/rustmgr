@@ -244,9 +244,12 @@ fn build_tree_rows_by_gpu(
         }
     }
 
-    roots.sort_by(|&a, &b| compare_by_gpu(&processes[a], &processes[b], per_process_gpu, direction));
+    roots
+        .sort_by(|&a, &b| compare_by_gpu(&processes[a], &processes[b], per_process_gpu, direction));
     for list in &mut children {
-        list.sort_by(|&a, &b| compare_by_gpu(&processes[a], &processes[b], per_process_gpu, direction));
+        list.sort_by(|&a, &b| {
+            compare_by_gpu(&processes[a], &processes[b], per_process_gpu, direction)
+        });
     }
 
     let mut out = Vec::with_capacity(processes.len());
@@ -511,9 +514,12 @@ pub fn project_process_rows(
                         }
                         .min(member_count);
 
-                        for (kid_pos, &idx) in group.member_indices.iter().take(visible_kids).enumerate() {
+                        for (kid_pos, &idx) in
+                            group.member_indices.iter().take(visible_kids).enumerate()
+                        {
                             let stagger = (kid_pos as f32 / visible_kids.max(1) as f32) * 0.25;
-                            let row_anim = ((anim_frac - stagger) / (1.0 - stagger)).clamp(0.15, 1.0);
+                            let row_anim =
+                                ((anim_frac - stagger) / (1.0 - stagger)).clamp(0.15, 1.0);
                             out.push(ProcessDisplayRow::Process {
                                 index: idx,
                                 depth: 1,
@@ -808,7 +814,10 @@ fn anchor_top_level_block(rows: &mut Vec<ProcessDisplayRow>, cur_idx: usize, anc
     // Restrict target slot to the same CategoryHeader section (if categories exist).
     let mut sec_start = cur_idx;
     while sec_start > 0 {
-        if matches!(rows[sec_start - 1], ProcessDisplayRow::CategoryHeader { .. }) {
+        if matches!(
+            rows[sec_start - 1],
+            ProcessDisplayRow::CategoryHeader { .. }
+        ) {
             break;
         }
         sec_start -= 1;
@@ -915,7 +924,14 @@ mod tests {
             mock_proc(10, 1, 1, "chrome.exe", ProcessCategory::App, 1.0),
             mock_proc(11, 10, 2, "chrome.exe", ProcessCategory::App, 9.0),
             mock_proc(20, 1, 3, "svchost.exe", ProcessCategory::Windows, 0.5),
-            mock_proc(0, 0, 0, "System Idle Process", ProcessCategory::Windows, 90.0),
+            mock_proc(
+                0,
+                0,
+                0,
+                "System Idle Process",
+                ProcessCategory::Windows,
+                90.0,
+            ),
         ];
         let mut gpu = FxHashMap::default();
         gpu.insert(10, 4.0);
@@ -989,7 +1005,14 @@ mod tests {
     fn group_by_type_false_sorts_background_above_apps_by_cpu() {
         let procs = vec![
             mock_proc(10, 1, 1, "notepad.exe", ProcessCategory::App, 0.5),
-            mock_proc(20, 1, 2, "webwallpaper64.exe", ProcessCategory::Background, 14.0),
+            mock_proc(
+                20,
+                1,
+                2,
+                "webwallpaper64.exe",
+                ProcessCategory::Background,
+                14.0,
+            ),
         ];
         let gpu = FxHashMap::default();
         let mut searcher = ProcessSearcher::new();
@@ -1097,7 +1120,10 @@ mod tests {
         );
         match &proj.rows[1] {
             ProcessDisplayRow::Process { index, .. } => {
-                assert_eq!(procs[*index].pid, 10, "expanded child must stay anchored at 1");
+                assert_eq!(
+                    procs[*index].pid, 10,
+                    "expanded child must stay anchored at 1"
+                );
             }
             other => panic!("expected expanded child at index 1, got {other:?}"),
         }
@@ -1128,8 +1154,16 @@ mod tests {
         );
         match (&tree_proj.rows[0], &tree_proj.rows[1]) {
             (
-                ProcessDisplayRow::Process { index: i0, depth: 0, .. },
-                ProcessDisplayRow::Process { index: i1, depth: 1, .. },
+                ProcessDisplayRow::Process {
+                    index: i0,
+                    depth: 0,
+                    ..
+                },
+                ProcessDisplayRow::Process {
+                    index: i1,
+                    depth: 1,
+                    ..
+                },
             ) => {
                 assert_eq!(tree_procs[*i0].pid, 100);
                 assert_eq!(tree_procs[*i1].pid, 101);
