@@ -24,7 +24,7 @@ use windows_sys::Win32::System::Registry::{
 };
 
 use crate::win32::handle::{OwnedHandle, OwnedRegKey};
-use crate::win32::strings::{from_wide_null, from_wide_ptr, to_wide_null};
+use crate::win32::strings::{from_wide_null, to_wide_null};
 
 /// `IOCTL_STORAGE_QUERY_PROPERTY` control code (`CTL_CODE(IOCTL_STORAGE_BASE, 0x0500, METHOD_BUFFERED, FILE_ANY_ACCESS)`).
 const IOCTL_STORAGE_QUERY_PROPERTY: u32 = 0x002D_1400;
@@ -86,6 +86,9 @@ pub struct DiskTelemetry {
     pub volumes: Vec<LogicalVolumeInfo>,
 }
 
+/// Refresh logical volume free-space queries every N ticks (free space changes slowly).
+const VOLUME_REFRESH_STRIDE: u32 = 5;
+
 /// Stateful PDH disk performance collector using locale-independent English counter names.
 pub struct DiskCollector {
     query: PDH_HQUERY,
@@ -98,6 +101,8 @@ pub struct DiskCollector {
     pdh_scratch: Vec<u8>,
     /// Static `(model, media_type)` cached once by physical disk index (`0`, `1`, ...).
     disk_static_info: FxHashMap<u32, (String, String)>,
+    cached_volumes: Vec<LogicalVolumeInfo>,
+    ticks_until_volume_refresh: u32,
 }
 
 // SAFETY: `PDH_HQUERY` and `PDH_HCOUNTER` are opaque handles accessed exclusively from the
@@ -140,6 +145,8 @@ impl DiskCollector {
             primed,
             pdh_scratch: Vec::with_capacity(16 * 1024),
             disk_static_info,
+            cached_volumes: Vec::new(),
+            ticks_until_volume_refresh: 0,
         }
     }
 
@@ -154,13 +161,25 @@ impl DiskCollector {
             primed: false,
             pdh_scratch: Vec::new(),
             disk_static_info,
+            cached_volumes: Vec::new(),
+            ticks_until_volume_refresh: 0,
         }
+    }
+
+    /// Forces the next [`Self::collect`] tick to refresh logical volume capacities immediately.
+    pub fn invalidate_volume_cache(&mut self) {
+        self.ticks_until_volume_refresh = 0;
     }
 
     /// Collects live physical disk throughput/activity and logical volume capacities.
     #[must_use]
     pub fn collect(&mut self) -> DiskTelemetry {
-        let volumes = collect_logical_volumes();
+        if self.ticks_until_volume_refresh == 0 || self.cached_volumes.is_empty() {
+            self.cached_volumes = collect_logical_volumes();
+            self.ticks_until_volume_refresh = VOLUME_REFRESH_STRIDE;
+        }
+        self.ticks_until_volume_refresh = self.ticks_until_volume_refresh.saturating_sub(1);
+        let volumes = self.cached_volumes.clone();
         let mut out = DiskTelemetry {
             volumes,
             ..DiskTelemetry::default()
@@ -408,13 +427,17 @@ pub(crate) fn add_english_counter(query: PDH_HQUERY, path: &str) -> PDH_HCOUNTER
     }
 }
 
-pub(crate) fn read_pdh_array_with_buf(
+/// Iterates over every formatted PDH array item without allocating a `HashMap` or per-item `String`s,
+/// reusing a single UTF-8 scratch buffer for instance names.
+pub(crate) fn for_each_pdh_array_item<F>(
     counter: PDH_HCOUNTER,
     raw: &mut Vec<u8>,
-) -> FxHashMap<String, f64> {
-    let mut result = FxHashMap::default();
+    mut on_item: F,
+) where
+    F: FnMut(&str, f64),
+{
     if counter.is_null() {
-        return result;
+        return;
     }
 
     let mut buf_size = 0u32;
@@ -430,7 +453,7 @@ pub(crate) fn read_pdh_array_with_buf(
         )
     };
     if status != PDH_MORE_DATA || buf_size == 0 || item_count == 0 {
-        return result;
+        return;
     }
 
     let needed = buf_size as usize;
@@ -448,20 +471,31 @@ pub(crate) fn read_pdh_array_with_buf(
         )
     };
     if status != ERROR_SUCCESS {
-        return result;
+        return;
     }
 
     let items_ptr = raw.as_ptr().cast::<PDH_FMT_COUNTERVALUE_ITEM_W>();
+    let mut name_buf = String::with_capacity(96);
     for i in 0..(item_count as usize) {
         // SAFETY: `item_count` entries were populated by PDH inside `raw`.
         let item = unsafe { &*items_ptr.add(i) };
         if item.FmtValue.CStatus == ERROR_SUCCESS {
-            // SAFETY: `szName` points to a NUL-terminated UTF-16 string inside `raw`.
-            let name = unsafe { from_wide_ptr(item.szName) };
             // SAFETY: Requested `PDH_FMT_DOUBLE`, so `doubleValue` union variant is active.
             let value = unsafe { item.FmtValue.Anonymous.doubleValue };
-            if value.is_finite() {
-                result.insert(name, value);
+            if value.is_finite() && !item.szName.is_null() {
+                name_buf.clear();
+                // SAFETY: `szName` points to a NUL-terminated UTF-16 string inside `raw`.
+                let mut len = 0usize;
+                unsafe {
+                    while *item.szName.add(len) != 0 {
+                        len += 1;
+                    }
+                    let slice = std::slice::from_raw_parts(item.szName, len);
+                    for decoded in char::decode_utf16(slice.iter().copied()) {
+                        name_buf.push(decoded.unwrap_or(char::REPLACEMENT_CHARACTER));
+                    }
+                }
+                on_item(&name_buf, value);
             }
         }
     }
@@ -470,6 +504,16 @@ pub(crate) fn read_pdh_array_with_buf(
         raw.truncate(needed);
         raw.shrink_to(256 * 1024);
     }
+}
+
+pub(crate) fn read_pdh_array_with_buf(
+    counter: PDH_HCOUNTER,
+    raw: &mut Vec<u8>,
+) -> FxHashMap<String, f64> {
+    let mut result = FxHashMap::default();
+    for_each_pdh_array_item(counter, raw, |name, value| {
+        result.insert(name.to_string(), value);
+    });
     result
 }
 

@@ -19,6 +19,7 @@ use gpui::{
     InspectorElementId, IntoElement, LayoutId, Pixels, ShapedLine, SharedString, Size, Style,
     TextRun, Window, px,
 };
+use smallvec::SmallVec;
 
 const ELLIPSIS: &str = "…";
 
@@ -67,7 +68,7 @@ fn normalize_single_line(s: SharedString) -> SharedString {
 /// Internal layout state retained across `request_layout` and `paint`.
 pub struct EllipsisState {
     full_text: SharedString,
-    base_runs: Vec<TextRun>,
+    base_runs: SmallVec<[TextRun; 2]>,
     font: Font,
     font_size: Pixels,
     line_height: Pixels,
@@ -99,7 +100,7 @@ impl EllipsisState {
 
 /// Ensures `runs` sums to exactly `text.len()` and every cumulative offset lands
 /// on a valid UTF-8 character boundary.
-fn sanitize_runs(text: &str, runs: &mut Vec<TextRun>, fallback: &TextRun) {
+fn sanitize_runs(text: &str, runs: &mut SmallVec<[TextRun; 2]>, fallback: &TextRun) {
     let total_len = text.len();
     if total_len == 0 {
         runs.clear();
@@ -153,7 +154,7 @@ fn truncate_runs_to_prefix(
     truncated: &str,
     prefix_bytes: usize,
     suffix_bytes: usize,
-    runs: &mut Vec<TextRun>,
+    runs: &mut SmallVec<[TextRun; 2]>,
     fallback: &TextRun,
 ) {
     let mut remaining = prefix_bytes;
@@ -208,11 +209,11 @@ impl Element for EllipsisText {
             .to_pixels(font_size.into(), window.rem_size());
         let font = text_style.font();
 
-        let (full_text, mut base_runs) = match &self.suffix {
+        let (full_text, mut base_runs): (SharedString, SmallVec<[TextRun; 2]>) = match &self.suffix {
             Some((sub, sub_color)) if !sub.is_empty() => {
                 let sep = "  ";
                 let full = SharedString::from(format!("{}{sep}{sub}", self.primary));
-                let mut runs = Vec::with_capacity(2);
+                let mut runs = SmallVec::new();
                 if !self.primary.is_empty() {
                     runs.push(text_style.to_run(self.primary.len()));
                 }
@@ -223,11 +224,10 @@ impl Element for EllipsisText {
             }
             _ => {
                 let full = self.primary.clone();
-                let runs = if full.is_empty() {
-                    Vec::new()
-                } else {
-                    vec![text_style.to_run(full.len())]
-                };
+                let mut runs = SmallVec::new();
+                if !full.is_empty() {
+                    runs.push(text_style.to_run(full.len()));
+                }
                 (full, runs)
             }
         };
@@ -317,11 +317,12 @@ impl Element for EllipsisText {
             .first()
             .cloned()
             .unwrap_or_else(|| window.text_style().to_run(0));
-        let mut runs = st.base_runs.clone();
-        let mut trunc_text = {
+        let mut raw_runs: Vec<TextRun> = st.base_runs.iter().cloned().collect();
+        let trunc_text = {
             let mut wrapper = cx.text_system().line_wrapper(st.font.clone(), st.font_size);
-            wrapper.truncate_line(st.full_text.clone(), avail_w, ELLIPSIS, &mut runs)
+            wrapper.truncate_line(st.full_text.clone(), avail_w, ELLIPSIS, &mut raw_runs)
         };
+        let mut runs: SmallVec<[TextRun; 2]> = raw_runs.into_iter().collect();
         sanitize_runs(&trunc_text, &mut runs, &fallback_run);
 
         let mut shaped = window
@@ -329,32 +330,48 @@ impl Element for EllipsisText {
             .shape_line(trunc_text.clone(), st.font_size, &runs, None);
 
         // Guard against minor kerning/bold advance discrepancies between per-char
-        // wrapper widths and actual DirectWrite shaped width.
+        // wrapper widths and actual DirectWrite shaped width using binary search
+        // on UTF-8 char boundaries (O(log N) shapings instead of O(N)).
         if shaped.width > avail_w + px(0.5) && trunc_text.ends_with(ELLIPSIS) {
-            let mut prefix_len = trunc_text.len() - ELLIPSIS.len();
-            while prefix_len > 0 && shaped.width > avail_w + px(0.5) {
-                let Some((prev_idx, _)) = trunc_text[..prefix_len].char_indices().next_back()
-                else {
-                    break;
-                };
-                prefix_len = prev_idx;
-                let candidate =
-                    SharedString::from(format!("{}{ELLIPSIS}", &trunc_text[..prefix_len]));
+            let prefix_end = trunc_text.len() - ELLIPSIS.len();
+            let mut boundaries: SmallVec<[usize; 64]> =
+                trunc_text[..prefix_end].char_indices().map(|(i, _)| i).collect();
+            boundaries.push(prefix_end);
+
+            let mut lo = 0usize;
+            let mut hi = boundaries.len().saturating_sub(1);
+            let mut best: Option<ShapedLine> = None;
+
+            while lo <= hi {
+                let mid = lo + (hi - lo) / 2;
+                let cut = boundaries[mid];
+                let candidate = SharedString::from(format!("{}{ELLIPSIS}", &trunc_text[..cut]));
                 let mut candidate_runs = st.base_runs.clone();
                 truncate_runs_to_prefix(
                     &candidate,
-                    prefix_len,
+                    cut,
                     ELLIPSIS.len(),
                     &mut candidate_runs,
                     &fallback_run,
                 );
-                shaped = window.text_system().shape_line(
-                    candidate.clone(),
+                let cand_shaped = window.text_system().shape_line(
+                    candidate,
                     st.font_size,
                     &candidate_runs,
                     None,
                 );
-                trunc_text = candidate;
+                if cand_shaped.width <= avail_w + px(0.5) {
+                    best = Some(cand_shaped);
+                    lo = mid + 1;
+                } else if mid == 0 {
+                    best = Some(cand_shaped);
+                    break;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+            if let Some(b) = best {
+                shaped = b;
             }
         }
 
@@ -390,7 +407,7 @@ mod tests {
         // Cyrillic string where char boundaries are 0, 2, 4, ...
         let text = "Кодир. видео";
         let fallback = dummy_run(0);
-        let mut runs = vec![dummy_run(3)];
+        let mut runs: SmallVec<[TextRun; 2]> = smallvec::smallvec![dummy_run(3)];
         sanitize_runs(text, &mut runs, &fallback);
 
         let sum: usize = runs.iter().map(|r| r.len).sum();
@@ -406,7 +423,8 @@ mod tests {
     fn sanitize_runs_handles_emoji_and_empty() {
         let emoji = "🚀Запуск🔥";
         let fallback = dummy_run(0);
-        let mut runs = vec![dummy_run(2), dummy_run(3), dummy_run(1)];
+        let mut runs: SmallVec<[TextRun; 2]> =
+            smallvec::smallvec![dummy_run(2), dummy_run(3), dummy_run(1)];
         sanitize_runs(emoji, &mut runs, &fallback);
         assert_eq!(runs.iter().map(|r| r.len).sum::<usize>(), emoji.len());
         let mut off = 0;
@@ -415,7 +433,7 @@ mod tests {
             assert!(emoji.is_char_boundary(off));
         }
 
-        let mut empty_runs = vec![dummy_run(5)];
+        let mut empty_runs: SmallVec<[TextRun; 2]> = smallvec::smallvec![dummy_run(5)];
         sanitize_runs("", &mut empty_runs, &fallback);
         assert!(empty_runs.is_empty());
     }
@@ -425,7 +443,8 @@ mod tests {
         let primary = "Проводник"; // 18 bytes
         let suffix = "  explorer.exe"; // 14 bytes
         let fallback = dummy_run(0);
-        let base = vec![dummy_run(primary.len()), dummy_run(suffix.len())];
+        let base: SmallVec<[TextRun; 2]> =
+            smallvec::smallvec![dummy_run(primary.len()), dummy_run(suffix.len())];
 
         // Case 1: truncated inside suffix ("Проводник  exp…")
         let truncated1 = "Проводник  exp…";

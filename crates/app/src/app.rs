@@ -305,6 +305,149 @@ pub const UPDATE_SPEEDS_MS: [(u64, &str); 3] = [(500, "0.5s"), (1000, "1.0s"), (
 const SIDEBAR_EXPANDED_WIDTH: f32 = 228.0;
 const SIDEBAR_COLLAPSED_WIDTH: f32 = 52.0;
 const MOTION_DURATION_MS: f32 = 180.0;
+/// Frame pacing for continuous Performance oscilloscope scrolling (~30 FPS).
+/// A 60-second chart advances ~12 px/sec (~0.4 px/frame at 30 FPS), staying sub-pixel smooth
+/// while avoiding 165 Hz full-window re-renders and Lyon path tessellation on high-refresh monitors.
+const PERF_CHART_FRAME_INTERVAL: Duration = Duration::from_millis(33);
+
+/// Cached `f32` ring-buffer slices for a single physical disk.
+#[derive(Clone, Default)]
+pub(crate) struct CachedDiskSeries {
+    pub(crate) active: Arc<[f32]>,
+    pub(crate) read: Arc<[f32]>,
+    pub(crate) write: Arc<[f32]>,
+}
+
+/// Cached `f32` ring-buffer slices for a single network interface.
+#[derive(Clone, Default)]
+pub(crate) struct CachedNetworkSeries {
+    pub(crate) recv: Arc<[f32]>,
+    pub(crate) sent: Arc<[f32]>,
+}
+
+/// Cached `Arc<[f32]>` series derived from `SystemSnapshot::history` once per telemetry tick
+/// so Performance animation frames never allocate or convert ring buffers per frame.
+#[derive(Default)]
+pub(crate) struct PerfChartCache {
+    pub(crate) sequence: u64,
+    pub(crate) cpu_total: Arc<[f32]>,
+    pub(crate) cpu_per_core: Vec<Arc<[f32]>>,
+    pub(crate) memory_percent: Arc<[f32]>,
+    pub(crate) disk_active_percent: Arc<[f32]>,
+    pub(crate) disk_throughput: Arc<[f32]>,
+    pub(crate) network_recv: Arc<[f32]>,
+    pub(crate) network_sent: Arc<[f32]>,
+    pub(crate) gpu_percent: Arc<[f32]>,
+    pub(crate) disks: FxHashMap<String, CachedDiskSeries>,
+    pub(crate) networks: FxHashMap<u64, CachedNetworkSeries>,
+    pub(crate) gpus: FxHashMap<(i32, u32), Arc<[f32]>>,
+}
+
+impl PerfChartCache {
+    fn sync_from(&mut self, snap: &SystemSnapshot) {
+        if self.sequence == snap.sequence && snap.sequence != 0 {
+            return;
+        }
+        let hist = &snap.history;
+        self.sequence = snap.sequence;
+        self.cpu_total = hist.cpu_total.to_vec().into();
+        self.cpu_per_core = hist
+            .cpu_per_core
+            .iter()
+            .map(|rb| rb.to_vec().into())
+            .collect();
+        self.memory_percent = hist.memory_percent.to_vec().into();
+        self.disk_active_percent = hist.disk_active_percent.to_vec().into();
+        self.disk_throughput = hist
+            .disk_throughput_bytes_per_sec
+            .iter()
+            .map(|&v| v as f32)
+            .collect::<Vec<f32>>()
+            .into();
+        self.network_recv = hist
+            .network_recv_bytes_per_sec
+            .iter()
+            .map(|&v| v as f32)
+            .collect::<Vec<f32>>()
+            .into();
+        self.network_sent = hist
+            .network_sent_bytes_per_sec
+            .iter()
+            .map(|&v| v as f32)
+            .collect::<Vec<f32>>()
+            .into();
+        self.gpu_percent = hist.gpu_percent.to_vec().into();
+
+        self.disks.clear();
+        for (name, dh) in &hist.disks {
+            self.disks.insert(
+                name.clone(),
+                CachedDiskSeries {
+                    active: dh.active_percent.to_vec().into(),
+                    read: dh
+                        .read_bytes_per_sec
+                        .iter()
+                        .map(|&v| v as f32)
+                        .collect::<Vec<f32>>()
+                        .into(),
+                    write: dh
+                        .write_bytes_per_sec
+                        .iter()
+                        .map(|&v| v as f32)
+                        .collect::<Vec<f32>>()
+                        .into(),
+                },
+            );
+        }
+
+        self.networks.clear();
+        for (&luid, nh) in &hist.networks {
+            self.networks.insert(
+                luid,
+                CachedNetworkSeries {
+                    recv: nh
+                        .recv_bytes_per_sec
+                        .iter()
+                        .map(|&v| v as f32)
+                        .collect::<Vec<f32>>()
+                        .into(),
+                    sent: nh
+                        .sent_bytes_per_sec
+                        .iter()
+                        .map(|&v| v as f32)
+                        .collect::<Vec<f32>>()
+                        .into(),
+                },
+            );
+        }
+
+        self.gpus.clear();
+        for (&luid, rb) in &hist.gpus {
+            self.gpus.insert(luid, rb.to_vec().into());
+        }
+    }
+}
+
+/// Resolves whether category grouping (`Apps` / `Background` / `Windows`) is active for the
+/// current sort column. Matches native Windows Task Manager: sorting by a live resource column
+/// (`CPU`, `Memory`, `Disk`, `GPU`, etc.) ungroups by default so top background consumers
+/// (e.g. `webwallpaper64.exe`, `MsMpEng.exe`, `dwm.exe`) appear immediately at Row #1, while
+/// sorting by `Name` follows `pref_group_by_type` and an explicit toolbar/settings override
+/// is always honored.
+#[must_use]
+pub(crate) fn effective_group_by_type_for_sort(
+    pref_group_by_type: bool,
+    override_group_by_type: Option<bool>,
+    sort_column: UiSortColumn,
+) -> bool {
+    if let Some(forced) = override_group_by_type {
+        return forced;
+    }
+    match sort_column {
+        UiSortColumn::Core(ProcessSortColumn::Name) => pref_group_by_type,
+        _ => false,
+    }
+}
 
 /// Root GPUI view entity for `rustmgr`.
 pub struct RustMgrApp {
@@ -316,6 +459,8 @@ pub struct RustMgrApp {
     pub(crate) tick_interval_ms: f32,
     chart_scroll_head: f64,
     chart_last_frame_at: Instant,
+    perf_chart_frame_scheduled: bool,
+    pub(crate) perf_chart_cache: PerfChartCache,
     pub(crate) prefs: AppPreferences,
     pub(crate) palette: ThemePalette,
     pub(crate) active_tab: ActiveTab,
@@ -324,6 +469,7 @@ pub struct RustMgrApp {
     pub(crate) view_mode: ProcessViewMode,
     pub(crate) sort_column: UiSortColumn,
     pub(crate) sort_direction: SortDirection,
+    group_by_type_override: Option<bool>,
     pub(crate) search_input: Entity<InputState>,
     pub(crate) search_query: SharedString,
     pub(crate) searcher: ProcessSearcher,
@@ -515,6 +661,8 @@ impl RustMgrApp {
             tick_interval_ms: poll_ms as f32,
             chart_scroll_head: (initial_seq - 1.0).max(0.0),
             chart_last_frame_at: now_init,
+            perf_chart_frame_scheduled: false,
+            perf_chart_cache: PerfChartCache::default(),
             prefs,
             palette,
             active_tab: initial_tab,
@@ -523,6 +671,7 @@ impl RustMgrApp {
             view_mode: ProcessViewMode::Grouped,
             sort_column: UiSortColumn::Core(ProcessSortColumn::Cpu),
             sort_direction: SortDirection::Descending,
+            group_by_type_override: None,
             search_input,
             search_query: SharedString::default(),
             searcher: ProcessSearcher::new(),
@@ -604,7 +753,7 @@ impl RustMgrApp {
         let dt_secs = now
             .duration_since(self.chart_last_frame_at)
             .as_secs_f64()
-            .clamp(0.0, 0.05);
+            .clamp(0.0, 0.10);
         self.chart_last_frame_at = now;
 
         let seq = self.snapshot.sequence as f64;
@@ -656,6 +805,16 @@ impl RustMgrApp {
         self.inspector_anim.value()
     }
 
+    /// Returns whether category grouping (`Apps` / `Background` / `Windows`) is currently active.
+    #[must_use]
+    pub(crate) fn effective_group_by_type(&self) -> bool {
+        effective_group_by_type_for_sort(
+            self.prefs.group_by_type,
+            self.group_by_type_override,
+            self.sort_column,
+        )
+    }
+
     /// Recomputes cached process rows only when underlying data, sorting, search, or animations changed.
     pub(crate) fn ensure_projected(&mut self) {
         if !self.projected_dirty && self.group_anims.is_empty() {
@@ -690,7 +849,7 @@ impl RustMgrApp {
                 expanded_groups: &self.expanded_groups,
                 group_anim_progress: &group_progress,
                 collapsed_tree_nodes: &self.collapsed_tree_nodes,
-                group_by_type: self.prefs.group_by_type,
+                group_by_type: self.effective_group_by_type(),
                 exclude_idle_process: true,
                 pinned_anchor: pinned_ref,
             },
@@ -1077,14 +1236,29 @@ impl RustMgrApp {
     }
 
     pub(crate) fn set_group_by_type(&mut self, group_by_type: bool, cx: &mut Context<Self>) {
-        if self.prefs.group_by_type == group_by_type {
+        if self.prefs.group_by_type == group_by_type
+            && self.effective_group_by_type() == group_by_type
+        {
             return;
         }
         self.prefs.group_by_type = group_by_type;
         self.prefs.save();
+        self.group_by_type_override = Some(group_by_type);
         self.pinned_anchor = None;
         self.projected_dirty = true;
         cx.notify();
+    }
+
+    pub(crate) fn toggle_toolbar_group_by_type(&mut self, cx: &mut Context<Self>) {
+        let next = !self.effective_group_by_type();
+        if self.sort_column == UiSortColumn::Core(ProcessSortColumn::Name) {
+            self.set_group_by_type(next, cx);
+        } else {
+            self.group_by_type_override = Some(next);
+            self.pinned_anchor = None;
+            self.projected_dirty = true;
+            cx.notify();
+        }
     }
 
     pub(crate) fn set_less_details(&mut self, less: bool, cx: &mut Context<Self>) {
@@ -1134,6 +1308,7 @@ impl RustMgrApp {
             };
         } else {
             self.sort_column = col;
+            self.group_by_type_override = None;
             self.sort_direction = match col {
                 UiSortColumn::Core(ProcessSortColumn::Name | ProcessSortColumn::Pid) => {
                     SortDirection::Ascending
@@ -2245,9 +2420,11 @@ impl Render for RustMgrApp {
             }
         }
 
-        // Step 2: Advance phase-locked continuous oscilloscope head when viewing Performance.
+        // Step 2: Advance phase-locked continuous oscilloscope head and sync cached chart series
+        // once per telemetry sequence when viewing Performance.
         if self.active_tab == ActiveTab::Performance && !self.prefs.less_details {
             self.advance_chart_scroll();
+            self.perf_chart_cache.sync_from(&self.snapshot);
         }
 
         // Step 3: Recompute process projection (including active group expand/collapse animations).
@@ -2258,18 +2435,39 @@ impl Render for RustMgrApp {
             self.closing_inspector_snapshot = None;
         }
 
-        // Step 5: Request 60fps animation frames ONLY when an animation or live Performance
-        // oscilloscope scroll is actively running (zero idle GPU/CPU drain!).
+        // Step 5: Drive short interactive UI transitions at native refresh rate, while pacing
+        // continuous Performance oscilloscope scrolling at ~30 FPS so 165 Hz displays don't burn
+        // a full CPU core re-tessellating charts for 0.05px shifts.
         let need_anim_frame = self.sidebar_width_anim.is_active()
             || self.inspector_anim.is_active()
             || !self.group_anims.is_empty()
-            || self.scroll_smooth_active
-            || (self.active_tab == ActiveTab::Performance
-                && !self.prefs.less_details
-                && !self.is_paused
-                && self.snapshot.sequence > 1);
+            || self.scroll_smooth_active;
         if need_anim_frame {
             window.request_animation_frame();
+        }
+
+        let need_perf_scroll = self.active_tab == ActiveTab::Performance
+            && !self.prefs.less_details
+            && !self.is_paused
+            && self.snapshot.sequence > 1;
+        if need_perf_scroll && !self.perf_chart_frame_scheduled {
+            self.perf_chart_frame_scheduled = true;
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(PERF_CHART_FRAME_INTERVAL)
+                    .await;
+                let _ = this.update(cx, |app, cx| {
+                    app.perf_chart_frame_scheduled = false;
+                    if app.active_tab == ActiveTab::Performance
+                        && !app.prefs.less_details
+                        && !app.is_paused
+                        && app.snapshot.sequence > 1
+                    {
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
         }
 
         let p = self.palette.clone();
@@ -2284,7 +2482,7 @@ impl Render for RustMgrApp {
                     views::processes::render_processes_view(self, window, cx).into_any_element()
                 }
                 ActiveTab::Performance => {
-                    views::performance::render_performance_view(self, cx).into_any_element()
+                    views::performance::render_performance_view(self, window, cx).into_any_element()
                 }
                 ActiveTab::AppHistory => {
                     views::extra_tabs::render_app_history_view(self, cx).into_any_element()
@@ -2525,5 +2723,26 @@ mod tests {
         assert!(st.try_claim_submit());
         assert!(st.submitted);
         assert!(!st.try_claim_submit());
+    }
+
+    #[test]
+    fn effective_group_by_type_ungroups_metric_sorts_unless_explicitly_overridden() {
+        let cpu = UiSortColumn::Core(ProcessSortColumn::Cpu);
+        let mem = UiSortColumn::Core(ProcessSortColumn::MemoryPrivate);
+        let name = UiSortColumn::Core(ProcessSortColumn::Name);
+
+        // Default startup (CPU sort, pref=true, no override): ungrouped so high-CPU background
+        // processes (like webwallpaper64.exe) appear directly at the top!
+        assert!(!effective_group_by_type_for_sort(true, None, cpu));
+        assert!(!effective_group_by_type_for_sort(true, None, mem));
+        assert!(!effective_group_by_type_for_sort(true, None, UiSortColumn::Gpu));
+
+        // Name sort honors persisted preference.
+        assert!(effective_group_by_type_for_sort(true, None, name));
+        assert!(!effective_group_by_type_for_sort(false, None, name));
+
+        // Explicit toolbar/settings override always wins.
+        assert!(effective_group_by_type_for_sort(true, Some(true), cpu));
+        assert!(!effective_group_by_type_for_sort(true, Some(false), name));
     }
 }

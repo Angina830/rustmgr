@@ -16,7 +16,7 @@ use windows_sys::Win32::System::Performance::{
     PDH_HCOUNTER, PDH_HQUERY, PdhCloseQuery, PdhCollectQueryData, PdhOpenQueryW,
 };
 
-use crate::telemetry::disk::{add_english_counter, read_pdh_array_with_buf};
+use crate::telemetry::disk::{add_english_counter, for_each_pdh_array_item};
 use crate::win32::strings::from_wide_null;
 
 /// Recycle the wildcard `\GPU Engine(*)` PDH query periodically so Windows `pdh.dll`
@@ -222,36 +222,42 @@ impl GpuCollector {
             // SAFETY: Valid open PDH query handle.
             let ok = unsafe { PdhCollectQueryData(self.pdh_query) } == ERROR_SUCCESS;
             if ok && self.primed {
-                for (inst, val) in read_pdh_array_with_buf(self.engine_counter, &mut self.pdh_scratch)
-                {
-                    if let Some(parsed) = parse_gpu_engine_instance(&inst) {
-                        let v = val.max(0.0) as f32;
+                for_each_pdh_array_item(self.engine_counter, &mut self.pdh_scratch, |inst, val| {
+                    if val <= 0.0 {
+                        return;
+                    }
+                    if let Some(parsed) = parse_gpu_engine_instance(inst) {
+                        let v = val as f32;
                         let bucket = engine_totals
                             .entry((parsed.luid_high, parsed.luid_low))
                             .or_default();
-                        bucket.add(&parsed.engine_type, v);
+                        bucket.add(parsed.engine_type, v);
 
-                        if parsed.pid != 0 && v > 0.0 {
+                        if parsed.pid != 0 {
                             let entry = per_process_gpu.entry(parsed.pid).or_insert(0.0);
                             *entry = (*entry + v).min(100.0);
                         }
                     }
-                }
+                });
 
-                for (inst, val) in
-                    read_pdh_array_with_buf(self.dedicated_mem_counter, &mut self.pdh_scratch)
-                {
-                    if let Some((hi, lo)) = parse_luid_from_instance(&inst) {
-                        pdh_dedicated.insert((hi, lo), val.max(0.0) as u64);
-                    }
-                }
-                for (inst, val) in
-                    read_pdh_array_with_buf(self.shared_mem_counter, &mut self.pdh_scratch)
-                {
-                    if let Some((hi, lo)) = parse_luid_from_instance(&inst) {
-                        pdh_shared.insert((hi, lo), val.max(0.0) as u64);
-                    }
-                }
+                for_each_pdh_array_item(
+                    self.dedicated_mem_counter,
+                    &mut self.pdh_scratch,
+                    |inst, val| {
+                        if let Some((hi, lo)) = parse_luid_from_instance(inst) {
+                            pdh_dedicated.insert((hi, lo), val.max(0.0) as u64);
+                        }
+                    },
+                );
+                for_each_pdh_array_item(
+                    self.shared_mem_counter,
+                    &mut self.pdh_scratch,
+                    |inst, val| {
+                        if let Some((hi, lo)) = parse_luid_from_instance(inst) {
+                            pdh_shared.insert((hi, lo), val.max(0.0) as u64);
+                        }
+                    },
+                );
 
                 self.ticks_since_pdh_open = self.ticks_since_pdh_open.saturating_add(1);
                 if self.ticks_since_pdh_open >= GPU_PDH_RECYCLE_INTERVAL_TICKS {
@@ -319,19 +325,39 @@ struct EngineBuckets {
 
 impl EngineBuckets {
     fn add(&mut self, engtype: &str, value: f32) {
-        let lower = engtype.to_ascii_lowercase();
-        if lower == "3d" {
+        if engtype.eq_ignore_ascii_case("3d") {
             self.eng_3d += value;
-        } else if lower.starts_with("copy") {
+        } else if engtype
+            .get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("copy"))
+        {
             self.copy += value;
-        } else if lower.contains("videodecode") || lower.contains("video decode") {
+        } else if contains_ascii_case_insensitive(engtype, "videodecode")
+            || contains_ascii_case_insensitive(engtype, "video decode")
+        {
             self.video_decode += value;
-        } else if lower.contains("videoencode") || lower.contains("video encode") {
+        } else if contains_ascii_case_insensitive(engtype, "videoencode")
+            || contains_ascii_case_insensitive(engtype, "video encode")
+        {
             self.video_encode += value;
-        } else if lower.contains("compute") || lower.contains("cuda") {
+        } else if contains_ascii_case_insensitive(engtype, "compute")
+            || contains_ascii_case_insensitive(engtype, "cuda")
+        {
             self.compute += value;
         }
     }
+}
+
+fn contains_ascii_case_insensitive(haystack: &str, needle: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let nb = needle.as_bytes();
+    if nb.is_empty() {
+        return true;
+    }
+    if hb.len() < nb.len() {
+        return false;
+    }
+    hb.windows(nb.len()).any(|w| w.eq_ignore_ascii_case(nb))
 }
 
 fn enumerate_dxgi_adapters(factory: &IDXGIFactory1) -> Vec<CachedDxgiAdapter> {
@@ -378,16 +404,16 @@ fn enumerate_dxgi_adapters(factory: &IDXGIFactory1) -> Vec<CachedDxgiAdapter> {
     }
 }
 
-struct ParsedGpuEngine {
+struct ParsedGpuEngine<'a> {
     pid: u32,
     luid_high: i32,
     luid_low: u32,
-    engine_type: String,
+    engine_type: &'a str,
 }
 
 /// Parses a Windows PDH `\GPU Engine(*)` instance name such as:
 /// `pid_1234_luid_0x00000000_0x00012345_phys_0_eng_0_engtype_3D`
-fn parse_gpu_engine_instance(instance: &str) -> Option<ParsedGpuEngine> {
+fn parse_gpu_engine_instance(instance: &str) -> Option<ParsedGpuEngine<'_>> {
     let (luid_high, luid_low) = parse_luid_from_instance(instance)?;
     let pid = instance
         .strip_prefix("pid_")
@@ -395,7 +421,7 @@ fn parse_gpu_engine_instance(instance: &str) -> Option<ParsedGpuEngine> {
         .and_then(|s| s.parse::<u32>().ok())
         .unwrap_or(0);
     let eng_idx = instance.find("_engtype_")?;
-    let engine_type = instance[eng_idx + "_engtype_".len()..].to_string();
+    let engine_type = &instance[eng_idx + "_engtype_".len()..];
     Some(ParsedGpuEngine {
         pid,
         luid_high,

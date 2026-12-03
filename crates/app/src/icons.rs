@@ -36,17 +36,19 @@ pub fn icon_to_render_image(icon: &IconImage) -> Option<Arc<RenderImage>> {
 }
 
 struct CachedIcon {
-    _source: Arc<IconImage>,
+    source: Arc<IconImage>,
     render: Arc<RenderImage>,
 }
 
 /// Bounded cache of executable icons uploaded to GPUI's GPU sprite atlas.
 ///
-/// Keyed by 64-bit FNV-1a content hash so restarted processes and executables sharing the same
-/// Windows default icon always reuse the exact same GPU atlas tile instead of leaking atlas pages.
+/// Uses an O(1) pointer fast-path verified with [`Arc::ptr_eq`] (avoiding per-frame RGBA hashing)
+/// backed by a 64-bit FNV-1a content hash map so restarted processes and executables sharing the
+/// same Windows default icon always reuse the exact same GPU atlas tile instead of leaking pages.
 #[derive(Default)]
 pub struct IconCache {
     entries: FxHashMap<u64, CachedIcon>,
+    by_ptr: FxHashMap<usize, u64>,
     order: VecDeque<u64>,
 }
 
@@ -63,6 +65,14 @@ impl IconCache {
         icon: &Arc<IconImage>,
         window: &mut Window,
     ) -> Option<Arc<RenderImage>> {
+        let ptr = Arc::as_ptr(icon) as usize;
+        if let Some(&key) = self.by_ptr.get(&ptr)
+            && let Some(cached) = self.entries.get(&key)
+            && Arc::ptr_eq(&cached.source, icon)
+        {
+            return Some(Arc::clone(&cached.render));
+        }
+
         let key = icon.content_hash();
         if let Some(cached) = self.entries.get(&key) {
             return Some(Arc::clone(&cached.render));
@@ -73,14 +83,19 @@ impl IconCache {
             && let Some(oldest_key) = self.order.pop_front()
             && let Some(evicted) = self.entries.remove(&oldest_key)
         {
+            let evicted_ptr = Arc::as_ptr(&evicted.source) as usize;
+            if self.by_ptr.get(&evicted_ptr).copied() == Some(oldest_key) {
+                self.by_ptr.remove(&evicted_ptr);
+            }
             let _ = window.drop_image(evicted.render);
         }
 
         self.order.push_back(key);
+        self.by_ptr.insert(ptr, key);
         self.entries.insert(
             key,
             CachedIcon {
-                _source: Arc::clone(icon),
+                source: Arc::clone(icon),
                 render: Arc::clone(&render),
             },
         );

@@ -6,7 +6,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use gpui::{Animation, AnimationExt as _, Context, Hsla, IntoElement, div, prelude::*, px, relative};
+use gpui::{
+    Animation, AnimationExt as _, Context, Hsla, IntoElement, Window, div, prelude::*, px, relative,
+};
 use gpui_component::animation::cubic_bezier;
 use gpui_component::divider::Divider;
 use gpui_component::progress::Progress;
@@ -70,14 +72,49 @@ fn disk_drive_letters(disk_name: &str) -> Vec<char> {
         .collect()
 }
 
+const PERF_RAIL_WIDTH: f32 = 252.0;
+const PERF_DETAIL_HPAD: f32 = 52.0; // pl_6 (24px) + pr(28px)
+
+/// Responsive column count for the 5 GPU engine meters so Russian & English labels
+/// (`Копирование`, `Декод видео`, `Кодир. видео`, `Вычисления`) never truncate to 4-letter stubs.
+#[must_use]
+fn gpu_engine_grid_cols(detail_width: f32) -> u16 {
+    if detail_width >= 760.0 {
+        5
+    } else if detail_width >= 450.0 {
+        3
+    } else {
+        2
+    }
+}
+
+/// Responsive column count for Dedicated / Shared GPU VRAM meters so
+/// `Выделенная память ГП 1.61 GB / 7.96 GB` never collides with `Общая память ГП`.
+#[must_use]
+fn gpu_vram_grid_cols(detail_width: f32) -> u16 {
+    if detail_width >= 660.0 { 2 } else { 1 }
+}
+
+/// Responsive column count for Performance metric readouts (3 cols normally, 2 on narrow panes).
+#[must_use]
+fn perf_metric_grid_cols(detail_width: f32) -> u16 {
+    if detail_width >= 500.0 { 3 } else { 2 }
+}
+
 /// Renders the Performance master-detail dashboard.
 pub fn render_performance_view(
     app: &RustMgrApp,
+    window: &Window,
     cx: &mut Context<RustMgrApp>,
 ) -> impl IntoElement {
     let p = &app.palette;
     let resource = app.perf_resource.clone();
     let res_key = resource.anim_key();
+    let detail_w = (f32::from(window.viewport_size().width)
+        - app.animated_sidebar_width()
+        - PERF_RAIL_WIDTH
+        - PERF_DETAIL_HPAD)
+        .max(240.0);
 
     h_flex()
         .size_full()
@@ -98,16 +135,20 @@ pub fn render_performance_view(
                         .pr(px(28.0))
                         .py_5()
                         .child(match &resource {
-                            PerfResource::Cpu => render_cpu_detail(app, p, cx).into_any_element(),
-                            PerfResource::Memory => render_memory_detail(app, p).into_any_element(),
+                            PerfResource::Cpu => {
+                                render_cpu_detail(app, detail_w, p, cx).into_any_element()
+                            }
+                            PerfResource::Memory => {
+                                render_memory_detail(app, detail_w, p).into_any_element()
+                            }
                             PerfResource::Disk(name) => {
-                                render_disk_detail(app, name, p).into_any_element()
+                                render_disk_detail(app, name, detail_w, p).into_any_element()
                             }
                             PerfResource::Network(luid) => {
-                                render_network_detail(app, *luid, p).into_any_element()
+                                render_network_detail(app, *luid, detail_w, p).into_any_element()
                             }
                             PerfResource::Gpu(idx) => {
-                                render_gpu_detail(app, *idx, p).into_any_element()
+                                render_gpu_detail(app, *idx, detail_w, p).into_any_element()
                             }
                         })
                         .with_animation(
@@ -128,8 +169,8 @@ fn render_rail_item(
     title: String,
     headline: String,
     subtitle: String,
-    series: Vec<f32>,
-    secondary: Option<(Vec<f32>, Hsla)>,
+    series: Arc<[f32]>,
+    secondary: Option<(Arc<[f32]>, Hsla)>,
     max_val: f32,
     t: f32,
     color: Hsla,
@@ -155,7 +196,7 @@ fn render_rail_item(
             stroke_width: 1.4,
             show_grid: false,
             dashed_grid: false,
-            smooth: true,
+            smooth: false,
             radius: px(4.0),
             hover_format: None,
         })
@@ -265,7 +306,7 @@ fn render_resource_rail(
     cx: &mut Context<RustMgrApp>,
 ) -> impl IntoElement {
     let snap = &app.snapshot;
-    let hist = &snap.history;
+    let cache = &app.perf_chart_cache;
     let t = app.chart_scroll_lag();
     let s = tr(app.prefs.language);
 
@@ -298,7 +339,7 @@ fn render_resource_rail(
         s.perf_cpu.to_string(),
         format_percent_int(snap.cpu.total_percent),
         cpu_sub,
-        hist.cpu_total.to_vec(),
+        Arc::clone(&cache.cpu_total),
         None,
         100.0,
         t,
@@ -315,7 +356,7 @@ fn render_resource_rail(
         s.perf_memory.to_string(),
         format_percent_int(snap.memory.usage_percent),
         mem_sub,
-        hist.memory_percent.to_vec(),
+        Arc::clone(&cache.memory_percent),
         None,
         100.0,
         t,
@@ -339,7 +380,7 @@ fn render_resource_rail(
             s.perf_disk.to_string(),
             format_percent_int(snap.disk.total_active_percent),
             format_rate(disk_rw),
-            hist.disk_active_percent.to_vec(),
+            Arc::clone(&cache.disk_active_percent),
             None,
             100.0,
             t,
@@ -362,11 +403,11 @@ fn render_resource_rail(
             } else {
                 format_rate(rw)
             };
-            let series = hist
+            let series: Arc<[f32]> = cache
                 .disks
                 .get(&d.name)
-                .map(|dh| dh.active_percent.to_vec())
-                .unwrap_or_else(|| vec![d.active_percent]);
+                .map(|ds| Arc::clone(&ds.active))
+                .unwrap_or_else(|| Arc::from([d.active_percent]));
             list = list.child(render_rail_item(
                 ("rail-disk", idx as u64 + 1),
                 res,
@@ -411,16 +452,8 @@ fn render_resource_rail(
     };
 
     if rail_adapters.is_empty() {
-        let recv_f32: Vec<f32> = hist
-            .network_recv_bytes_per_sec
-            .iter()
-            .map(|&v| v as f32)
-            .collect();
-        let sent_f32: Vec<f32> = hist
-            .network_sent_bytes_per_sec
-            .iter()
-            .map(|&v| v as f32)
-            .collect();
+        let recv_f32 = Arc::clone(&cache.network_recv);
+        let sent_f32 = Arc::clone(&cache.network_sent);
         let net_max = auto_scale_max(&recv_f32, Some(&sent_f32), 64.0 * 1024.0);
         let total = snap
             .network
@@ -463,19 +496,14 @@ fn render_resource_rail(
                 format_network_bps(ad.recv_bytes_per_sec),
                 format_network_bps(ad.sent_bytes_per_sec)
             );
-            let (recv_f32, sent_f32) = hist
+            let (recv_f32, sent_f32): (Arc<[f32]>, Arc<[f32]>) = cache
                 .networks
                 .get(&ad.interface_luid)
-                .map(|nh| {
-                    (
-                        nh.recv_bytes_per_sec.iter().map(|&v| v as f32).collect(),
-                        nh.sent_bytes_per_sec.iter().map(|&v| v as f32).collect(),
-                    )
-                })
+                .map(|ns| (Arc::clone(&ns.recv), Arc::clone(&ns.sent)))
                 .unwrap_or_else(|| {
                     (
-                        vec![ad.recv_bytes_per_sec as f32],
-                        vec![ad.sent_bytes_per_sec as f32],
+                        Arc::from([ad.recv_bytes_per_sec as f32]),
+                        Arc::from([ad.sent_bytes_per_sec as f32]),
                     )
                 });
             let max_val = auto_scale_max(&recv_f32, Some(&sent_f32), 64.0 * 1024.0);
@@ -508,7 +536,7 @@ fn render_resource_rail(
             s.perf_gpu.to_string(),
             format_percent_int(snap.gpu.overall_percent),
             s.perf_no_adapter.to_string(),
-            hist.gpu_percent.to_vec(),
+            Arc::clone(&cache.gpu_percent),
             None,
             100.0,
             t,
@@ -521,11 +549,11 @@ fn render_resource_rail(
             let res = PerfResource::Gpu(idx);
             let active = app.perf_resource == res;
             let title = format!("{} {idx}", s.perf_gpu);
-            let series = hist
+            let series = cache
                 .gpus
                 .get(&(ad.luid_high, ad.luid_low))
-                .map(|rb| rb.to_vec())
-                .unwrap_or_else(|| hist.gpu_percent.to_vec());
+                .map(Arc::clone)
+                .unwrap_or_else(|| Arc::clone(&cache.gpu_percent));
             list = list.child(render_rail_item(
                 ("rail-gpu", idx as u64 + 1),
                 res,
@@ -546,7 +574,7 @@ fn render_resource_rail(
 
     div()
         .id("perf-resource-rail")
-        .w(px(252.0))
+        .w(px(PERF_RAIL_WIDTH))
         .flex_shrink_0()
         .h_full()
         .bg(p.sidebar_bg.alpha(0.65))
@@ -558,11 +586,12 @@ fn render_resource_rail(
 
 fn render_cpu_detail(
     app: &RustMgrApp,
+    detail_w: f32,
     p: &ThemePalette,
     cx: &mut Context<RustMgrApp>,
 ) -> impl IntoElement {
     let cpu = &app.snapshot.cpu;
-    let hist = &app.snapshot.history;
+    let cache = &app.perf_chart_cache;
     let s = tr(app.prefs.language);
     let dashed_grid = p.id.style == ThemeStyle::TaskManager;
     let t = app.chart_scroll_lag();
@@ -584,73 +613,83 @@ fn render_cpu_detail(
         format_mhz(cpu.static_info.base_speed_mhz)
     };
 
-    v_flex()
-        .gap_5()
+    let cpu_title = v_flex()
+        .flex_1()
+        .gap(px(2.0))
+        .min_w_0()
         .child(
             h_flex()
-                .items_center()
-                .justify_between()
-                .gap_4()
+                .items_baseline()
+                .gap_3()
                 .child(
-                    v_flex()
-                        .gap(px(2.0))
-                        .min_w_0()
-                        .child(
-                            h_flex()
-                                .items_baseline()
-                                .gap_3()
-                                .child(
-                                    div()
-                                        .text_size(px(20.0))
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(p.text_primary)
-                                        .child(s.perf_cpu),
-                                )
-                                .child(
-                                    div()
-                                        .font_features(tabular_font_features())
-                                        .text_size(px(20.0))
-                                        .font_weight(gpui::FontWeight::BOLD)
-                                        .text_color(p.chart_cpu)
-                                        .child(format_percent(cpu.total_percent)),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .text_size(px(12.5))
-                                .text_color(p.text_muted)
-                                .child(ellipsis_text(cpu.static_info.model_name.clone())),
-                        ),
+                    div()
+                        .text_size(px(20.0))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(p.text_primary)
+                        .child(s.perf_cpu),
                 )
                 .child(
-                    TabBar::new("cpu-view-mode")
-                        .segmented()
-                        .small()
-                        .selected_index(tab_idx)
-                        .child(Tab::new().label(s.perf_overall))
-                        .child(Tab::new().label(s.perf_logical_processors))
-                        .on_click(move |&idx, _, cx| {
-                            let view = if idx == 0 {
-                                CpuChartView::Overall
-                            } else {
-                                CpuChartView::PerCore
-                            };
-                            entity.update(cx, |this, cx| {
-                                this.cpu_chart_view = view;
-                                cx.notify();
-                            });
-                        }),
+                    div()
+                        .font_features(tabular_font_features())
+                        .text_size(px(20.0))
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(p.chart_cpu)
+                        .child(format_percent(cpu.total_percent)),
                 ),
         )
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .overflow_hidden()
+                .text_size(px(12.5))
+                .text_color(p.text_muted)
+                .child(ellipsis_text(cpu.static_info.model_name.clone())),
+        );
+    let cpu_tabs = div().flex_shrink_0().child(
+        TabBar::new("cpu-view-mode")
+            .segmented()
+            .small()
+            .selected_index(tab_idx)
+            .child(Tab::new().label(s.perf_overall))
+            .child(Tab::new().label(s.perf_logical_processors))
+            .on_click(move |&idx, _, cx| {
+                let view = if idx == 0 {
+                    CpuChartView::Overall
+                } else {
+                    CpuChartView::PerCore
+                };
+                entity.update(cx, |this, cx| {
+                    this.cpu_chart_view = view;
+                    cx.notify();
+                });
+            }),
+    );
+    let cpu_header = if detail_w >= 500.0 {
+        h_flex()
+            .items_center()
+            .justify_between()
+            .gap_4()
+            .child(cpu_title)
+            .child(cpu_tabs)
+            .into_any_element()
+    } else {
+        v_flex()
+            .gap_2p5()
+            .child(cpu_title)
+            .child(h_flex().child(cpu_tabs))
+            .into_any_element()
+    };
+
+    v_flex()
+        .gap_5()
+        .child(cpu_header)
         .child(match app.cpu_chart_view {
             CpuChartView::Overall => v_flex()
                 .gap_1p5()
                 .child(chart_axis_header(s.perf_utilization, "100%", p))
                 .child(div().h(px(240.0)).w_full().child(area_chart(ChartConfig {
-                    primary: hist.cpu_total.to_vec(),
+                    primary: Arc::clone(&cache.cpu_total),
                     secondary: None,
                     capacity: DEFAULT_HISTORY_CAPACITY,
                     max_value: 100.0,
@@ -685,11 +724,11 @@ fn render_cpu_detail(
                     .grid_cols(cols)
                     .gap_2p5()
                     .children(cpu.per_core_percent.iter().enumerate().map(|(i, &pct)| {
-                        let series = hist
+                        let series: Arc<[f32]> = cache
                             .cpu_per_core
                             .get(i)
-                            .map(|rb| rb.to_vec())
-                            .unwrap_or_default();
+                            .map(Arc::clone)
+                            .unwrap_or_else(|| Arc::from([]));
                         v_flex()
                             .p_2p5()
                             .gap_1p5()
@@ -728,7 +767,7 @@ fn render_cpu_detail(
         .child(
             div()
                 .grid()
-                .grid_cols(3)
+                .grid_cols(perf_metric_grid_cols(detail_w))
                 .gap_x_6()
                 .gap_y_4()
                 .child(metric_readout(
@@ -802,9 +841,13 @@ fn render_cpu_detail(
         )
 }
 
-fn render_memory_detail(app: &RustMgrApp, p: &ThemePalette) -> impl IntoElement {
+fn render_memory_detail(
+    app: &RustMgrApp,
+    detail_w: f32,
+    p: &ThemePalette,
+) -> impl IntoElement {
     let mem = &app.snapshot.memory;
-    let hist = &app.snapshot.history;
+    let cache = &app.perf_chart_cache;
     let s = tr(app.prefs.language);
     let dashed_grid = p.id.style == ThemeStyle::TaskManager;
     let t = app.chart_scroll_lag();
@@ -870,7 +913,7 @@ fn render_memory_detail(app: &RustMgrApp, p: &ThemePalette) -> impl IntoElement 
                     p,
                 ))
                 .child(div().h(px(220.0)).w_full().child(area_chart(ChartConfig {
-                    primary: hist.memory_percent.to_vec(),
+                    primary: Arc::clone(&cache.memory_percent),
                     secondary: None,
                     capacity: DEFAULT_HISTORY_CAPACITY,
                     max_value: 100.0,
@@ -897,9 +940,11 @@ fn render_memory_detail(app: &RustMgrApp, p: &ThemePalette) -> impl IntoElement 
                 .gap_2()
                 .child(
                     h_flex()
+                        .flex_wrap()
                         .items_center()
                         .justify_between()
-                        .gap_3()
+                        .gap_x_3()
+                        .gap_y_1()
                         .child(
                             div()
                                 .text_size(px(12.0))
@@ -909,7 +954,9 @@ fn render_memory_detail(app: &RustMgrApp, p: &ThemePalette) -> impl IntoElement 
                         )
                         .child(
                             h_flex()
-                                .gap_4()
+                                .flex_wrap()
+                                .gap_x_4()
+                                .gap_y_1()
                                 .text_size(px(11.5))
                                 .font_features(tabular_font_features())
                                 .child(legend_dot(
@@ -956,11 +1003,11 @@ fn render_memory_detail(app: &RustMgrApp, p: &ThemePalette) -> impl IntoElement 
                 ),
         )
         .child(Divider::horizontal().color(p.divider))
-        // Spacious 3-column grid so `Committed: 26.66 GB / 41.66 GB` never truncates!
+        // Spacious responsive grid so `Committed: 26.66 GB / 41.66 GB` never truncates!
         .child(
             div()
                 .grid()
-                .grid_cols(3)
+                .grid_cols(perf_metric_grid_cols(detail_w))
                 .gap_x_6()
                 .gap_y_4()
                 .child(metric_readout(
@@ -1018,9 +1065,14 @@ fn render_memory_detail(app: &RustMgrApp, p: &ThemePalette) -> impl IntoElement 
         )
 }
 
-fn render_disk_detail(app: &RustMgrApp, disk_name: &str, p: &ThemePalette) -> impl IntoElement {
+fn render_disk_detail(
+    app: &RustMgrApp,
+    disk_name: &str,
+    detail_w: f32,
+    p: &ThemePalette,
+) -> impl IntoElement {
     let disk = &app.snapshot.disk;
-    let hist = &app.snapshot.history;
+    let cache = &app.perf_chart_cache;
     let s = tr(app.prefs.language);
     let dashed_grid = p.id.style == ThemeStyle::TaskManager;
     let t = app.chart_scroll_lag();
@@ -1034,55 +1086,60 @@ fn render_disk_detail(app: &RustMgrApp, disk_name: &str, p: &ThemePalette) -> im
             .or_else(|| disk.disks.first())
     };
 
-    let (title, subtitle, active_pct, read_bps, write_bps, avg_ms, queue_len, active_series, read_series, write_series) =
-        if let Some(d) = selected {
-            let dh = hist.disks.get(&d.name);
-            let act_s = dh
-                .map(|h| h.active_percent.to_vec())
-                .unwrap_or_else(|| vec![d.active_percent]);
-            let rd_s: Vec<f32> = dh
-                .map(|h| h.read_bytes_per_sec.iter().map(|&v| v as f32).collect())
-                .unwrap_or_else(|| vec![d.read_bytes_per_sec as f32]);
-            let wr_s: Vec<f32> = dh
-                .map(|h| h.write_bytes_per_sec.iter().map(|&v| v as f32).collect())
-                .unwrap_or_else(|| vec![d.write_bytes_per_sec as f32]);
-            let sub = match (d.model.is_empty(), d.media_type.is_empty()) {
-                (false, false) => format!("{} · {}", d.model, d.media_type),
-                (false, true) => d.model.clone(),
-                (true, false) => d.media_type.clone(),
-                (true, true) => String::new(),
-            };
-            (
-                format_disk_title(&d.name, s.perf_disk),
-                sub,
-                d.active_percent,
-                d.read_bytes_per_sec,
-                d.write_bytes_per_sec,
-                d.avg_response_ms,
-                d.queue_length,
-                act_s,
-                rd_s,
-                Some(wr_s),
-            )
-        } else {
-            let tp_series: Vec<f32> = hist
-                .disk_throughput_bytes_per_sec
-                .iter()
-                .map(|&v| v as f32)
-                .collect();
-            (
-                s.perf_disk.to_string(),
-                s.perf_no_disks.to_string(),
-                disk.total_active_percent,
-                disk.total_read_bytes_per_sec,
-                disk.total_write_bytes_per_sec,
-                0.0,
-                0.0,
-                hist.disk_active_percent.to_vec(),
-                tp_series,
-                None,
-            )
+    let (
+        title,
+        subtitle,
+        active_pct,
+        read_bps,
+        write_bps,
+        avg_ms,
+        queue_len,
+        active_series,
+        read_series,
+        write_series,
+    ) = if let Some(d) = selected {
+        let ds = cache.disks.get(&d.name);
+        let act_s = ds
+            .map(|s| Arc::clone(&s.active))
+            .unwrap_or_else(|| Arc::from([d.active_percent]));
+        let rd_s = ds
+            .map(|s| Arc::clone(&s.read))
+            .unwrap_or_else(|| Arc::from([d.read_bytes_per_sec as f32]));
+        let wr_s = ds
+            .map(|s| Arc::clone(&s.write))
+            .unwrap_or_else(|| Arc::from([d.write_bytes_per_sec as f32]));
+        let sub = match (d.model.is_empty(), d.media_type.is_empty()) {
+            (false, false) => format!("{} · {}", d.model, d.media_type),
+            (false, true) => d.model.clone(),
+            (true, false) => d.media_type.clone(),
+            (true, true) => String::new(),
         };
+        (
+            format_disk_title(&d.name, s.perf_disk),
+            sub,
+            d.active_percent,
+            d.read_bytes_per_sec,
+            d.write_bytes_per_sec,
+            d.avg_response_ms,
+            d.queue_length,
+            act_s,
+            rd_s,
+            Some(wr_s),
+        )
+    } else {
+        (
+            s.perf_disk.to_string(),
+            s.perf_no_disks.to_string(),
+            disk.total_active_percent,
+            disk.total_read_bytes_per_sec,
+            disk.total_write_bytes_per_sec,
+            0.0,
+            0.0,
+            Arc::clone(&cache.disk_active_percent),
+            Arc::clone(&cache.disk_throughput),
+            None,
+        )
+    };
 
     let tp_max = auto_scale_max(&read_series, write_series.as_deref(), 512.0 * 1024.0);
     let window_lbl = history_window_label(
@@ -1178,7 +1235,7 @@ fn render_disk_detail(app: &RustMgrApp, disk_name: &str, p: &ThemePalette) -> im
         .child(
             div()
                 .grid()
-                .grid_cols(2)
+                .grid_cols(if detail_w >= 540.0 { 2 } else { 1 })
                 .gap_4()
                 .child(
                     v_flex()
@@ -1243,7 +1300,7 @@ fn render_disk_detail(app: &RustMgrApp, disk_name: &str, p: &ThemePalette) -> im
         .child(
             div()
                 .grid()
-                .grid_cols(3)
+                .grid_cols(perf_metric_grid_cols(detail_w))
                 .gap_x_6()
                 .gap_y_4()
                 .child(metric_readout(
@@ -1272,7 +1329,12 @@ fn render_disk_detail(app: &RustMgrApp, disk_name: &str, p: &ThemePalette) -> im
                 v_flex()
                     .gap_3()
                     .child(section_heading(s.perf_volumes, p))
-                    .child(div().grid().grid_cols(2).gap_3().children(
+                    .child(
+                        div()
+                            .grid()
+                            .grid_cols(if detail_w >= 520.0 { 2 } else { 1 })
+                            .gap_3()
+                            .children(
                         matching_volumes.into_iter().map(|v| {
                             let used = v.total_bytes.saturating_sub(v.free_bytes);
                             let pct = if v.total_bytes > 0 {
@@ -1342,9 +1404,14 @@ fn render_disk_detail(app: &RustMgrApp, disk_name: &str, p: &ThemePalette) -> im
         })
 }
 
-fn render_network_detail(app: &RustMgrApp, luid: u64, p: &ThemePalette) -> impl IntoElement {
+fn render_network_detail(
+    app: &RustMgrApp,
+    luid: u64,
+    detail_w: f32,
+    p: &ThemePalette,
+) -> impl IntoElement {
     let net = &app.snapshot.network;
-    let hist = &app.snapshot.history;
+    let cache = &app.perf_chart_cache;
     let s = tr(app.prefs.language);
     let dashed_grid = p.id.style == ThemeStyle::TaskManager;
     let t = app.chart_scroll_lag();
@@ -1360,21 +1427,13 @@ fn render_network_detail(app: &RustMgrApp, luid: u64, p: &ThemePalette) -> impl 
 
     let (title, description, recv_bps, sent_bps, total_recv, total_sent, link_speed, is_up, recv, sent) =
         if let Some(ad) = selected {
-            let (r_s, s_s) = hist
-                .networks
-                .get(&ad.interface_luid)
-                .map(|nh| {
-                    (
-                        nh.recv_bytes_per_sec.iter().map(|&v| v as f32).collect(),
-                        nh.sent_bytes_per_sec.iter().map(|&v| v as f32).collect(),
-                    )
-                })
-                .unwrap_or_else(|| {
-                    (
-                        vec![ad.recv_bytes_per_sec as f32],
-                        vec![ad.sent_bytes_per_sec as f32],
-                    )
-                });
+            let ns = cache.networks.get(&ad.interface_luid);
+            let r_s = ns
+                .map(|s| Arc::clone(&s.recv))
+                .unwrap_or_else(|| Arc::from([ad.recv_bytes_per_sec as f32]));
+            let s_s = ns
+                .map(|s| Arc::clone(&s.sent))
+                .unwrap_or_else(|| Arc::from([ad.sent_bytes_per_sec as f32]));
             let name = if ad.alias.is_empty() {
                 ad.description.clone()
             } else {
@@ -1402,14 +1461,8 @@ fn render_network_detail(app: &RustMgrApp, luid: u64, p: &ThemePalette) -> impl 
                 0,
                 0,
                 false,
-                hist.network_recv_bytes_per_sec
-                    .iter()
-                    .map(|&v| v as f32)
-                    .collect(),
-                hist.network_sent_bytes_per_sec
-                    .iter()
-                    .map(|&v| v as f32)
-                    .collect(),
+                Arc::clone(&cache.network_recv),
+                Arc::clone(&cache.network_sent),
             )
         };
 
@@ -1514,7 +1567,7 @@ fn render_network_detail(app: &RustMgrApp, luid: u64, p: &ThemePalette) -> impl 
         .child(
             div()
                 .grid()
-                .grid_cols(3)
+                .grid_cols(perf_metric_grid_cols(detail_w))
                 .gap_x_6()
                 .gap_y_4()
                 .child(metric_readout(
@@ -1560,9 +1613,14 @@ fn render_network_detail(app: &RustMgrApp, luid: u64, p: &ThemePalette) -> impl 
         )
 }
 
-fn render_gpu_detail(app: &RustMgrApp, gpu_idx: usize, p: &ThemePalette) -> impl IntoElement {
+fn render_gpu_detail(
+    app: &RustMgrApp,
+    gpu_idx: usize,
+    detail_w: f32,
+    p: &ThemePalette,
+) -> impl IntoElement {
     let gpu = &app.snapshot.gpu;
-    let hist = &app.snapshot.history;
+    let cache = &app.perf_chart_cache;
     let s = tr(app.prefs.language);
     let dashed_grid = p.id.style == ThemeStyle::TaskManager;
     let t = app.chart_scroll_lag();
@@ -1575,11 +1633,11 @@ fn render_gpu_detail(app: &RustMgrApp, gpu_idx: usize, p: &ThemePalette) -> impl
 
     let selected = gpu.adapters.get(gpu_idx).or_else(|| gpu.adapters.first());
     let (heading, model_name, pct, series) = if let Some(ad) = selected {
-        let ser = hist
+        let ser = cache
             .gpus
             .get(&(ad.luid_high, ad.luid_low))
-            .map(|rb| rb.to_vec())
-            .unwrap_or_else(|| hist.gpu_percent.to_vec());
+            .map(Arc::clone)
+            .unwrap_or_else(|| Arc::clone(&cache.gpu_percent));
         (
             format!("{} {gpu_idx}", s.perf_gpu),
             ad.name.clone(),
@@ -1591,7 +1649,7 @@ fn render_gpu_detail(app: &RustMgrApp, gpu_idx: usize, p: &ThemePalette) -> impl
             s.perf_gpu.to_string(),
             s.perf_no_adapter.to_string(),
             gpu.overall_percent,
-            hist.gpu_percent.to_vec(),
+            Arc::clone(&cache.gpu_percent),
         )
     };
 
@@ -1604,6 +1662,7 @@ fn render_gpu_detail(app: &RustMgrApp, gpu_idx: usize, p: &ThemePalette) -> impl
                 .gap_3()
                 .child(
                     v_flex()
+                        .flex_1()
                         .gap(px(2.0))
                         .min_w_0()
                         .child(
@@ -1639,6 +1698,8 @@ fn render_gpu_detail(app: &RustMgrApp, gpu_idx: usize, p: &ThemePalette) -> impl
                 .when_some(selected, |el, ad| {
                     el.child(
                         div()
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
                             .font_features(tabular_font_features())
                             .text_size(px(11.5))
                             .text_color(p.text_muted)
@@ -1694,8 +1755,9 @@ fn render_gpu_detail(app: &RustMgrApp, gpu_idx: usize, p: &ThemePalette) -> impl
                 .child(
                     div()
                         .grid()
-                        .grid_cols(5)
-                        .gap_3()
+                        .grid_cols(gpu_engine_grid_cols(detail_w))
+                        .gap_x_4()
+                        .gap_y_3()
                         .child(engine_meter("3D", ad.engine_3d_percent, p.chart_gpu, p))
                         .child(engine_meter(
                             s.perf_copy,
@@ -1722,28 +1784,40 @@ fn render_gpu_detail(app: &RustMgrApp, gpu_idx: usize, p: &ThemePalette) -> impl
                             p,
                         )),
                 )
-                .child(
-                    div()
-                        .grid()
-                        .grid_cols(2)
-                        .gap_4()
-                        .child(vram_meter(
-                            s.perf_dedicated_vram,
-                            ad.dedicated_vram_used_bytes,
-                            ad.dedicated_vram_total_bytes,
-                            ded_pct,
-                            p.chart_gpu,
-                            p,
-                        ))
-                        .child(vram_meter(
-                            s.perf_shared_vram,
-                            ad.shared_vram_used_bytes,
-                            ad.shared_vram_total_bytes,
-                            shr_pct,
-                            p.chart_memory,
-                            p,
-                        )),
-                )
+                .child({
+                    let dedicated = vram_meter(
+                        s.perf_dedicated_vram,
+                        ad.dedicated_vram_used_bytes,
+                        ad.dedicated_vram_total_bytes,
+                        ded_pct,
+                        p.chart_gpu,
+                        p,
+                    );
+                    let shared = vram_meter(
+                        s.perf_shared_vram,
+                        ad.shared_vram_used_bytes,
+                        ad.shared_vram_total_bytes,
+                        shr_pct,
+                        p.chart_memory,
+                        p,
+                    );
+                    if gpu_vram_grid_cols(detail_w) >= 2 {
+                        div()
+                            .grid()
+                            .grid_cols(2)
+                            .gap_4()
+                            .child(dedicated)
+                            .child(shared)
+                            .into_any_element()
+                    } else {
+                        v_flex()
+                            .w_full()
+                            .gap_3()
+                            .child(dedicated)
+                            .child(shared)
+                            .into_any_element()
+                    }
+                })
         })
 }
 
@@ -1858,9 +1932,17 @@ fn vram_meter(
                 .justify_between()
                 .gap_2()
                 .text_size(px(12.0))
-                .child(div().text_color(p.text_secondary).child(label))
                 .child(
                     div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .text_color(p.text_secondary)
+                        .child(ellipsis_text(label)),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
                         .whitespace_nowrap()
                         .font_features(tabular_font_features())
                         .font_weight(gpui::FontWeight::MEDIUM)
@@ -1891,5 +1973,22 @@ mod tests {
         assert_eq!(format_disk_title("2 D: E:", "Disk"), "Disk 2 (D: E:)");
         assert_eq!(disk_drive_letters("2 D: E:"), vec!['D', 'E']);
         assert!(disk_drive_letters("0").is_empty());
+    }
+
+    #[test]
+    fn gpu_and_metric_grids_adapt_to_prevent_overlap_and_truncation() {
+        // Screenshot 3 width (~544px detail pane at 900px window + collapsed sidebar)
+        assert_eq!(gpu_engine_grid_cols(544.0), 3);
+        assert_eq!(gpu_vram_grid_cols(544.0), 1);
+
+        // Narrowest 900px window with expanded sidebar (~368px detail pane)
+        assert_eq!(gpu_engine_grid_cols(368.0), 2);
+        assert_eq!(gpu_vram_grid_cols(368.0), 1);
+        assert_eq!(perf_metric_grid_cols(368.0), 2);
+
+        // Default 1260px window with collapsed sidebar (~904px detail pane)
+        assert_eq!(gpu_engine_grid_cols(904.0), 5);
+        assert_eq!(gpu_vram_grid_cols(904.0), 2);
+        assert_eq!(perf_metric_grid_cols(904.0), 3);
     }
 }

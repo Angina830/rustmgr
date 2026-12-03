@@ -17,9 +17,9 @@ pub type ChartValueFormatter = Arc<dyn Fn(f32) -> String + Send + Sync>;
 pub struct ChartConfig {
     /// Primary chronological samples (oldest -> newest). Typically `visible_slots + 2` long
     /// so both off-edge Bézier anchors are known for C1-continuous oscilloscope scrolling.
-    pub primary: Vec<f32>,
+    pub primary: Arc<[f32]>,
     /// Optional secondary overlay series (same timeline, e.g. network upload).
-    pub secondary: Option<Vec<f32>>,
+    pub secondary: Option<Arc<[f32]>>,
     /// Number of visible time slots across the chart width (typically 60).
     pub capacity: usize,
     /// Upper Y-axis bound (e.g. `100.0` for percentages, or auto-scaled ceiling for throughput).
@@ -208,24 +208,26 @@ fn paint_series(
     let max_y = f32::from(bounds.origin.y) + f32::from(bounds.size.height) - 2.0;
     let bottom_y = px(f32::from(bounds.origin.y) + f32::from(bounds.size.height) - 1.0);
 
-    let effective_pts: Vec<Point<Pixels>> = if pts.len() == 1 {
+    let single_seg: [Point<Pixels>; 2];
+    let effective_pts: &[Point<Pixels>] = if pts.len() == 1 {
         let p = pts[0];
-        vec![
+        single_seg = [
             point(
                 px((f32::from(p.x) - 6.0).max(f32::from(bounds.origin.x))),
                 p.y,
             ),
             p,
-        ]
+        ];
+        &single_seg
     } else {
-        pts.to_vec()
+        pts
     };
 
     if fill_alpha_top > 0.001 {
         let mut fill_builder = PathBuilder::fill();
         fill_builder.move_to(point(effective_pts[0].x, bottom_y));
         fill_builder.line_to(effective_pts[0]);
-        append_smooth_segments(&mut fill_builder, &effective_pts, min_y, max_y, smooth);
+        append_smooth_segments(&mut fill_builder, effective_pts, min_y, max_y, smooth);
         fill_builder.line_to(point(effective_pts[effective_pts.len() - 1].x, bottom_y));
         fill_builder.close();
         if let Ok(path) = fill_builder.build() {
@@ -243,7 +245,7 @@ fn paint_series(
         stroke_builder = stroke_builder.dash_array(&[px(5.0), px(4.0)]);
     }
     stroke_builder.move_to(effective_pts[0]);
-    append_smooth_segments(&mut stroke_builder, &effective_pts, min_y, max_y, smooth);
+    append_smooth_segments(&mut stroke_builder, effective_pts, min_y, max_y, smooth);
     if let Ok(path) = stroke_builder.build() {
         window.paint_path(path, color);
     }
@@ -376,13 +378,14 @@ fn paint_hover_crosshair(
     };
     let label = format!("{}  ·  {}", fmt(val), time_lbl);
 
-    // Vertical hairline guide at exact cursor X
-    let mut guide = PathBuilder::stroke(px(1.0));
-    guide.move_to(point(pt.x, bounds.origin.y));
-    guide.line_to(point(pt.x, bounds.origin.y + bounds.size.height));
-    if let Ok(path) = guide.build() {
-        window.paint_path(path, config.crosshair_color);
-    }
+    // Vertical hairline guide at exact cursor X (fast quad — zero path tessellation)
+    window.paint_quad(fill(
+        Bounds::new(
+            point(px(f32::from(pt.x).round()), bounds.origin.y),
+            size(px(1.0), bounds.size.height),
+        ),
+        config.crosshair_color,
+    ));
 
     // Highlight dot on primary curve
     let dot_r = px(3.5);
@@ -498,22 +501,45 @@ pub fn area_chart(config: ChartConfig) -> impl IntoElement {
                         let oy = f32::from(bounds.origin.y);
                         let bw = f32::from(bounds.size.width);
                         let bh = f32::from(bounds.size.height);
-                        let mut grid = PathBuilder::stroke(px(1.0));
                         if config.dashed_grid {
-                            grid = grid.dash_array(&[px(3.0), px(4.0)]);
-                        }
-                        for frac in [0.25_f32, 0.5, 0.75] {
-                            let y = px(oy + bh * frac);
-                            grid.move_to(point(bounds.origin.x, y));
-                            grid.line_to(point(px(ox + bw), y));
-                        }
-                        for step in 1..6 {
-                            let x = px(ox + bw * (step as f32 / 6.0));
-                            grid.move_to(point(x, bounds.origin.y));
-                            grid.line_to(point(x, px(oy + bh)));
-                        }
-                        if let Ok(path) = grid.build() {
-                            window.paint_path(path, config.grid_color);
+                            let mut grid =
+                                PathBuilder::stroke(px(1.0)).dash_array(&[px(3.0), px(4.0)]);
+                            for frac in [0.25_f32, 0.5, 0.75] {
+                                let y = px(oy + bh * frac);
+                                grid.move_to(point(bounds.origin.x, y));
+                                grid.line_to(point(px(ox + bw), y));
+                            }
+                            for step in 1..6 {
+                                let x = px(ox + bw * (step as f32 / 6.0));
+                                grid.move_to(point(x, bounds.origin.y));
+                                grid.line_to(point(x, px(oy + bh)));
+                            }
+                            if let Ok(path) = grid.build() {
+                                window.paint_path(path, config.grid_color);
+                            }
+                        } else {
+                            // Fast instanced quad hairlines avoid Lyon tessellation and an
+                            // extra intermediate MSAA render pass on every frame.
+                            for frac in [0.25_f32, 0.5, 0.75] {
+                                let y = px((oy + bh * frac).round());
+                                window.paint_quad(fill(
+                                    Bounds::new(
+                                        point(bounds.origin.x, y),
+                                        size(bounds.size.width, px(1.0)),
+                                    ),
+                                    config.grid_color,
+                                ));
+                            }
+                            for step in 1..6 {
+                                let x = px((ox + bw * (step as f32 / 6.0)).round());
+                                window.paint_quad(fill(
+                                    Bounds::new(
+                                        point(x, bounds.origin.y),
+                                        size(px(1.0), bounds.size.height),
+                                    ),
+                                    config.grid_color,
+                                ));
+                            }
                         }
                     }
 
@@ -576,10 +602,13 @@ pub fn area_chart(config: ChartConfig) -> impl IntoElement {
         )
 }
 
-/// Renders a compact smooth sparkline for resource rail items and per-core CPU tiles.
+/// Renders a compact polyline sparkline for resource rail items and per-core CPU tiles.
+///
+/// Uses straight segments (`smooth: false`) because adjacent samples are ~1px apart in compact
+/// sparklines, eliminating expensive per-frame cubic Bézier tessellation with identical fidelity.
 #[allow(clippy::too_many_arguments)]
 pub fn sparkline(
-    samples: Vec<f32>,
+    samples: Arc<[f32]>,
     capacity: usize,
     max_value: f32,
     scroll_lag: f32,
@@ -605,7 +634,7 @@ pub fn sparkline(
         stroke_width: 1.5,
         show_grid: false,
         dashed_grid: false,
-        smooth: true,
+        smooth: false,
         radius,
         hover_format: None,
     })

@@ -5,7 +5,8 @@ use std::mem::size_of;
 use std::time::Instant;
 
 use rustc_hash::{FxHashMap, FxHashSet};
-use windows_sys::Win32::Foundation::{HWND, LPARAM};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, RECT};
+use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows_sys::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
 use windows_sys::Win32::System::Threading::{
     OpenProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
@@ -13,8 +14,8 @@ use windows_sys::Win32::System::Threading::{
     PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GW_OWNER, GWL_EXSTYLE, GetWindow, GetWindowLongW, GetWindowThreadProcessId,
-    IsWindowVisible, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    EnumWindows, GW_OWNER, GWL_EXSTYLE, GetWindow, GetWindowLongW, GetWindowRect,
+    GetWindowThreadProcessId, IsWindowVisible, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
 };
 use windows_sys::core::BOOL;
 
@@ -32,6 +33,9 @@ use crate::win32::strings::from_unicode_string;
 const THREAD_STATE_WAITING: u32 = 5;
 /// Wait reason 5 (`Suspended`) in Windows kernel `KWAIT_REASON`.
 const WAIT_REASON_SUSPENDED: u32 = 5;
+/// Refresh EcoQoS (`NtQueryInformationProcess`) for 1/N of existing processes per tick
+/// to avoid ~400 `OpenProcess` + `CloseHandle` kernel round-trips every single second.
+const ECO_REFRESH_STRIDE: u64 = 4;
 
 #[derive(Debug, Clone, Copy)]
 struct PrevProcessSample {
@@ -48,6 +52,8 @@ pub struct ProcessCollector {
     logical_cpu_count: u32,
     prev_instant: Option<Instant>,
     prev_samples: FxHashMap<ProcessKey, PrevProcessSample>,
+    eco_cache: FxHashMap<ProcessKey, bool>,
+    collect_tick: u64,
     metadata_cache: ProcessMetadataCache,
     system_root_lower: String,
 }
@@ -66,9 +72,17 @@ impl ProcessCollector {
             logical_cpu_count,
             prev_instant: None,
             prev_samples: FxHashMap::default(),
+            eco_cache: FxHashMap::default(),
+            collect_tick: 0,
             metadata_cache: ProcessMetadataCache::new(),
             system_root_lower,
         }
+    }
+
+    /// Forces the next [`Self::collect`] tick to re-query EcoQoS state for all processes
+    /// (called on explicit `refresh_now()` after user actions like toggling Efficiency Mode).
+    pub fn invalidate_eco_cache(&mut self) {
+        self.eco_cache.clear();
     }
 
     /// Accesses the backing asynchronous metadata cache.
@@ -88,12 +102,18 @@ impl ProcessCollector {
         let elapsed_100ns = elapsed_secs * 10_000_000.0;
 
         let visible_window_pids = collect_visible_window_pids();
+        let tick = self.collect_tick;
+        self.collect_tick = self.collect_tick.wrapping_add(1);
 
         let mut processes = Vec::with_capacity(self.prev_samples.len().max(128));
         let mut cycle_deltas: Vec<u64> = Vec::with_capacity(self.prev_samples.len().max(128));
         let mut total_all_cycles: u128 = 0;
         let mut next_samples = FxHashMap::with_capacity_and_hasher(
             self.prev_samples.len().max(128),
+            Default::default(),
+        );
+        let mut next_eco = FxHashMap::with_capacity_and_hasher(
+            self.eco_cache.len().max(128),
             Default::default(),
         );
         let mut active_keys = FxHashSet::with_capacity_and_hasher(
@@ -183,9 +203,25 @@ impl ProcessCollector {
             let is_suspended =
                 detect_all_threads_suspended(&self.buffer, offset, used_len, spi.number_of_threads);
             let status = if is_suspended {
+                if let Some(&prev_eco) = self.eco_cache.get(&key) {
+                    next_eco.insert(key, prev_eco);
+                }
                 ProcessStatus::Suspended
-            } else if pid > 4 && is_efficiency_mode_enabled(pid) {
-                ProcessStatus::EfficiencyMode
+            } else if pid > 4 {
+                let is_eco = match self.eco_cache.get(&key) {
+                    Some(&cached)
+                        if (u64::from(pid).wrapping_add(tick)) % ECO_REFRESH_STRIDE != 0 =>
+                    {
+                        cached
+                    }
+                    _ => is_efficiency_mode_enabled(pid),
+                };
+                next_eco.insert(key, is_eco);
+                if is_eco {
+                    ProcessStatus::EfficiencyMode
+                } else {
+                    ProcessStatus::Running
+                }
             } else {
                 ProcessStatus::Running
             };
@@ -255,6 +291,7 @@ impl ProcessCollector {
 
         self.prev_instant = Some(now);
         self.prev_samples = next_samples;
+        self.eco_cache = next_eco;
         self.metadata_cache.retain_active_keys(&active_keys);
         Ok(processes)
     }
@@ -465,7 +502,8 @@ fn collect_visible_window_pids() -> FxHashSet<u32> {
         // CRITICAL: Never call `GetWindowTextW` / `GetWindowTextLengthW` on foreign windows
         // because they synchronously `SendMessage(WM_GETTEXT*)` and deadlock if the target
         // process is hung or suspended! `IsWindowVisible`, `GetWindow`, `GetWindowLongW`,
-        // and `GetWindowThreadProcessId` read kernel window state directly without messaging.
+        // `GetWindowRect`, `DwmGetWindowAttribute`, and `GetWindowThreadProcessId` read
+        // kernel / DWM state without sending window messages to the target UI thread.
         // SAFETY: `hwnd` is supplied by Windows `EnumWindows`.
         let visible = unsafe { IsWindowVisible(hwnd) } != 0;
         if visible {
@@ -475,6 +513,36 @@ fn collect_visible_window_pids() -> FxHashSet<u32> {
             let is_tool = (ex_style & WS_EX_TOOLWINDOW) != 0;
             let is_app = (ex_style & WS_EX_APPWINDOW) != 0;
             if is_app || (owner.is_null() && !is_tool) {
+                // Exclude DWM-cloaked UWP/shell windows (e.g. suspended ScreenSketch,
+                // hidden TextInputHost, background ApplicationFrameHost) so they don't
+                // falsely inflate the Apps section.
+                let mut cloaked = 0u32;
+                // SAFETY: `cloaked` is a valid 4-byte `u32` output buffer for `DWMWA_CLOAKED`.
+                let hr = unsafe {
+                    DwmGetWindowAttribute(
+                        hwnd,
+                        DWMWA_CLOAKED as u32,
+                        (&mut cloaked as *mut u32).cast::<c_void>(),
+                        size_of::<u32>() as u32,
+                    )
+                };
+                if hr >= 0 && cloaked != 0 {
+                    return 1;
+                }
+
+                let mut rect = RECT {
+                    left: 0,
+                    top: 0,
+                    right: 0,
+                    bottom: 0,
+                };
+                // SAFETY: `rect` is valid writable storage.
+                if unsafe { GetWindowRect(hwnd, &mut rect) } != 0
+                    && (rect.right <= rect.left || rect.bottom <= rect.top)
+                {
+                    return 1;
+                }
+
                 let mut pid = 0u32;
                 // SAFETY: `pid` is valid output storage.
                 unsafe {

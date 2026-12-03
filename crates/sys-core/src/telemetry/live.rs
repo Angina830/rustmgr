@@ -312,6 +312,11 @@ impl Default for LiveSystemCollector {
 }
 
 impl SnapshotProducer for LiveSystemCollector {
+    fn on_explicit_refresh(&mut self) {
+        self.processes.invalidate_eco_cache();
+        self.disk.invalidate_volume_cache();
+    }
+
     fn collect_next(&mut self, next_sequence: u64) -> Result<SystemSnapshot> {
         let start = Instant::now();
         let mut processes = self.processes.collect()?;

@@ -50,6 +50,32 @@ use crate::theme::{ProcessColumnWidths, ThemePalette};
 const SCROLLBAR_GUTTER: f32 = 14.0;
 const INSPECTOR_FULL_WIDTH: f32 = 316.0;
 
+/// Responsive toolbar layout chosen from available content width (viewport minus sidebar)
+/// so action buttons (`Run new task`, `End Task`) never overlap the search input or process count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToolbarLayoutMode {
+    /// Wide viewport (`>= 1040px`): all controls fit comfortably on a single 44px bar.
+    SingleRow,
+    /// Medium viewport (`760..1040px`): view tabs + actions on row 1; search + count on row 2.
+    TwoRowFull,
+    /// Narrow viewport (`< 760px`, e.g. 900px min window + expanded sidebar): 2 rows with
+    /// compact icon-only `Group by type` toggle (with full tooltip) so row 1 never crowds.
+    TwoRowCompactGroup,
+}
+
+impl ToolbarLayoutMode {
+    #[must_use]
+    fn from_width(avail_width: f32) -> Self {
+        if avail_width >= 1040.0 {
+            Self::SingleRow
+        } else if avail_width >= 760.0 {
+            Self::TwoRowFull
+        } else {
+            Self::TwoRowCompactGroup
+        }
+    }
+}
+
 /// Renders the complete Processes workspace (or simplified Less-Details apps list when compact).
 pub fn render_processes_view(
     app: &mut RustMgrApp,
@@ -71,12 +97,14 @@ pub fn render_processes_view(
     let show_inspector_slot = insp_frac > 0.01 && inspector_proc.is_some();
     let cw = app.prefs.column_widths;
     let total_table_width = cw.name + cw.fixed_columns_sum() + SCROLLBAR_GUTTER;
+    let avail_width =
+        (f32::from(window.viewport_size().width) - app.animated_sidebar_width()).max(320.0);
 
     v_flex()
         .size_full()
         .bg(p.panel_bg)
         .overflow_hidden()
-        .child(render_toolbar(app, selected.as_ref(), &p, cx))
+        .child(render_toolbar(app, selected.as_ref(), avail_width, &p, cx))
         .child(
             h_flex()
                 .flex_1()
@@ -371,6 +399,7 @@ fn render_less_details_view(
 fn render_toolbar(
     app: &RustMgrApp,
     selected: Option<&ProcessInfo>,
+    avail_width: f32,
     p: &ThemePalette,
     cx: &mut Context<RustMgrApp>,
 ) -> impl IntoElement {
@@ -382,8 +411,9 @@ fn render_toolbar(
         ProcessViewMode::Flat => 1,
         ProcessViewMode::Tree => 2,
     };
-    let group_by_type = app.prefs.group_by_type;
+    let group_by_type = app.effective_group_by_type();
     let can_group_by_type = app.view_mode != ProcessViewMode::Tree && !is_searching;
+    let layout_mode = ToolbarLayoutMode::from_width(avail_width);
 
     let entity_mode = cx.entity();
     let entity_action = cx.entity();
@@ -404,177 +434,225 @@ fn render_toolbar(
         format!("{} {}", app.projected.total_process_count, s.processes_word)
     };
 
-    h_flex()
-        .w_full()
-        .h(px(44.0))
+    let view_tabs = TabBar::new("proc-view-mode")
+        .segmented()
+        .small()
+        .selected_index(mode_idx)
+        .children(
+            ProcessViewMode::ALL
+                .into_iter()
+                .map(|mode| Tab::new().label(mode.label_i18n(lang))),
+        )
+        .on_click(move |&idx, window, cx| {
+            if let Some(&mode) = ProcessViewMode::ALL.get(idx) {
+                entity_mode.update(cx, |this, cx| {
+                    this.set_view_mode(mode, window, cx);
+                });
+            }
+        });
+
+    let group_btn = Button::new("toolbar-group-by-type")
+        .small()
+        .disabled(!can_group_by_type)
+        .map(|btn| {
+            if group_by_type && can_group_by_type {
+                btn.primary()
+            } else {
+                btn.outline()
+            }
+        })
+        .icon(Icon::new(AppIcon::FolderTree))
+        .when(layout_mode != ToolbarLayoutMode::TwoRowCompactGroup, |btn| {
+            btn.label(s.group_by_type)
+        })
+        .tooltip(s.group_by_type_tip)
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.toggle_toolbar_group_by_type(cx);
+        }));
+
+    let search_el = div()
+        .flex_1()
+        .min_w(px(150.0))
+        .max_w(if layout_mode == ToolbarLayoutMode::SingleRow {
+            px(240.0)
+        } else {
+            px(360.0)
+        })
+        .child(
+            Input::new(&app.search_input)
+                .small()
+                .cleanable(true)
+                .prefix(
+                    Icon::new(IconName::Search)
+                        .xsmall()
+                        .text_color(p.text_muted),
+                ),
+        );
+
+    let count_el = div()
+        .flex_shrink_0()
+        .whitespace_nowrap()
+        .font_features(tabular_font_features())
+        .text_size(px(12.0))
+        .text_color(if is_searching {
+            p.accent
+        } else {
+            p.text_muted
+        })
+        .child(count_text);
+
+    let actions_el = h_flex()
         .flex_shrink_0()
         .items_center()
-        .justify_between()
-        .px_3()
-        .gap_2p5()
-        .bg(p.header_bg)
-        .border_b_1()
-        .border_color(p.border_subtle)
-        // Left: Segmented view switcher + Group by type toggle + Search + count
+        .gap_1p5()
         .child(
-            h_flex()
-                .items_center()
-                .gap_2()
-                .flex_1()
-                .min_w_0()
-                .overflow_hidden()
-                .child(
-                    TabBar::new("proc-view-mode")
-                        .segmented()
-                        .small()
-                        .selected_index(mode_idx)
-                        .children(
-                            ProcessViewMode::ALL
-                                .into_iter()
-                                .map(|mode| Tab::new().label(mode.label_i18n(lang))),
+            Button::new("toolbar-run-new-task")
+                .outline()
+                .small()
+                .icon(Icon::new(AppIcon::Terminal))
+                .label(s.run_new_task)
+                .tooltip(s.run_new_task_tip)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.open_run_task_dialog(window, cx);
+                })),
+        )
+        .when_some(selected_owned.clone(), |el, sel| {
+            let pid = sel.pid;
+            let name = sel.name.clone();
+            let is_exp = is_windows_explorer(&name);
+            el.child(
+                Button::new("toolbar-end-task")
+                    .small()
+                    .map(|btn| if is_exp { btn.primary() } else { btn.danger() })
+                    .icon(Icon::new(if is_exp {
+                        AppIcon::RefreshCw
+                    } else {
+                        AppIcon::Power
+                    }))
+                    .label(if is_exp {
+                        s.restart_explorer
+                    } else {
+                        s.end_task
+                    })
+                    .tooltip(if is_exp {
+                        s.restart_explorer_tip
+                    } else {
+                        s.end_task_tip
+                    })
+                    .on_click(move |_, window, cx| {
+                        entity_action.update(cx, |this, cx| {
+                            if is_exp {
+                                this.action_restart_explorer(pid, window, cx);
+                            } else {
+                                this.action_kill(pid, name.clone(), window, cx);
+                            }
+                        });
+                    }),
+            )
+        })
+        .child(
+            Button::new("toolbar-proc-actions")
+                .ghost()
+                .small()
+                .icon(Icon::new(IconName::Ellipsis))
+                .disabled(selected_owned.is_none())
+                .tooltip(s.more_actions_tip)
+                .dropdown_menu_with_anchor(Corner::TopRight, move |menu, window, cx| {
+                    if let Some(ref proc) = selected_owned {
+                        populate_process_menu(
+                            menu,
+                            proc,
+                            selected_prio,
+                            lang,
+                            entity_menu.clone(),
+                            window,
+                            cx,
                         )
-                        .on_click(move |&idx, window, cx| {
-                            if let Some(&mode) = ProcessViewMode::ALL.get(idx) {
-                                entity_mode.update(cx, |this, cx| {
-                                    this.set_view_mode(mode, window, cx);
-                                });
-                            }
-                        }),
-                )
-                .child(
-                    Button::new("toolbar-group-by-type")
-                        .small()
-                        .disabled(!can_group_by_type)
-                        .map(|btn| {
-                            if group_by_type && can_group_by_type {
-                                btn.primary()
-                            } else {
-                                btn.outline()
-                            }
-                        })
-                        .icon(Icon::new(AppIcon::FolderTree))
-                        .label(s.group_by_type)
-                        .tooltip(s.group_by_type_tip)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            let next = !this.prefs.group_by_type;
-                            this.set_group_by_type(next, cx);
-                        })),
-                )
-                .child(
-                    div().w(px(220.0)).flex_shrink_0().child(
-                        Input::new(&app.search_input)
-                            .small()
-                            .cleanable(true)
-                            .prefix(
-                                Icon::new(IconName::Search)
-                                    .xsmall()
-                                    .text_color(p.text_muted),
-                            ),
-                    ),
-                )
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .font_features(tabular_font_features())
-                        .text_size(px(12.0))
-                        .text_color(if is_searching {
-                            p.accent
-                        } else {
-                            p.text_muted
-                        })
-                        .child(count_text),
-                ),
+                    } else {
+                        menu.label(s.no_process_selected)
+                    }
+                }),
         )
-        // Right: Run new task + End Task / Restart Explorer + Overflow Menu + Inspector Toggle
         .child(
-            h_flex()
-                .flex_shrink_0()
-                .items_center()
-                .gap_1p5()
-                .child(
-                    Button::new("toolbar-run-new-task")
-                        .outline()
-                        .small()
-                        .icon(Icon::new(AppIcon::Terminal))
-                        .label(s.run_new_task)
-                        .tooltip(s.run_new_task_tip)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.open_run_task_dialog(window, cx);
-                        })),
-                )
-                .when_some(selected_owned.clone(), |el, sel| {
-                    let pid = sel.pid;
-                    let name = sel.name.clone();
-                    let is_exp = is_windows_explorer(&name);
-                    el.child(
-                        Button::new("toolbar-end-task")
-                            .small()
-                            .map(|btn| if is_exp { btn.primary() } else { btn.danger() })
-                            .icon(Icon::new(if is_exp {
-                                AppIcon::RefreshCw
-                            } else {
-                                AppIcon::Power
-                            }))
-                            .label(if is_exp {
-                                s.restart_explorer
-                            } else {
-                                s.end_task
-                            })
-                            .tooltip(if is_exp {
-                                s.restart_explorer_tip
-                            } else {
-                                s.end_task_tip
-                            })
-                            .on_click(move |_, window, cx| {
-                                entity_action.update(cx, |this, cx| {
-                                    if is_exp {
-                                        this.action_restart_explorer(pid, window, cx);
-                                    } else {
-                                        this.action_kill(pid, name.clone(), window, cx);
-                                    }
-                                });
-                            }),
+            Button::new("toolbar-toggle-inspector")
+                .ghost()
+                .small()
+                .icon(Icon::new(if app.prefs.show_process_inspector {
+                    IconName::PanelRightClose
+                } else {
+                    IconName::PanelRightOpen
+                }))
+                .tooltip(s.toggle_inspector_tip)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    let next = !this.prefs.show_process_inspector;
+                    this.set_show_inspector(next, cx);
+                })),
+        );
+
+    if layout_mode == ToolbarLayoutMode::SingleRow {
+        h_flex()
+            .w_full()
+            .h(px(44.0))
+            .flex_shrink_0()
+            .overflow_hidden()
+            .items_center()
+            .justify_between()
+            .px_3()
+            .gap_2p5()
+            .bg(p.header_bg)
+            .border_b_1()
+            .border_color(p.border_subtle)
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_2()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(view_tabs)
+                    .child(group_btn)
+                    .child(search_el)
+                    .child(count_el),
+            )
+            .child(actions_el)
+            .into_any_element()
+    } else {
+        v_flex()
+            .w_full()
+            .flex_shrink_0()
+            .overflow_hidden()
+            .px_3()
+            .py_2()
+            .gap_1p5()
+            .bg(p.header_bg)
+            .border_b_1()
+            .border_color(p.border_subtle)
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .min_w_0()
+                            .child(view_tabs)
+                            .child(group_btn),
                     )
-                })
-                .child(
-                    Button::new("toolbar-proc-actions")
-                        .ghost()
-                        .small()
-                        .icon(Icon::new(IconName::Ellipsis))
-                        .disabled(selected_owned.is_none())
-                        .tooltip(s.more_actions_tip)
-                        .dropdown_menu_with_anchor(Corner::TopRight, move |menu, window, cx| {
-                            if let Some(ref proc) = selected_owned {
-                                populate_process_menu(
-                                    menu,
-                                    proc,
-                                    selected_prio,
-                                    lang,
-                                    entity_menu.clone(),
-                                    window,
-                                    cx,
-                                )
-                            } else {
-                                menu.label(s.no_process_selected)
-                            }
-                        }),
-                )
-                .child(
-                    Button::new("toolbar-toggle-inspector")
-                        .ghost()
-                        .small()
-                        .icon(Icon::new(if app.prefs.show_process_inspector {
-                            IconName::PanelRightClose
-                        } else {
-                            IconName::PanelRightOpen
-                        }))
-                        .tooltip(s.toggle_inspector_tip)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            let next = !this.prefs.show_process_inspector;
-                            this.set_show_inspector(next, cx);
-                        })),
-                ),
-        )
+                    .child(actions_el),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap_2p5()
+                    .child(search_el)
+                    .child(count_el),
+            )
+            .into_any_element()
+    }
 }
 
 fn render_table_header(
@@ -1510,11 +1588,12 @@ pub(crate) fn metric_cell(
                 .min_w_0()
                 .max_w_full()
                 .overflow_hidden()
+                .whitespace_nowrap()
                 .when(mono, |el| el.font_family(crate::assets::MONO_FONT_FAMILY))
                 .font_features(tabular_font_features())
                 .text_size(px(12.0))
                 .text_color(text_color)
-                .child(ellipsis_text(text)),
+                .child(text),
         )
 }
 
@@ -2384,4 +2463,33 @@ pub fn show_run_task_dialog(
                     ),
             )
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn toolbar_layout_mode_prevents_overlap_across_window_widths() {
+        // 900px min window with expanded 228px sidebar -> 672px content width
+        assert_eq!(
+            ToolbarLayoutMode::from_width(672.0),
+            ToolbarLayoutMode::TwoRowCompactGroup
+        );
+        // 900px window with collapsed 52px sidebar -> 848px content width (Screenshot 2/4)
+        assert_eq!(
+            ToolbarLayoutMode::from_width(848.0),
+            ToolbarLayoutMode::TwoRowFull
+        );
+        // 1260px default window with expanded 228px sidebar -> 1032px content width
+        assert_eq!(
+            ToolbarLayoutMode::from_width(1032.0),
+            ToolbarLayoutMode::TwoRowFull
+        );
+        // 1260px default window with collapsed 52px sidebar -> 1208px content width
+        assert_eq!(
+            ToolbarLayoutMode::from_width(1208.0),
+            ToolbarLayoutMode::SingleRow
+        );
+    }
 }

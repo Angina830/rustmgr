@@ -22,6 +22,10 @@ pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(1);
 pub trait SnapshotProducer: Send + 'static {
     /// Collects the next immutable [`SystemSnapshot`] given the previous sequence number.
     fn collect_next(&mut self, next_sequence: u64) -> Result<SystemSnapshot>;
+
+    /// Optional hook invoked right before an explicit user-triggered refresh (`refresh_now`)
+    /// so collectors can bypass staggered caches (e.g. EcoQoS state or volume capacities).
+    fn on_explicit_refresh(&mut self) {}
 }
 
 /// Optional GUI-agnostic wake/repaint hook invoked whenever a new snapshot is published.
@@ -184,6 +188,7 @@ fn run_poller_loop<P: SnapshotProducer>(
                 break;
             }
             Ok(ControlMsg::RefreshNow) => {
+                producer.on_explicit_refresh();
                 collect_and_publish(&mut producer, &mut sequence, &latest, &on_snapshot);
             }
             Ok(ControlMsg::IntervalChanged) => {
