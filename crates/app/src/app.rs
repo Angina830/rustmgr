@@ -777,45 +777,37 @@ impl RustMgrApp {
             return;
         }
         let delta_y = f32::from(ev.delta.pixel_delta(window.line_height()).y);
-        if delta_y.abs() < 0.5 {
+        if !delta_y.is_finite() || delta_y.abs() < 0.5 {
             return;
         }
 
         let base = self.scroll_handle.0.borrow().base_handle.clone();
         let offset = base.offset();
-        let cur_offset_y = f32::from(offset.y);
         let max_y = f32::from(base.max_offset().height).max(0.0);
-        if max_y <= 0.5 {
-            self.scroll_smooth_active = false;
-            return;
-        }
 
-        // Check actual pre-wheel position (`last_process_scroll_y`) so scrolling UP at the top
-        // (0.0) or DOWN at the bottom (-max_y) is a strict no-op instead of bouncing backwards!
-        let pre_y = if self.scroll_smooth_active {
-            self.scroll_smooth_anim.value()
-        } else {
-            self.last_process_scroll_y.clamp(-max_y, 0.0)
-        };
-        let target_base = if self.scroll_smooth_active {
-            self.scroll_smooth_anim.to
-        } else {
-            pre_y
-        };
-        let target_y = (target_base + delta_y).clamp(-max_y, 0.0);
-
-        if (target_y - pre_y).abs() < 0.5 {
-            // Already clamped at the top or bottom boundary — keep native clamped offset without bouncing.
+        let Some((pre_y, target_y)) = compute_smooth_wheel_target(
+            self.scroll_smooth_active,
+            self.scroll_smooth_anim.value(),
+            self.scroll_smooth_anim.to,
+            self.last_process_scroll_y,
+            delta_y,
+            max_y,
+        ) else {
+            // Already clamped at the top or bottom boundary (or list doesn't overflow) —
+            // keep native clamped offset without bouncing.
             self.scroll_smooth_active = false;
-            self.last_process_scroll_y = cur_offset_y;
+            self.last_process_scroll_y = f32::from(offset.y).clamp(-max_y, 0.0);
             return;
-        }
+        };
 
         base.set_offset(point(offset.x, px(pre_y)));
         self.last_tween_written_y = pre_y;
         self.scroll_smooth_anim = ScalarAnim::between(pre_y, target_y, 130.0);
         self.scroll_smooth_active = true;
-        window.request_animation_frame();
+        // NOTE: Never call `window.request_animation_frame()` here! In GPUI 0.2.2,
+        // `request_animation_frame()` calls `window.current_view()`, which panics outside
+        // `request_layout`/`prepaint`/`paint` (debug_assert in debug, Option::unwrap in release).
+        // `cx.notify()` schedules `RustMgrApp::render`, which safely drives subsequent frames.
         cx.notify();
     }
 
@@ -2209,13 +2201,12 @@ impl Render for RustMgrApp {
                     self.scroll_smooth_active = false;
                     self.last_process_scroll_y = cur_y;
                 } else {
-                    let y = self.scroll_smooth_anim.value();
+                    let max_y = f32::from(base.max_offset().height).max(0.0);
+                    let y = self.scroll_smooth_anim.value().clamp(-max_y, 0.0);
                     base.set_offset(point(cur.x, px(y)));
                     self.last_tween_written_y = y;
                     self.last_process_scroll_y = y;
-                    if self.scroll_smooth_anim.is_active() {
-                        window.request_animation_frame();
-                    } else {
+                    if !self.scroll_smooth_anim.is_active() {
                         self.scroll_smooth_active = false;
                     }
                 }
@@ -2397,5 +2388,103 @@ impl Render for RustMgrApp {
             .children(Root::render_dialog_layer(window, cx))
             .children(Root::render_sheet_layer(window, cx))
             .children(Root::render_notification_layer(window, cx))
+    }
+}
+
+/// Computes the `(start_y, target_y)` pair for a discrete smooth mouse-wheel tween,
+/// returning `None` when the list does not overflow or the scroll is already clamped
+/// at the top/bottom boundary.
+fn compute_smooth_wheel_target(
+    active: bool,
+    anim_cur: f32,
+    anim_to: f32,
+    last_y: f32,
+    delta_y: f32,
+    max_y: f32,
+) -> Option<(f32, f32)> {
+    if !max_y.is_finite() || max_y <= 0.5 || !delta_y.is_finite() || delta_y.abs() < 0.5 {
+        return None;
+    }
+
+    let pre_y = if active && anim_cur.is_finite() {
+        anim_cur.clamp(-max_y, 0.0)
+    } else if last_y.is_finite() {
+        last_y.clamp(-max_y, 0.0)
+    } else {
+        0.0
+    };
+    let target_base = if active && anim_to.is_finite() {
+        anim_to.clamp(-max_y, 0.0)
+    } else {
+        pre_y
+    };
+    let target_y = (target_base + delta_y).clamp(-max_y, 0.0);
+
+    if (target_y - pre_y).abs() < 0.5 {
+        return None;
+    }
+
+    Some((pre_y, target_y))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn smooth_wheel_scrolls_from_top_and_clamps_boundaries() {
+        // Normal downward wheel tick from top (0.0)
+        let (pre, target) =
+            compute_smooth_wheel_target(false, 0.0, 0.0, 0.0, -60.0, 500.0).unwrap();
+        assert!((pre - 0.0).abs() < f32::EPSILON);
+        assert!((target - (-60.0)).abs() < f32::EPSILON);
+
+        // Scrolling UP at the top boundary is a no-op (no bounce)
+        assert!(compute_smooth_wheel_target(false, 0.0, 0.0, 0.0, 60.0, 500.0).is_none());
+
+        // Scrolling DOWN at the bottom boundary is a no-op (no bounce)
+        assert!(compute_smooth_wheel_target(false, 0.0, 0.0, -500.0, -60.0, 500.0).is_none());
+
+        // Scrolling UP from bottom works cleanly
+        let (pre, target) =
+            compute_smooth_wheel_target(false, 0.0, 0.0, -500.0, 60.0, 500.0).unwrap();
+        assert!((pre - (-500.0)).abs() < f32::EPSILON);
+        assert!((target - (-440.0)).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn smooth_wheel_accumulates_mid_animation_and_clamps_shrinking_list() {
+        // Rapid second wheel tick while halfway between 0 and -60
+        let (pre, target) =
+            compute_smooth_wheel_target(true, -25.0, -60.0, 0.0, -60.0, 500.0).unwrap();
+        assert!((pre - (-25.0)).abs() < f32::EPSILON);
+        assert!((target - (-120.0)).abs() < f32::EPSILON);
+
+        // List shrinks mid-animation so previous offset exceeds new max_y
+        let (pre, target) =
+            compute_smooth_wheel_target(true, -400.0, -450.0, -400.0, 60.0, 200.0).unwrap();
+        assert!((pre - (-200.0)).abs() < f32::EPSILON);
+        assert!((target - (-140.0)).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn smooth_wheel_rejects_degenerate_and_non_finite_inputs() {
+        assert!(compute_smooth_wheel_target(false, 0.0, 0.0, 0.0, -60.0, 0.0).is_none());
+        assert!(compute_smooth_wheel_target(false, 0.0, 0.0, 0.0, -60.0, 0.5).is_none());
+        assert!(compute_smooth_wheel_target(false, 0.0, 0.0, 0.0, 0.1, 500.0).is_none());
+        assert!(compute_smooth_wheel_target(false, 0.0, 0.0, 0.0, f32::NAN, 500.0).is_none());
+        assert!(compute_smooth_wheel_target(false, 0.0, 0.0, 0.0, f32::INFINITY, 500.0).is_none());
+        assert!(compute_smooth_wheel_target(false, 0.0, 0.0, 0.0, -60.0, f32::NAN).is_none());
+    }
+
+    #[test]
+    fn scalar_anim_stationary_is_inactive_and_between_stays_bounded() {
+        let s = ScalarAnim::stationary(-120.0);
+        assert!(!s.is_active());
+        assert!((s.value() - (-120.0)).abs() < 0.001);
+
+        let a = ScalarAnim::between(0.0, -100.0, 130.0);
+        let v = a.value();
+        assert!((-100.0..=0.0).contains(&v));
     }
 }
