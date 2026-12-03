@@ -284,7 +284,7 @@ pub struct Strings {
     pub sc_open_settings: &'static str,
     pub sc_switch_tabs: &'static str,
 
-    // Notifications
+    // Notifications & dynamic labels
     pub notif_refreshed: &'static str,
     pub notif_copied_path: &'static str,
     pub notif_copied_pid: &'static str,
@@ -293,6 +293,20 @@ pub struct Strings {
     pub notif_task_launched: &'static str,
     pub notif_explorer_restarted: &'static str,
     pub notif_path_unavailable: &'static str,
+    pub notif_terminated: &'static str,
+    pub notif_tree_terminated: &'static str,
+    pub notif_tree_denied_suffix: &'static str,
+    pub notif_suspended: &'static str,
+    pub notif_resumed: &'static str,
+    pub notif_eco_enabled: &'static str,
+    pub notif_eco_disabled: &'static str,
+    pub notif_affinity_updated: &'static str,
+    pub notif_affinity_err: &'static str,
+    pub notif_svc_started: &'static str,
+    pub notif_svc_stopped: &'static str,
+    pub notif_svc_restarted: &'static str,
+    pub search_badge_desc: &'static str,
+    pub search_badge_path: &'static str,
 }
 
 const EN: Strings = Strings {
@@ -552,6 +566,20 @@ const EN: Strings = Strings {
     notif_task_launched: "Started",
     notif_explorer_restarted: "Restarted Windows Explorer",
     notif_path_unavailable: "Executable path unavailable",
+    notif_terminated: "Terminated",
+    notif_tree_terminated: "Terminated process tree",
+    notif_tree_denied_suffix: "denied",
+    notif_suspended: "Suspended",
+    notif_resumed: "Resumed",
+    notif_eco_enabled: "Enabled Efficiency Mode",
+    notif_eco_disabled: "Disabled Efficiency Mode",
+    notif_affinity_updated: "Updated CPU affinity",
+    notif_affinity_err: "Cannot read CPU affinity",
+    notif_svc_started: "started",
+    notif_svc_stopped: "stopped",
+    notif_svc_restarted: "restarted",
+    search_badge_desc: "Desc",
+    search_badge_path: "Path",
 };
 
 const RU: Strings = Strings {
@@ -704,8 +732,8 @@ const RU: Strings = Strings {
     perf_disconnected: "Отключено",
     perf_dedicated_vram: "Выделенная память ГП",
     perf_shared_vram: "Общая память ГП",
-    perf_video_decode: "Декодирование видео",
-    perf_video_encode: "Кодирование видео",
+    perf_video_decode: "Декод видео",
+    perf_video_encode: "Кодир. видео",
     perf_compute: "Вычисления",
     perf_copy: "Копирование",
     perf_no_adapter: "Нет адаптера",
@@ -811,6 +839,20 @@ const RU: Strings = Strings {
     notif_task_launched: "Запущено",
     notif_explorer_restarted: "Проводник Windows перезапущен",
     notif_path_unavailable: "Путь к исполняемому файлу недоступен",
+    notif_terminated: "Завершён процесс",
+    notif_tree_terminated: "Завершено дерево процессов",
+    notif_tree_denied_suffix: "отказано",
+    notif_suspended: "Приостановлен",
+    notif_resumed: "Возобновлён",
+    notif_eco_enabled: "Режим эффективности включён",
+    notif_eco_disabled: "Режим эффективности отключён",
+    notif_affinity_updated: "Сходство ЦП обновлено",
+    notif_affinity_err: "Не удалось прочитать сходство ЦП",
+    notif_svc_started: "запущена",
+    notif_svc_stopped: "остановлена",
+    notif_svc_restarted: "перезапущена",
+    search_badge_desc: "Опис.",
+    search_badge_path: "Путь",
 };
 
 /// Returns the static localized string table for `lang`.
@@ -911,5 +953,21 @@ pub const fn service_start_type_label(st: ServiceStartType, lang: Language) -> &
         (Language::Ru, ServiceStartType::Disabled) => "Отключена",
         (Language::Ru, ServiceStartType::BootOrSystem) => "Системная",
         (Language::Ru, ServiceStartType::Unknown) => "—",
+    }
+}
+
+#[must_use]
+pub fn drive_type_label_i18n(drive_type: &str, lang: Language) -> &str {
+    if lang == Language::En {
+        return drive_type;
+    }
+    match drive_type {
+        "Fixed" => "Локальный",
+        "Removable" => "Съёмный",
+        "Network" => "Сетевой",
+        "CD-ROM" => "Оптический",
+        "RAM Disk" => "RAM-диск",
+        "Unknown" => "Неизвестный",
+        other => other,
     }
 }

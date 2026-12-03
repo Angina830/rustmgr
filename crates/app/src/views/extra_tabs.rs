@@ -12,7 +12,7 @@ use std::ops::Range;
 use gpui::{Context, IntoElement, div, img, prelude::*, px, uniform_list};
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::Input;
-use gpui_component::menu::ContextMenuExt as _;
+use gpui_component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_component::scroll::Scrollbar;
 use gpui_component::tab::{Tab, TabBar};
 use gpui_component::{Icon, IconName, Sizable as _, h_flex, v_flex};
@@ -22,6 +22,7 @@ use sys_core::startup::StartupEntry;
 
 use crate::app::{AppHistorySort, DetailsSort, RustMgrApp, ServiceFilter};
 use crate::assets::{AppIcon, TabularStyled as _, tabular_font_features};
+use crate::components::ellipsis::ellipsis_text;
 use crate::format::{
     format_bytes, format_count, format_cpu_time_ms, format_memory_compact, format_percent,
     format_rate,
@@ -213,12 +214,10 @@ pub fn render_app_history_view(
                                                         .flex_1()
                                                         .min_w_0()
                                                         .overflow_hidden()
-            .text_ellipsis()
-            .line_clamp(1)
                                                         .text_size(px(12.5))
                                                         .font_weight(gpui::FontWeight::MEDIUM)
                                                         .text_color(pal.text_primary)
-                                                        .child(entry.display_name.clone()),
+                                                        .child(ellipsis_text(entry.display_name.clone())),
                                                 )
                                                 .when(entry.active_instances > 1, |el| {
                                                     el.child(
@@ -457,12 +456,10 @@ pub fn render_startup_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> im
                                                         .flex_1()
                                                         .min_w_0()
                                                         .overflow_hidden()
-            .text_ellipsis()
-            .line_clamp(1)
                                                         .text_size(px(12.5))
                                                         .font_weight(gpui::FontWeight::MEDIUM)
                                                         .text_color(pal.text_primary)
-                                                        .child(entry.name.clone()),
+                                                        .child(ellipsis_text(entry.name.clone())),
                                                 ),
                                         )
                                         .child(text_cell(160.0, if entry.publisher.is_empty() { "—".to_string() } else { entry.publisher.clone() }, pal.text_secondary))
@@ -753,13 +750,12 @@ pub fn render_users_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> impl
                                                     )
                                                     .child(
                                                         div()
+                                                            .min_w_0()
                                                             .overflow_hidden()
-            .text_ellipsis()
-            .line_clamp(1)
                                                             .text_size(px(12.5))
                                                             .font_weight(gpui::FontWeight::SEMIBOLD)
                                                             .text_color(pal.text_primary)
-                                                            .child(label.clone()),
+                                                            .child(ellipsis_text(label.clone())),
                                                     )
                                                     .child(
                                                         div()
@@ -848,11 +844,11 @@ pub fn render_users_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> impl
                                                             .flex_1()
                                                             .min_w_0()
                                                             .overflow_hidden()
-            .text_ellipsis()
-            .line_clamp(1)
                                                             .text_size(px(12.5))
                                                             .text_color(pal.text_primary)
-                                                            .child(proc.display_name().to_string()),
+                                                            .child(ellipsis_text(
+                                                                proc.display_name().to_string(),
+                                                            )),
                                                     ),
                                             )
                                             .child(num_cell(78.0, pid.to_string(), pal.text_muted))
@@ -1010,11 +1006,12 @@ pub fn render_details_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> im
             .id(id)
             .map(|el| match width {
                 Some(w) => el.w(px(w)).flex_shrink_0(),
-                None => el.flex_1().min_w(px(140.0)),
+                None => el.flex_1().min_w(px(90.0)),
             })
             .h_full()
             .px_2()
             .items_center()
+            .overflow_hidden()
             .map(|el| if right { el.justify_end() } else { el })
             .cursor_pointer()
             .text_size(px(11.5))
@@ -1028,7 +1025,13 @@ pub fn render_details_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> im
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.set_details_sort(col, cx);
             }))
-            .child(format!("{label}{arrow}"))
+            .child(
+                div()
+                    .min_w_0()
+                    .max_w_full()
+                    .overflow_hidden()
+                    .child(ellipsis_text(format!("{label}{arrow}"))),
+            )
     };
 
     v_flex()
@@ -1052,16 +1055,16 @@ pub fn render_details_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> im
                 .bg(p.header_bg)
                 .border_b_1()
                 .border_color(p.border_subtle)
-                .child(sort_hdr("det-name", s.col_name, DetailsSort::Name, Some(186.0), false))
-                .child(sort_hdr("det-pid", s.col_pid, DetailsSort::Pid, Some(68.0), true))
-                .child(sort_hdr("det-status", s.col_status, DetailsSort::Status, Some(88.0), false))
-                .child(sort_hdr("det-user", s.col_user, DetailsSort::User, Some(128.0), false))
-                .child(sort_hdr("det-cpu", s.col_cpu, DetailsSort::Cpu, Some(68.0), true))
-                .child(sort_hdr("det-mem", s.col_memory, DetailsSort::PrivateMem, Some(88.0), true))
-                .child(sort_hdr("det-ws", s.col_working_set, DetailsSort::WorkingSet, Some(92.0), true))
-                .child(sort_hdr("det-thr", s.col_threads, DetailsSort::Threads, Some(62.0), true))
-                .child(sort_hdr("det-hdl", s.col_handles, DetailsSort::Handles, Some(72.0), true))
-                .child(sort_hdr("det-prio", s.col_priority, DetailsSort::Priority, Some(62.0), true))
+                .child(sort_hdr("det-name", s.col_name, DetailsSort::Name, Some(164.0), false))
+                .child(sort_hdr("det-pid", s.col_pid, DetailsSort::Pid, Some(60.0), true))
+                .child(sort_hdr("det-status", s.col_status, DetailsSort::Status, Some(90.0), false))
+                .child(sort_hdr("det-user", s.col_user, DetailsSort::User, Some(106.0), false))
+                .child(sort_hdr("det-cpu", s.col_cpu, DetailsSort::Cpu, Some(62.0), true))
+                .child(sort_hdr("det-mem", s.col_memory, DetailsSort::PrivateMem, Some(82.0), true))
+                .child(sort_hdr("det-ws", s.col_working_set, DetailsSort::WorkingSet, Some(106.0), true))
+                .child(sort_hdr("det-thr", s.col_threads, DetailsSort::Threads, Some(68.0), true))
+                .child(sort_hdr("det-hdl", s.col_handles, DetailsSort::Handles, Some(98.0), true))
+                .child(sort_hdr("det-prio", s.col_priority, DetailsSort::Priority, Some(82.0), true))
                 .child(plain_hdr(s.col_description, None, false, &p)),
         )
         .child(
@@ -1144,7 +1147,7 @@ pub fn render_details_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> im
                                         }))
                                         .child(
                                             h_flex()
-                                                .w(px(186.0))
+                                                .w(px(164.0))
                                                 .flex_shrink_0()
                                                 .px_2()
                                                 .gap_1p5()
@@ -1156,34 +1159,30 @@ pub fn render_details_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> im
                                                         .flex_1()
                                                         .min_w_0()
                                                         .overflow_hidden()
-            .text_ellipsis()
-            .line_clamp(1)
                                                         .text_size(px(12.0))
                                                         .font_weight(gpui::FontWeight::MEDIUM)
                                                         .text_color(pal.text_primary)
-                                                        .child(proc.name.clone()),
+                                                        .child(ellipsis_text(proc.name.clone())),
                                                 ),
                                         )
-                                        .child(num_cell(68.0, pid.to_string(), pal.text_muted))
-                                        .child(text_cell(88.0, status_label_i18n(proc.status, lang).to_string(), pal.text_secondary))
-                                        .child(text_cell(128.0, user, pal.text_secondary))
-                                        .child(num_cell(68.0, format_percent(proc.cpu_percent), pal.text_primary))
-                                        .child(num_cell(88.0, format_memory_compact(proc.memory_private_bytes), pal.text_primary))
-                                        .child(num_cell(92.0, format_memory_compact(proc.memory_working_set_bytes), pal.text_secondary))
-                                        .child(num_cell(62.0, format_count(u64::from(proc.thread_count)), pal.text_muted))
-                                        .child(num_cell(72.0, format_count(u64::from(proc.handle_count)), pal.text_muted))
-                                        .child(num_cell(62.0, proc.base_priority.to_string(), pal.text_muted))
+                                        .child(num_cell(60.0, pid.to_string(), pal.text_muted))
+                                        .child(text_cell(90.0, status_label_i18n(proc.status, lang).to_string(), pal.text_secondary))
+                                        .child(text_cell(106.0, user, pal.text_secondary))
+                                        .child(num_cell(62.0, format_percent(proc.cpu_percent), pal.text_primary))
+                                        .child(num_cell(82.0, format_memory_compact(proc.memory_private_bytes), pal.text_primary))
+                                        .child(num_cell(106.0, format_memory_compact(proc.memory_working_set_bytes), pal.text_secondary))
+                                        .child(num_cell(68.0, format_count(u64::from(proc.thread_count)), pal.text_muted))
+                                        .child(num_cell(98.0, format_count(u64::from(proc.handle_count)), pal.text_muted))
+                                        .child(num_cell(82.0, proc.base_priority.to_string(), pal.text_muted))
                                         .child(
                                             div()
                                                 .flex_1()
-                                                .min_w(px(100.0))
+                                                .min_w(px(80.0))
                                                 .px_2()
                                                 .overflow_hidden()
-            .text_ellipsis()
-            .line_clamp(1)
                                                 .text_size(px(11.5))
                                                 .text_color(pal.text_muted)
-                                                .child(desc),
+                                                .child(ellipsis_text(desc)),
                                         )
                                         .context_menu(move |menu, window, cx| {
                                             populate_process_menu(
@@ -1400,7 +1399,10 @@ pub fn render_services_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> i
                                     let is_sel = this.selected_service_name.as_deref()
                                         == Some(sv.name.as_str());
                                     let sv_name = sv.name.clone();
+                                    let sv_name_menu = sv.name.clone();
+                                    let sv_pid = sv.pid;
                                     let is_running = sv.state == ServiceState::Running;
+                                    let ent_menu = cx.entity();
                                     let row_bg = if is_sel {
                                         pal.row_selected_bg
                                     } else if idx % 2 == 1 {
@@ -1448,12 +1450,10 @@ pub fn render_services_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> i
                                                         .flex_1()
                                                         .min_w_0()
                                                         .overflow_hidden()
-            .text_ellipsis()
-            .line_clamp(1)
                                                         .text_size(px(12.5))
                                                         .font_weight(gpui::FontWeight::MEDIUM)
                                                         .text_color(pal.text_primary)
-                                                        .child(sv.name.clone()),
+                                                        .child(ellipsis_text(sv.name.clone())),
                                                 ),
                                         )
                                         .child(num_cell(
@@ -1469,11 +1469,9 @@ pub fn render_services_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> i
                                                 .min_w(px(160.0))
                                                 .px_2p5()
                                                 .overflow_hidden()
-            .text_ellipsis()
-            .line_clamp(1)
                                                 .text_size(px(12.0))
                                                 .text_color(pal.text_secondary)
-                                                .child(sv.display_name.clone()),
+                                                .child(ellipsis_text(sv.display_name.clone())),
                                         )
                                         .child(
                                             div()
@@ -1492,6 +1490,60 @@ pub fn render_services_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> i
                                                 .to_string(),
                                             pal.text_muted,
                                         ))
+                                        .context_menu(move |mut menu, _window, _cx| {
+                                            let s = tr(lang);
+                                            let e_start = ent_menu.clone();
+                                            let e_stop = ent_menu.clone();
+                                            let e_restart = ent_menu.clone();
+                                            let e_det = ent_menu.clone();
+                                            let n1 = sv_name_menu.clone();
+                                            let n2 = sv_name_menu.clone();
+                                            let n3 = sv_name_menu.clone();
+                                            menu = menu.label(sv_name_menu.clone()).separator();
+                                            if is_running {
+                                                menu = menu
+                                                    .item(
+                                                        PopupMenuItem::new(s.services_stop)
+                                                            .icon(Icon::new(AppIcon::Pause).size(px(13.5)).my_auto().mr_1())
+                                                            .on_click(move |_, window, cx| {
+                                                                e_stop.update(cx, |this, cx| {
+                                                                    this.action_stop_service(n2.clone(), window, cx);
+                                                                });
+                                                            }),
+                                                    )
+                                                    .item(
+                                                        PopupMenuItem::new(s.services_restart)
+                                                            .icon(Icon::new(AppIcon::RefreshCw).size(px(13.5)).my_auto().mr_1())
+                                                            .on_click(move |_, window, cx| {
+                                                                e_restart.update(cx, |this, cx| {
+                                                                    this.action_restart_service(n3.clone(), window, cx);
+                                                                });
+                                                            }),
+                                                    );
+                                            } else {
+                                                menu = menu.item(
+                                                    PopupMenuItem::new(s.services_start)
+                                                        .icon(Icon::new(AppIcon::Play).size(px(13.5)).my_auto().mr_1())
+                                                        .on_click(move |_, window, cx| {
+                                                            e_start.update(cx, |this, cx| {
+                                                                this.action_start_service(n1.clone(), window, cx);
+                                                            });
+                                                        }),
+                                                );
+                                            }
+                                            if let Some(pid) = sv_pid {
+                                                menu = menu.separator().item(
+                                                    PopupMenuItem::new(s.services_go_details)
+                                                        .icon(Icon::new(AppIcon::List).size(px(13.5)).my_auto().mr_1())
+                                                        .on_click(move |_, window, cx| {
+                                                            e_det.update(cx, |this, cx| {
+                                                                this.jump_to_details_pid(pid, window, cx);
+                                                            });
+                                                        }),
+                                                );
+                                            }
+                                            menu
+                                        })
                                         .into_any_element()
                                 })
                                 .collect()
@@ -1560,12 +1612,12 @@ fn render_tab_header(
                         )
                         .child(
                             div()
+                                .w_full()
+                                .min_w_0()
                                 .overflow_hidden()
-            .text_ellipsis()
-            .line_clamp(1)
                                 .text_size(px(11.5))
                                 .text_color(p.text_muted)
-                                .child(subtitle),
+                                .child(ellipsis_text(subtitle)),
                         ),
                 )
                 .child(
@@ -1596,16 +1648,23 @@ fn plain_hdr(label: &'static str, width: Option<f32>, right: bool, p: &ThemePale
     h_flex()
         .map(|el| match width {
             Some(w) => el.w(px(w)).flex_shrink_0(),
-            None => el.flex_1().min_w(px(140.0)),
+            None => el.flex_1().min_w(px(80.0)),
         })
         .h_full()
         .px_2p5()
         .items_center()
+        .overflow_hidden()
         .map(|el| if right { el.justify_end() } else { el })
         .text_size(px(11.5))
         .font_weight(gpui::FontWeight::MEDIUM)
         .text_color(p.text_muted)
-        .child(label)
+        .child(
+            div()
+                .min_w_0()
+                .max_w_full()
+                .overflow_hidden()
+                .child(ellipsis_text(label)),
+        )
 }
 
 fn num_cell(width: f32, text: String, color: gpui::Hsla) -> impl IntoElement {
@@ -1619,13 +1678,13 @@ fn num_cell(width: f32, text: String, color: gpui::Hsla) -> impl IntoElement {
         .overflow_hidden()
         .child(
             div()
+                .min_w_0()
+                .max_w_full()
                 .overflow_hidden()
-            .text_ellipsis()
-            .line_clamp(1)
                 .font_features(tabular_font_features())
                 .text_size(px(12.0))
                 .text_color(color)
-                .child(text),
+                .child(ellipsis_text(text)),
         )
 }
 
@@ -1642,11 +1701,9 @@ fn text_cell(width: f32, text: String, color: gpui::Hsla) -> impl IntoElement {
                 .flex_1()
                 .min_w_0()
                 .overflow_hidden()
-            .text_ellipsis()
-            .line_clamp(1)
                 .text_size(px(12.0))
                 .text_color(color)
-                .child(text),
+                .child(ellipsis_text(text)),
         )
 }
 
@@ -1657,6 +1714,7 @@ fn status_pill(label: &'static str, positive: bool, p: &ThemePalette) -> impl In
         .px_2()
         .py(px(2.0))
         .rounded_full()
+        .whitespace_nowrap()
         .bg(if positive {
             p.success.alpha(0.14)
         } else {

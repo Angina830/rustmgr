@@ -124,6 +124,11 @@ impl PerformanceHistory {
 struct AppHistoryTracker {
     entries: FxHashMap<String, AppHistoryEntry>,
     prev_proc_totals: FxHashMap<ProcessKey, (u64, u64, u64)>,
+    /// Maps fallback lowercase image name -> canonical resolved `exe_path` key so
+    /// when async metadata finishes resolving across one or more ticks, any orphaned
+    /// name-keyed record merges cleanly into the canonical entry without leaving phantom
+    /// `"Exited"` duplicates behind.
+    name_to_path_key: FxHashMap<String, String>,
 }
 
 impl AppHistoryTracker {
@@ -141,12 +146,21 @@ impl AppHistoryTracker {
                 continue;
             }
             let key = proc.key();
-            let app_key = proc
-                .metadata
-                .as_deref()
-                .and_then(|m| m.exe_path.as_deref())
-                .map(|p| p.to_string_lossy().to_ascii_lowercase())
-                .unwrap_or_else(|| proc.name.to_ascii_lowercase());
+            let fallback_name_key = proc.name.to_ascii_lowercase();
+            let app_key = if let Some(path) =
+                proc.metadata.as_deref().and_then(|m| m.exe_path.as_deref())
+            {
+                let path_key = path.to_string_lossy().to_ascii_lowercase();
+                if path_key != fallback_name_key {
+                    self.name_to_path_key
+                        .insert(fallback_name_key.clone(), path_key.clone());
+                }
+                path_key
+            } else if let Some(known_path) = self.name_to_path_key.get(&fallback_name_key) {
+                known_path.clone()
+            } else {
+                fallback_name_key.clone()
+            };
 
             let cur_cpu_ms = proc.cpu_time_100ns / 10_000;
             let cur_read = proc.total_read_bytes;
@@ -200,6 +214,36 @@ impl AppHistoryTracker {
             entry.active_instances = entry.active_instances.saturating_add(1);
         }
 
+        // Merge any fallback name-keyed records into their resolved canonical exe_path entry
+        // once no active process remains under the fallback key.
+        let merge_pairs: Vec<(String, String)> = self
+            .name_to_path_key
+            .iter()
+            .filter(|(old_key, new_key)| {
+                self.entries
+                    .get(*old_key)
+                    .is_some_and(|e| e.active_instances == 0)
+                    && self.entries.contains_key(*new_key)
+            })
+            .map(|(o, n)| (o.clone(), n.clone()))
+            .collect();
+        for (old_key, new_key) in merge_pairs {
+            if let Some(old_entry) = self.entries.remove(&old_key)
+                && let Some(new_entry) = self.entries.get_mut(&new_key)
+            {
+                new_entry.total_cpu_ms =
+                    new_entry.total_cpu_ms.saturating_add(old_entry.total_cpu_ms);
+                new_entry.total_read_bytes = new_entry
+                    .total_read_bytes
+                    .saturating_add(old_entry.total_read_bytes);
+                new_entry.total_write_bytes = new_entry
+                    .total_write_bytes
+                    .saturating_add(old_entry.total_write_bytes);
+                new_entry.peak_memory_bytes =
+                    new_entry.peak_memory_bytes.max(old_entry.peak_memory_bytes);
+            }
+        }
+
         for (app_key, mem_sum) in active_mem_by_app {
             if let Some(entry) = self.entries.get_mut(&app_key) {
                 entry.peak_memory_bytes = entry.peak_memory_bytes.max(mem_sum);
@@ -211,6 +255,8 @@ impl AppHistoryTracker {
         // Enforce strict upper bound so exited processes cannot grow memory unboundedly.
         if self.entries.len() > MAX_APP_HISTORY_ENTRIES {
             self.entries.retain(|_, e| e.active_instances > 0);
+            self.name_to_path_key
+                .retain(|_, path_key| self.entries.contains_key(path_key));
         }
 
         let mut list: Vec<AppHistoryEntry> = self.entries.values().cloned().collect();
@@ -235,10 +281,11 @@ pub struct LiveSystemCollector {
 }
 
 impl LiveSystemCollector {
-    /// Initializes all live Windows collectors with the default 60-interval (+1 lead sample) capacity.
+    /// Initializes all live Windows collectors with the default 60-interval (+2 off-edge
+    /// anchor samples for C1-continuous Bézier conveyor scrolling) capacity.
     #[must_use]
     pub fn new() -> Self {
-        Self::with_history_capacity(DEFAULT_HISTORY_CAPACITY + 1)
+        Self::with_history_capacity(DEFAULT_HISTORY_CAPACITY + 2)
     }
 
     /// Initializes all live Windows collectors with a custom history ring-buffer capacity.
@@ -405,5 +452,64 @@ mod tests {
             snap.history.cpu_per_core.len(),
             snap.cpu.per_core_percent.len()
         );
+    }
+
+    #[test]
+    fn app_history_merges_name_key_when_exe_path_metadata_resolves() {
+        use crate::process::{ProcessCategory, ProcessMetadata, ProcessStatus};
+        use std::sync::Arc;
+
+        let mut tracker = AppHistoryTracker::default();
+
+        // Tick 1: process seen before async metadata resolves exe_path.
+        let mut proc = ProcessInfo {
+            pid: 9492,
+            parent_pid: 100,
+            create_time_100ns: 12345,
+            session_id: 1,
+            name: "explorer.exe".to_string(),
+            cpu_percent: 1.0,
+            cpu_time_100ns: 42_000_000_000, // 4200s
+            memory_private_bytes: 50_000_000,
+            memory_working_set_bytes: 80_000_000,
+            memory_peak_working_set_bytes: 90_000_000,
+            memory_commit_bytes: 60_000_000,
+            page_fault_count: 0,
+            disk_read_bytes_per_sec: 0,
+            disk_write_bytes_per_sec: 0,
+            disk_other_bytes_per_sec: 0,
+            total_read_bytes: 1_000_000,
+            total_write_bytes: 500_000,
+            handle_count: 100,
+            thread_count: 10,
+            base_priority: 8,
+            status: ProcessStatus::Running,
+            has_visible_window: true,
+            category: ProcessCategory::App,
+            username: Some("zakur".to_string()),
+            metadata: None,
+        };
+
+        let tick1 = tracker.update(std::slice::from_ref(&proc));
+        assert_eq!(tick1.len(), 1);
+        assert_eq!(tick1[0].active_instances, 1);
+        assert_eq!(tick1[0].total_cpu_ms, 4_200_000);
+
+        // Tick 2: metadata resolves exe_path & FileDescription, CPU advances by +500ms.
+        proc.cpu_time_100ns += 5_000_000;
+        proc.total_read_bytes += 250_000;
+        proc.metadata = Some(Arc::new(ProcessMetadata {
+            exe_path: Some(PathBuf::from(r"C:\Windows\explorer.exe")),
+            file_description: Some("Windows Explorer".to_string()),
+            ..ProcessMetadata::default()
+        }));
+
+        let tick2 = tracker.update(std::slice::from_ref(&proc));
+        // Must have EXACTLY 1 active entry with merged totals (no phantom "Exited" duplicate!).
+        assert_eq!(tick2.len(), 1, "expected 1 merged entry, got {tick2:?}");
+        assert_eq!(tick2[0].active_instances, 1);
+        assert_eq!(tick2[0].total_cpu_ms, 4_200_500);
+        assert_eq!(tick2[0].total_read_bytes, 1_250_000);
+        assert_eq!(tick2[0].display_name, "Windows Explorer");
     }
 }

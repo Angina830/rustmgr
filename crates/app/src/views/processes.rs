@@ -13,8 +13,8 @@
 use std::ops::Range;
 
 use gpui::{
-    App, ClipboardItem, Context, Corner, CursorStyle, Entity, HighlightStyle, IntoElement,
-    MouseButton, MouseDownEvent, StyledText, Window, div, img, prelude::*, px, uniform_list,
+    App, ClipboardItem, Context, Corner, CursorStyle, Entity, IntoElement, MouseButton,
+    MouseDownEvent, Window, div, img, prelude::*, px, uniform_list,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::checkbox::Checkbox;
@@ -34,6 +34,7 @@ use sys_core::process::{
 
 use crate::app::{AffinityEditorState, ResizableColumn, RunTaskDialogState, RustMgrApp};
 use crate::assets::{AppIcon, TabularStyled as _, tabular_font_features};
+use crate::components::ellipsis::{ellipsis_text, ellipsis_text_with_suffix};
 use crate::format::{
     ALL_PRIORITIES, format_bytes, format_count, format_memory_compact, format_percent,
     format_percent_int, format_rate, heat_ratio,
@@ -82,53 +83,81 @@ pub fn render_processes_view(
                 .min_h_0()
                 .w_full()
                 .overflow_hidden()
-                // Primary full-bleed resizable table region (supports horizontal scroll when columns grow wide)
+                // Primary full-bleed resizable table region: vertical & horizontal scrollbars are
+                // pinned on the outer viewport wrapper so they remain visible and draggable even
+                // when columns grow wide or the Inspector drawer opens!
                 .child(
                     div()
-                        .id("process-table-hscroll")
+                        .relative()
                         .flex_1()
                         .min_w_0()
                         .h_full()
-                        .overflow_x_scroll()
+                        .overflow_hidden()
                         .child(
-                            v_flex()
-                                .min_w_full()
-                                .w(px(total_table_width))
-                                .h_full()
-                                .overflow_hidden()
-                                .child(render_table_header(app, cw, &p, cx))
+                            div()
+                                .id("process-table-hscroll")
+                                .size_full()
+                                .overflow_x_scroll()
+                                .track_scroll(&app.table_hscroll_handle)
                                 .child(
-                                    div()
-                                        .relative()
-                                        .flex_1()
-                                        .min_h_0()
-                                        .w_full()
+                                    v_flex()
+                                        .min_w_full()
+                                        .w(px(total_table_width))
+                                        .h_full()
                                         .overflow_hidden()
-                                        .on_scroll_wheel(cx.listener(|this, ev, window, cx| {
-                                            this.handle_smooth_process_wheel(ev, window, cx);
-                                        }))
+                                        .child(render_table_header(app, cw, &p, cx))
                                         .child(
-                                            uniform_list(
-                                                "process-uniform-list",
-                                                row_count,
-                                                cx.processor(
-                                                    move |this, range: Range<usize>, window, cx| {
-                                                        render_visible_rows(
-                                                            this,
-                                                            range,
-                                                            total_mem,
-                                                            cw,
-                                                            window,
-                                                            cx,
-                                                        )
-                                                    },
+                                            div()
+                                                .relative()
+                                                .flex_1()
+                                                .min_h_0()
+                                                .w_full()
+                                                .overflow_hidden()
+                                                .on_scroll_wheel(cx.listener(|this, ev, window, cx| {
+                                                    this.handle_smooth_process_wheel(ev, window, cx);
+                                                }))
+                                                .child(
+                                                    uniform_list(
+                                                        "process-uniform-list",
+                                                        row_count,
+                                                        cx.processor(
+                                                            move |this, range: Range<usize>, window, cx| {
+                                                                render_visible_rows(
+                                                                    this,
+                                                                    range,
+                                                                    total_mem,
+                                                                    cw,
+                                                                    window,
+                                                                    cx,
+                                                                )
+                                                            },
+                                                        ),
+                                                    )
+                                                    .size_full()
+                                                    .track_scroll(app.scroll_handle.clone()),
                                                 ),
-                                            )
-                                            .size_full()
-                                            .track_scroll(app.scroll_handle.clone()),
-                                        )
-                                        .child(Scrollbar::vertical(&app.scroll_handle)),
+                                        ),
                                 ),
+                        )
+                        // Vertical scrollbar pinned to visible right edge below 40px header
+                        .child(
+                            div()
+                                .absolute()
+                                .top(px(40.0))
+                                .right_0()
+                                .bottom_0()
+                                .w(px(SCROLLBAR_GUTTER))
+                                .child(Scrollbar::vertical(&app.scroll_handle)),
+                        )
+                        // Horizontal scrollbar pinned to visible bottom edge
+                        .child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .right(px(SCROLLBAR_GUTTER))
+                                .bottom_0()
+                                .h(px(12.0))
+                                .child(Scrollbar::horizontal(&app.table_hscroll_handle)),
                         ),
                 )
                 // Smoothly animated right-hand Process Inspector drawer (width 0 <-> 316px + opacity)
@@ -164,6 +193,8 @@ fn render_less_details_view(
     let selected_key = app.selected_process;
     let selected_proc = app.selected_process_info().cloned();
 
+    let entity_menu_base = cx.entity();
+    let selected_prio = app.selected_priority;
     let rows: Vec<_> = app_indices
         .into_iter()
         .filter_map(|idx| {
@@ -178,11 +209,16 @@ fn render_less_details_view(
             let pid = proc.pid;
             let title = proc.display_name().to_string();
             let subtitle = proc.name.clone();
+            let proc_for_menu = proc.clone();
+            let cur_prio = selected_prio
+                .filter(|(p_id, _)| *p_id == pid)
+                .map(|(_, pr)| pr);
+            let ent_menu = entity_menu_base.clone();
             Some(
                 h_flex()
                     .id(("less-app-row", idx))
                     .w_full()
-                    .h(px(40.0))
+                    .h(px(44.0))
                     .px_4()
                     .gap_3()
                     .items_center()
@@ -208,28 +244,38 @@ fn render_less_details_view(
                         v_flex()
                             .flex_1()
                             .min_w_0()
+                            .overflow_hidden()
                             .child(
                                 div()
+                                    .w_full()
                                     .min_w_0()
                                     .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_ellipsis()
                                     .text_size(px(13.0))
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(p.text_primary)
-                                    .child(title),
+                                    .child(ellipsis_text(title)),
                             )
                             .child(
                                 div()
+                                    .w_full()
                                     .min_w_0()
                                     .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_ellipsis()
                                     .text_size(px(11.0))
                                     .text_color(p.text_muted)
-                                    .child(subtitle),
+                                    .child(ellipsis_text(subtitle)),
                             ),
-                    ),
+                    )
+                    .context_menu(move |menu, window, cx| {
+                        populate_process_menu(
+                            menu,
+                            &proc_for_menu,
+                            cur_prio,
+                            lang,
+                            ent_menu.clone(),
+                            window,
+                            cx,
+                        )
+                    }),
             )
         })
         .collect();
@@ -1071,12 +1117,10 @@ fn render_group_row(
                         .flex_1()
                         .min_w_0()
                         .overflow_hidden()
-                        .text_ellipsis()
-                        .line_clamp(1)
                         .text_size(px(12.5))
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(p.text_primary)
-                        .child(display_name),
+                        .child(ellipsis_text(display_name)),
                 )
                 .child(
                     div()
@@ -1282,34 +1326,26 @@ fn render_process_row(
                     } else {
                         p.text_primary
                     };
-                    let styled = if show_image_sub {
-                        let sep = "  ";
-                        let sub_start = display.len() + sep.len();
-                        let full = format!("{display}{sep}{}", proc.name);
-                        let full_len = full.len();
-                        StyledText::new(full).with_highlights([(
-                            sub_start..full_len,
-                            HighlightStyle::color(p.text_muted),
-                        )])
+                    let label_el = if show_image_sub {
+                        ellipsis_text_with_suffix(display, proc.name.clone(), p.text_muted)
                     } else {
-                        StyledText::new(display)
+                        ellipsis_text(display)
                     };
                     div()
                         .flex_1()
                         .min_w_0()
                         .overflow_hidden()
-                        .text_ellipsis()
-                        .line_clamp(1)
                         .text_size(px(12.5))
                         .text_color(text_color)
-                        .child(styled)
+                        .child(label_el)
                 })
                 .when_some(search_field, |el, field| {
+                    let s = tr(lang);
                     let tag = match field {
                         SearchMatchField::Name => None,
                         SearchMatchField::Pid => Some("PID"),
-                        SearchMatchField::Description => Some("Desc"),
-                        SearchMatchField::ExePath => Some("Path"),
+                        SearchMatchField::Description => Some(s.search_badge_desc),
+                        SearchMatchField::ExePath => Some(s.search_badge_path),
                     };
                     el.when_some(tag, |el, t| {
                         el.child(
@@ -1438,9 +1474,8 @@ fn render_status_cell(
             el.child(
                 div()
                     .min_w_0()
+                    .max_w_full()
                     .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
                     .px_1p5()
                     .py(px(1.0))
                     .rounded(p.radius_badge)
@@ -1448,7 +1483,7 @@ fn render_status_cell(
                     .text_size(px(10.5))
                     .font_weight(gpui::FontWeight::MEDIUM)
                     .text_color(fg)
-                    .child(label),
+                    .child(ellipsis_text(label)),
             )
         })
 }
@@ -1472,14 +1507,13 @@ pub(crate) fn metric_cell(
         .child(
             div()
                 .min_w_0()
+                .max_w_full()
                 .overflow_hidden()
-                .whitespace_nowrap()
-                .text_ellipsis()
                 .when(mono, |el| el.font_family(crate::assets::MONO_FONT_FAMILY))
                 .font_features(tabular_font_features())
                 .text_size(px(12.0))
                 .text_color(text_color)
-                .child(text),
+                .child(ellipsis_text(text)),
         )
 }
 
@@ -1556,14 +1590,13 @@ fn render_process_inspector(
             .child(
                 div()
                     .w_full()
+                    .min_w_0()
                     .overflow_hidden()
-                    .text_ellipsis()
-                    .line_clamp(1)
                     .font_features(tnum.clone())
                     .text_size(px(14.0))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(color)
-                    .child(value),
+                    .child(ellipsis_text(value)),
             )
     };
 
@@ -1585,13 +1618,11 @@ fn render_process_inspector(
                 div()
                     .min_w_0()
                     .overflow_hidden()
-                    .text_ellipsis()
-                    .line_clamp(1)
                     .font_features(tnum.clone())
                     .text_size(px(12.0))
                     .font_weight(gpui::FontWeight::MEDIUM)
                     .text_color(p.text_primary)
-                    .child(value),
+                    .child(ellipsis_text(value)),
             )
     };
 
@@ -1631,27 +1662,25 @@ fn render_process_inspector(
                                 .child(
                                     div()
                                         .w_full()
+                                        .min_w_0()
                                         .overflow_hidden()
-                                        .text_ellipsis()
-                                        .line_clamp(1)
                                         .text_size(px(13.0))
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .text_color(p.text_primary)
-                                        .child(proc.display_name().to_string()),
+                                        .child(ellipsis_text(proc.display_name().to_string())),
                                 )
                                 .child(
                                     div()
                                         .w_full()
+                                        .min_w_0()
                                         .overflow_hidden()
-                                        .text_ellipsis()
-                                        .line_clamp(1)
                                         .font_family(p.font_mono)
                                         .text_size(px(11.0))
                                         .text_color(p.text_muted)
-                                        .child(format!(
+                                        .child(ellipsis_text(format!(
                                             "PID {} · PPID {} · {}",
                                             proc.pid, proc.parent_pid, user_lbl
-                                        )),
+                                        ))),
                                 ),
                         ),
                 )
@@ -1672,9 +1701,12 @@ fn render_process_inspector(
                 .id("inspector-scroll")
                 .flex_1()
                 .min_h_0()
+                .w_full()
                 .overflow_y_scrollbar()
                 .child(
                     v_flex()
+                        .w_full()
+                        .min_w_0()
                         .pl_4()
                         .pr(px(22.0))
                         .py_3p5()

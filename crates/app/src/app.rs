@@ -9,8 +9,9 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     Animation, AnimationExt as _, App, Context, Entity, FocusHandle, Focusable, IntoElement,
-    KeyBinding, MouseButton, MouseMoveEvent, Render, ScrollDelta, ScrollWheelEvent, SharedString,
-    Subscription, UniformListScrollHandle, Window, actions, div, point, prelude::*, px,
+    KeyBinding, MouseButton, MouseMoveEvent, Render, ScrollDelta, ScrollHandle, ScrollWheelEvent,
+    SharedString, Subscription, UniformListScrollHandle, Window, actions, div, point, prelude::*,
+    px,
 };
 use gpui_component::animation::cubic_bezier;
 use gpui_component::button::{Button, ButtonVariants as _};
@@ -297,6 +298,8 @@ pub struct RustMgrApp {
     pub(crate) snapshot: Arc<SystemSnapshot>,
     pub(crate) last_tick_at: Instant,
     pub(crate) tick_interval_ms: f32,
+    chart_scroll_head: f64,
+    chart_last_frame_at: Instant,
     pub(crate) prefs: AppPreferences,
     pub(crate) palette: ThemePalette,
     pub(crate) active_tab: ActiveTab,
@@ -322,8 +325,11 @@ pub struct RustMgrApp {
     inspector_anim: ScalarAnim,
     scroll_smooth_anim: ScalarAnim,
     scroll_smooth_active: bool,
+    last_process_scroll_y: f32,
+    last_tween_written_y: f32,
     pub(crate) resizing_column: Option<(ResizableColumn, f32, f32)>,
     pub(crate) scroll_handle: UniformListScrollHandle,
+    pub(crate) table_hscroll_handle: ScrollHandle,
     pub(crate) icon_cache: IconCache,
     pub(crate) is_paused: bool,
 
@@ -331,6 +337,7 @@ pub struct RustMgrApp {
     pub(crate) settings_category: SettingsCategory,
     pub(crate) extra_search_input: Entity<InputState>,
     pub(crate) extra_search_query: SharedString,
+    extra_search_clear_pending: bool,
     pub(crate) app_history_sort: (AppHistorySort, SortDirection),
     pub(crate) app_history_scroll_handle: UniformListScrollHandle,
     pub(crate) startup_entries: Option<Vec<StartupEntry>>,
@@ -345,6 +352,7 @@ pub struct RustMgrApp {
     pub(crate) selected_service_name: Option<String>,
     pub(crate) services_scroll_handle: UniformListScrollHandle,
 
+    run_task_sub: Option<Subscription>,
     pub(crate) _subscriptions: Vec<Subscription>,
 }
 
@@ -482,13 +490,17 @@ impl RustMgrApp {
             SIDEBAR_EXPANDED_WIDTH
         };
 
+        let initial_seq = initial_snapshot.sequence as f64;
+        let now_init = Instant::now();
         let mut app = Self {
             focus_handle: cx.focus_handle(),
             poller,
             _single_instance: single_instance,
             snapshot: initial_snapshot,
-            last_tick_at: Instant::now(),
+            last_tick_at: now_init,
             tick_interval_ms: poll_ms as f32,
+            chart_scroll_head: (initial_seq - 1.0).max(0.0),
+            chart_last_frame_at: now_init,
             prefs,
             palette,
             active_tab: initial_tab,
@@ -514,13 +526,17 @@ impl RustMgrApp {
             inspector_anim: ScalarAnim::stationary(0.0),
             scroll_smooth_anim: ScalarAnim::stationary(0.0),
             scroll_smooth_active: false,
+            last_process_scroll_y: 0.0,
+            last_tween_written_y: 0.0,
             resizing_column: None,
             scroll_handle: UniformListScrollHandle::new(),
+            table_hscroll_handle: ScrollHandle::new(),
             icon_cache: IconCache::new(),
             is_paused: false,
             settings_category: SettingsCategory::All,
             extra_search_input,
             extra_search_query: SharedString::default(),
+            extra_search_clear_pending: false,
             app_history_sort: (AppHistorySort::CpuTime, SortDirection::Descending),
             app_history_scroll_handle: UniformListScrollHandle::new(),
             startup_entries: None,
@@ -534,6 +550,7 @@ impl RustMgrApp {
             services_filter: ServiceFilter::All,
             selected_service_name: None,
             services_scroll_handle: UniformListScrollHandle::new(),
+            run_task_sub: None,
             _subscriptions: vec![search_sub, extra_search_sub],
         };
 
@@ -565,15 +582,52 @@ impl RustMgrApp {
         }
     }
 
-    /// Computes linear horizontal scroll progress `0.0..=1.0` across the active telemetry
-    /// poll interval for C1-smooth oscilloscope scrolling (zero ease-out stall or tick jump).
-    #[must_use]
-    pub(crate) fn chart_transition_t(&self) -> f32 {
-        if self.is_paused {
-            return 1.0;
+    /// Advances the phase-locked continuous oscilloscope head (`chart_scroll_head`) by `dt`
+    /// with gentle proportional drift correction so charts glide at constant C1 velocity with
+    /// zero tick snap-back and zero freeze even across early/late OS scheduling jitter.
+    pub(crate) fn advance_chart_scroll(&mut self) {
+        let now = Instant::now();
+        let dt_secs = now
+            .duration_since(self.chart_last_frame_at)
+            .as_secs_f64()
+            .clamp(0.0, 0.05);
+        self.chart_last_frame_at = now;
+
+        let seq = self.snapshot.sequence as f64;
+        if seq <= 1.0 {
+            self.chart_scroll_head = seq;
+            return;
         }
-        let elapsed_ms = self.last_tick_at.elapsed().as_secs_f32() * 1000.0;
-        (elapsed_ms / self.tick_interval_ms.max(100.0)).clamp(0.0, 1.0)
+        if self.is_paused {
+            return;
+        }
+
+        // Catch up cleanly after returning from another tab or long sleep.
+        if (seq - self.chart_scroll_head) > 2.25 || self.chart_scroll_head > seq {
+            self.chart_scroll_head = (seq - 1.0).max(0.0);
+            return;
+        }
+
+        let interval_secs = (f64::from(self.tick_interval_ms) / 1000.0).max(0.1);
+        let base_rate = 1.0 / interval_secs;
+        let elapsed_frac = (self.last_tick_at.elapsed().as_secs_f64() / interval_secs).min(1.45);
+        // Ideal target lags ~0.5..1.5 ticks behind newest so `scroll_lag` stays centered around 1.0,
+        // keeping 1 known off-screen right anchor for C1 Bézier tangents and absorbing +/-450ms jitter.
+        let ideal_head = (seq - 1.5 + elapsed_frac).clamp(0.0, seq);
+        let error = ideal_head - self.chart_scroll_head;
+        let vel = (base_rate * (1.0 + (error * 0.65).clamp(-0.45, 0.55))).max(base_rate * 0.4);
+        self.chart_scroll_head =
+            (self.chart_scroll_head + vel * dt_secs).clamp((seq - 2.0).max(0.0), seq);
+    }
+
+    /// Returns the continuous scroll lag in sample units (`0.0..=2.0`) for `charts.rs`.
+    #[must_use]
+    pub(crate) fn chart_scroll_lag(&self) -> f32 {
+        if self.is_paused || self.snapshot.sequence <= 1 {
+            return 0.0;
+        }
+        let seq = self.snapshot.sequence as f64;
+        (seq - self.chart_scroll_head).clamp(0.0, 2.0) as f32
     }
 
     /// Returns the smoothly animated left sidebar width in logical pixels (`52.0..=212.0`).
@@ -709,7 +763,8 @@ impl RustMgrApp {
         }
     }
 
-    /// Smoothly eases discrete mouse-wheel scrolling on the Processes table without double-scrolling.
+    /// Smoothly eases discrete mouse-wheel scrolling on the Processes table without double-scrolling
+    /// or bouncing at the top/bottom boundaries.
     pub(crate) fn handle_smooth_process_wheel(
         &mut self,
         ev: &ScrollWheelEvent,
@@ -728,21 +783,37 @@ impl RustMgrApp {
 
         let base = self.scroll_handle.0.borrow().base_handle.clone();
         let offset = base.offset();
+        let cur_offset_y = f32::from(offset.y);
         let max_y = f32::from(base.max_offset().height).max(0.0);
         if max_y <= 0.5 {
+            self.scroll_smooth_active = false;
             return;
         }
 
-        let (start_y, target_y) = if self.scroll_smooth_active {
-            let cur = self.scroll_smooth_anim.value();
-            (cur, (self.scroll_smooth_anim.to + delta_y).clamp(-max_y, 0.0))
+        // Check actual pre-wheel position (`last_process_scroll_y`) so scrolling UP at the top
+        // (0.0) or DOWN at the bottom (-max_y) is a strict no-op instead of bouncing backwards!
+        let pre_y = if self.scroll_smooth_active {
+            self.scroll_smooth_anim.value()
         } else {
-            let pre_jump = (f32::from(offset.y) - delta_y).clamp(-max_y, 0.0);
-            (pre_jump, (pre_jump + delta_y).clamp(-max_y, 0.0))
+            self.last_process_scroll_y.clamp(-max_y, 0.0)
         };
+        let target_base = if self.scroll_smooth_active {
+            self.scroll_smooth_anim.to
+        } else {
+            pre_y
+        };
+        let target_y = (target_base + delta_y).clamp(-max_y, 0.0);
 
-        base.set_offset(point(offset.x, px(start_y)));
-        self.scroll_smooth_anim = ScalarAnim::between(start_y, target_y, 130.0);
+        if (target_y - pre_y).abs() < 0.5 {
+            // Already clamped at the top or bottom boundary — keep native clamped offset without bouncing.
+            self.scroll_smooth_active = false;
+            self.last_process_scroll_y = cur_offset_y;
+            return;
+        }
+
+        base.set_offset(point(offset.x, px(pre_y)));
+        self.last_tween_written_y = pre_y;
+        self.scroll_smooth_anim = ScalarAnim::between(pre_y, target_y, 130.0);
         self.scroll_smooth_active = true;
         window.request_animation_frame();
         cx.notify();
@@ -799,6 +870,10 @@ impl RustMgrApp {
             self.prefs.save();
         }
         if self.active_tab != tab {
+            if !self.extra_search_query.is_empty() {
+                self.extra_search_query = SharedString::default();
+                self.extra_search_clear_pending = true;
+            }
             self.active_tab = tab;
             if tab == ActiveTab::Startup && self.startup_entries.is_none() {
                 self.refresh_startup_entries(cx);
@@ -1129,9 +1204,19 @@ impl RustMgrApp {
             .get(&group_key)
             .map(ScalarAnim::value)
             .unwrap_or(if now_expanded { 0.0 } else { 1.0 });
-        self.group_anims
-            .insert(group_key, ScalarAnim::between(start, target, MOTION_DURATION_MS));
-        self.pinned_anchor = None;
+        self.group_anims.insert(
+            group_key.clone(),
+            ScalarAnim::between(start, target, MOTION_DURATION_MS),
+        );
+        // Preserve `pinned_anchor` when expanding/collapsing the currently selected group so it
+        // does not jump out from under the cursor! Only drop the pin if another group shifted above it.
+        if let Some((PinnedTarget::Group(gk), _)) = &self.pinned_anchor {
+            if gk != &group_key {
+                self.pinned_anchor = None;
+            }
+        } else {
+            self.pinned_anchor = None;
+        }
         self.projected_dirty = true;
         cx.notify();
     }
@@ -1140,7 +1225,13 @@ impl RustMgrApp {
         if !self.collapsed_tree_nodes.remove(&key) {
             self.collapsed_tree_nodes.insert(key);
         }
-        self.pinned_anchor = None;
+        if let Some((PinnedTarget::Process(pk), _)) = &self.pinned_anchor {
+            if *pk != key {
+                self.pinned_anchor = None;
+            }
+        } else {
+            self.pinned_anchor = None;
+        }
         self.projected_dirty = true;
         cx.notify();
     }
@@ -1260,11 +1351,13 @@ impl RustMgrApp {
         cx: &mut Context<Self>,
     ) {
         let nm = name.clone();
+        let s = tr(self.prefs.language);
+        let ok_word = s.notif_svc_started;
         self.run_service_action(
-            format!("Start {name}"),
+            format!("{} {name}", s.services_start),
             move || {
                 start_service(&nm)
-                    .map(|()| format!("{nm}: started"))
+                    .map(|()| format!("{nm}: {ok_word}"))
                     .map_err(|e| e.to_string())
             },
             window,
@@ -1279,11 +1372,13 @@ impl RustMgrApp {
         cx: &mut Context<Self>,
     ) {
         let nm = name.clone();
+        let s = tr(self.prefs.language);
+        let ok_word = s.notif_svc_stopped;
         self.run_service_action(
-            format!("Stop {name}"),
+            format!("{} {name}", s.services_stop),
             move || {
                 stop_service(&nm)
-                    .map(|()| format!("{nm}: stopped"))
+                    .map(|()| format!("{nm}: {ok_word}"))
                     .map_err(|e| e.to_string())
             },
             window,
@@ -1298,11 +1393,13 @@ impl RustMgrApp {
         cx: &mut Context<Self>,
     ) {
         let nm = name.clone();
+        let s = tr(self.prefs.language);
+        let ok_word = s.notif_svc_restarted;
         self.run_service_action(
-            format!("Restart {name}"),
+            format!("{} {name}", s.services_restart),
             move || {
                 restart_service(&nm)
-                    .map(|()| format!("{nm}: restarted"))
+                    .map(|()| format!("{nm}: {ok_word}"))
                     .map_err(|e| e.to_string())
             },
             window,
@@ -1317,6 +1414,7 @@ impl RustMgrApp {
         cx: &mut Context<Self>,
     ) {
         self.active_tab = ActiveTab::Details;
+        self.extra_search_clear_pending = false;
         let pid_str = pid.to_string();
         self.extra_search_input
             .update(cx, |inp, cx| inp.set_value(pid_str.clone(), window, cx));
@@ -1401,11 +1499,13 @@ impl RustMgrApp {
             self.action_restart_explorer(pid, window, cx);
             return;
         }
+        let s = tr(self.prefs.language);
+        let ok_prefix = s.notif_terminated;
         self.run_process_action(
-            format!("End {name}"),
+            format!("{} {name}", s.end_task),
             move || {
                 kill_process(pid)
-                    .map(|()| format!("Terminated {name} (PID {pid})"))
+                    .map(|()| format!("{ok_prefix}: {name} (PID {pid})"))
                     .map_err(|e| e.to_string())
             },
             window,
@@ -1419,9 +1519,10 @@ impl RustMgrApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let msg = tr(self.prefs.language).notif_explorer_restarted;
+        let s = tr(self.prefs.language);
+        let msg = s.notif_explorer_restarted;
         self.run_process_action(
-            "Restart Explorer".to_string(),
+            s.restart_explorer.to_string(),
             move || {
                 restart_explorer(pid)
                     .map(|()| msg.to_string())
@@ -1443,19 +1544,19 @@ impl RustMgrApp {
             self.action_restart_explorer(pid, window, cx);
             return;
         }
+        let s = tr(self.prefs.language);
+        let ok_prefix = s.notif_tree_terminated;
+        let denied_word = s.notif_tree_denied_suffix;
         self.run_process_action(
-            format!("End tree {name}"),
+            format!("{} ({name})", s.ctx_end_tree),
             move || {
                 kill_process_tree(pid)
                     .map(|report| {
                         if report.failed.is_empty() {
-                            format!(
-                                "Terminated {} process(es) in {name} tree",
-                                report.terminated.len()
-                            )
+                            format!("{ok_prefix}: {name} ({})", report.terminated.len())
                         } else {
                             format!(
-                                "Terminated {}, {} denied in {name} tree",
+                                "{ok_prefix}: {name} ({}, {} {denied_word})",
                                 report.terminated.len(),
                                 report.failed.len()
                             )
@@ -1476,23 +1577,26 @@ impl RustMgrApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let s = tr(self.prefs.language);
         if is_suspended {
+            let ok_prefix = s.notif_resumed;
             self.run_process_action(
-                format!("Resume {name}"),
+                format!("{} {name}", s.resume),
                 move || {
                     resume_process(pid)
-                        .map(|()| format!("Resumed {name} (PID {pid})"))
+                        .map(|()| format!("{ok_prefix}: {name} (PID {pid})"))
                         .map_err(|e| e.to_string())
                 },
                 window,
                 cx,
             );
         } else {
+            let ok_prefix = s.notif_suspended;
             self.run_process_action(
-                format!("Suspend {name}"),
+                format!("{} {name}", s.pause),
                 move || {
                     suspend_process(pid)
-                        .map(|()| format!("Suspended {name} (PID {pid})"))
+                        .map(|()| format!("{ok_prefix}: {name} (PID {pid})"))
                         .map_err(|e| e.to_string())
                 },
                 window,
@@ -1510,17 +1614,17 @@ impl RustMgrApp {
         cx: &mut Context<Self>,
     ) {
         let target = !currently_eco;
+        let s = tr(self.prefs.language);
+        let ok_prefix = if target {
+            s.notif_eco_enabled
+        } else {
+            s.notif_eco_disabled
+        };
         self.run_process_action(
             format!("EcoQoS ({name})"),
             move || {
                 set_efficiency_mode(pid, target)
-                    .map(|()| {
-                        if target {
-                            format!("Enabled Efficiency Mode for {name} (PID {pid})")
-                        } else {
-                            format!("Disabled Efficiency Mode for {name} (PID {pid})")
-                        }
-                    })
+                    .map(|()| format!("{ok_prefix}: {name} (PID {pid})"))
                     .map_err(|e| e.to_string())
             },
             window,
@@ -1536,9 +1640,10 @@ impl RustMgrApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let s = tr(self.prefs.language);
         let lbl = priority_label_i18n(priority, self.prefs.language);
         self.run_process_action(
-            format!("Priority ({name})"),
+            format!("{} ({name})", s.col_priority),
             move || {
                 set_priority(pid, priority)
                     .map(|()| format!("{name} (PID {pid}) → {lbl}"))
@@ -1556,16 +1661,17 @@ impl RustMgrApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let s = tr(self.prefs.language);
         let Some(path) = path else {
             self.notify_error(
-                format!("{}: {name}", tr(self.prefs.language).notif_path_unavailable),
+                format!("{}: {name}", s.notif_path_unavailable),
                 window,
                 cx,
             );
             return;
         };
         self.run_process_action(
-            format!("Open location ({name})"),
+            format!("{} ({name})", s.ctx_open_location),
             move || {
                 open_file_location(&path)
                     .map(|()| format!("{}", path.display()))
@@ -1583,6 +1689,24 @@ impl RustMgrApp {
         let app_entity = cx.entity();
         let palette = self.palette.clone();
         let lang = self.prefs.language;
+
+        // Pressing Enter inside the Run New Task input submits immediately (matching Task Manager).
+        let state_for_enter = state_entity.clone();
+        self.run_task_sub = Some(cx.subscribe_in(
+            &cmd_input,
+            window,
+            move |this, input, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    let cmd = input.read(cx).value().to_string();
+                    if !cmd.trim().is_empty() {
+                        let elevated = state_for_enter.read(cx).elevated;
+                        window.close_dialog(cx);
+                        this.action_run_new_task(cmd, elevated, window, cx);
+                    }
+                }
+            },
+        ));
+
         views::processes::show_run_task_dialog(
             app_entity,
             cmd_input.clone(),
@@ -1672,8 +1796,9 @@ impl RustMgrApp {
                 }
                 Err(e) => {
                     app_entity.update(cx, |this, cx| {
+                        let err_prefix = tr(this.prefs.language).notif_affinity_err;
                         this.notify_error(
-                            format!("Cannot read affinity for {process_name}: {e}"),
+                            format!("{err_prefix} ({process_name}): {e}"),
                             window,
                             cx,
                         );
@@ -1692,13 +1817,16 @@ impl RustMgrApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let s = tr(self.prefs.language);
+        let ok_prefix = s.notif_affinity_updated;
+        let cores_word = s.dlg_cores;
         self.run_process_action(
-            format!("Set affinity ({name})"),
+            format!("{} ({name})", s.dlg_affinity_title),
             move || {
                 set_affinity(pid, mask)
                     .map(|()| {
                         format!(
-                            "Updated CPU affinity for {name} (PID {pid}) — {} core(s)",
+                            "{ok_prefix}: {name} (PID {pid}) — {} {cores_word}",
                             mask.count_ones()
                         )
                     })
@@ -1712,6 +1840,10 @@ impl RustMgrApp {
     // --- Keyboard Action Handlers ---
 
     fn on_focus_search(&mut self, _: &FocusSearch, window: &mut Window, cx: &mut Context<Self>) {
+        if self.prefs.less_details {
+            self.prefs.less_details = false;
+            self.prefs.save();
+        }
         if self.active_tab == ActiveTab::Processes {
             self.search_input
                 .update(cx, |input, cx| input.focus(window, cx));
@@ -2058,36 +2190,63 @@ impl Focusable for RustMgrApp {
 
 impl Render for RustMgrApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // Step 1: Advance smooth mouse-wheel scrolling if active.
-        if self.scroll_smooth_active {
-            let y = self.scroll_smooth_anim.value();
+        // Step 0: Clear stale cross-tab filter text when switching between extra sidebar tabs.
+        if self.extra_search_clear_pending {
+            self.extra_search_clear_pending = false;
+            self.extra_search_input
+                .update(cx, |inp, cx| inp.set_value("", window, cx));
+        }
+
+        // Step 1: Advance smooth mouse-wheel scrolling if active (and yield immediately if the
+        // user dragged the scrollbar thumb away from our last written offset).
+        {
             let base = self.scroll_handle.0.borrow().base_handle.clone();
             let cur = base.offset();
-            base.set_offset(point(cur.x, px(y)));
-            if self.scroll_smooth_anim.is_active() {
-                window.request_animation_frame();
+            let cur_y = f32::from(cur.y);
+            if self.scroll_smooth_active {
+                if (cur_y - self.last_tween_written_y).abs() > 2.0 {
+                    // External scroll (e.g., scrollbar drag or programmatic jump) took over.
+                    self.scroll_smooth_active = false;
+                    self.last_process_scroll_y = cur_y;
+                } else {
+                    let y = self.scroll_smooth_anim.value();
+                    base.set_offset(point(cur.x, px(y)));
+                    self.last_tween_written_y = y;
+                    self.last_process_scroll_y = y;
+                    if self.scroll_smooth_anim.is_active() {
+                        window.request_animation_frame();
+                    } else {
+                        self.scroll_smooth_active = false;
+                    }
+                }
             } else {
-                self.scroll_smooth_active = false;
+                self.last_process_scroll_y = cur_y;
             }
         }
 
-        // Step 2: Recompute process projection (including active group expand/collapse animations).
+        // Step 2: Advance phase-locked continuous oscilloscope head when viewing Performance.
+        if self.active_tab == ActiveTab::Performance && !self.prefs.less_details {
+            self.advance_chart_scroll();
+        }
+
+        // Step 3: Recompute process projection (including active group expand/collapse animations).
         self.ensure_projected();
 
-        // Step 3: Clear closing inspector snapshot once close animation settles.
+        // Step 4: Clear closing inspector snapshot once close animation settles.
         if self.inspector_anim.to < 0.01 && !self.inspector_anim.is_active() {
             self.closing_inspector_snapshot = None;
         }
 
-        // Step 4: Request 60fps animation frames ONLY when an animation or live Performance
+        // Step 5: Request 60fps animation frames ONLY when an animation or live Performance
         // oscilloscope scroll is actively running (zero idle GPU/CPU drain!).
         let need_anim_frame = self.sidebar_width_anim.is_active()
             || self.inspector_anim.is_active()
             || !self.group_anims.is_empty()
             || self.scroll_smooth_active
             || (self.active_tab == ActiveTab::Performance
+                && !self.prefs.less_details
                 && !self.is_paused
-                && self.chart_transition_t() < 1.0);
+                && self.snapshot.sequence > 1);
         if need_anim_frame {
             window.request_animation_frame();
         }
@@ -2178,6 +2337,15 @@ impl Render for RustMgrApp {
                             }
                         }),
                     )
+                    .on_mouse_up_out(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            if this.resizing_column.take().is_some() {
+                                this.prefs.save();
+                                cx.notify();
+                            }
+                        }),
+                    )
                     .on_action(cx.listener(Self::on_focus_search))
                     .on_action(cx.listener(Self::on_dismiss_or_clear))
                     .on_action(cx.listener(Self::on_refresh_now))
@@ -2224,7 +2392,7 @@ impl Render for RustMgrApp {
                                     ),
                             ),
                     )
-                    .child(self.render_footer(cx)),
+                    .when(!less_details, |el| el.child(self.render_footer(cx))),
             )
             .children(Root::render_dialog_layer(window, cx))
             .children(Root::render_sheet_layer(window, cx))

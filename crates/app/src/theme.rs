@@ -122,14 +122,14 @@ impl Eq for ProcessColumnWidths {}
 impl Default for ProcessColumnWidths {
     fn default() -> Self {
         Self {
-            name: 380.0,
-            pid: 72.0,
-            status: 88.0,
-            cpu: 82.0,
-            memory: 98.0,
-            disk: 100.0,
-            gpu: 76.0,
-            threads: 74.0,
+            name: 300.0,
+            pid: 64.0,
+            status: 82.0,
+            cpu: 74.0,
+            memory: 90.0,
+            disk: 90.0,
+            gpu: 66.0,
+            threads: 66.0,
         }
     }
 }

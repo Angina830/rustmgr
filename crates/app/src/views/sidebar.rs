@@ -9,6 +9,7 @@ use gpui_component::{Icon, IconName, Sizable as _, h_flex, v_flex};
 
 use crate::app::{ActiveTab, RustMgrApp};
 use crate::assets::{AppIcon, TabularStyled as _, tabular_font_features};
+use crate::components::ellipsis::ellipsis_text;
 use crate::format::format_percent_int;
 use crate::i18n::tr;
 use crate::theme::ThemePalette;
@@ -188,7 +189,9 @@ pub fn render_sidebar(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> impl In
                                 .when(show_labels, |el| {
                                     el.child(
                                         div()
-                                            .truncate()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .overflow_hidden()
                                             .text_size(px(13.0))
                                             .font_weight(if settings_active {
                                                 gpui::FontWeight::MEDIUM
@@ -200,7 +203,7 @@ pub fn render_sidebar(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> impl In
                                             } else {
                                                 p.text_secondary
                                             })
-                                            .child(s.tab_settings),
+                                            .child(ellipsis_text(s.tab_settings)),
                                     )
                                 }),
                         ),

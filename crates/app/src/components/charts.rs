@@ -15,8 +15,8 @@ pub type ChartValueFormatter = Arc<dyn Fn(f32) -> String + Send + Sync>;
 /// Configuration for a full-size live telemetry area chart.
 #[derive(Clone)]
 pub struct ChartConfig {
-    /// Primary chronological samples (oldest -> newest). Typically `visible_slots + 1` long
-    /// so the newest point glides in smoothly from the right edge without snapping.
+    /// Primary chronological samples (oldest -> newest). Typically `visible_slots + 2` long
+    /// so both off-edge Bézier anchors are known for C1-continuous oscilloscope scrolling.
     pub primary: Vec<f32>,
     /// Optional secondary overlay series (same timeline, e.g. network upload).
     pub secondary: Option<Vec<f32>>,
@@ -24,8 +24,10 @@ pub struct ChartConfig {
     pub capacity: usize,
     /// Upper Y-axis bound (e.g. `100.0` for percentages, or auto-scaled ceiling for throughput).
     pub max_value: f32,
-    /// Linear scroll progress `0.0..=1.0` across the active poll interval (`1.0` when paused).
-    pub transition_t: f32,
+    /// Continuous phase-locked lag in sample units (`0.0..=2.0`, `0.0` when paused).
+    /// When a new sample arrives (`len`/`sequence` +1), `scroll_lag` increases by `+1.0`
+    /// simultaneously so every existing point's X coordinate is mathematically unchanged (zero jump!).
+    pub scroll_lag: f32,
     pub primary_color: Hsla,
     pub secondary_color: Hsla,
     pub grid_color: Hsla,
@@ -63,17 +65,18 @@ pub fn auto_scale_max(primary: &[f32], secondary: Option<&[f32]>, floor: f32) ->
 }
 
 /// Maps a chronological sample sequence into screen-space points inside `bounds` with
-/// continuous horizontal conveyor scrolling:
-/// - At `t = 0.0` (immediately when a new sample arrives), the previous newest sample sits at
-///   `x = right` — the EXACT pixel where it finished at `t = 1.0` of the previous tick (zero jump!).
-/// - As `t` progresses `0.0 -> 1.0`, every point glides smoothly leftward by `t * step_x` while
-///   the incoming newest sample glides smoothly from `right + step_x` to `right`.
+/// phase-locked C1-continuous horizontal oscilloscope scrolling:
+/// - `scroll_lag` measures how many sample intervals the right edge (`x = right`) trails behind
+///   the newest sample (`samples.last()`).
+/// - When a new sample arrives, `dist_from_newest` for every existing sample increments by `+1.0`
+///   at the exact instant `scroll_lag` increments by `+1.0`, so `dist_from_newest - scroll_lag`
+///   is **strictly invariant** across early, on-time, or late OS telemetry ticks (zero snap-back!).
 #[must_use]
 pub fn project_series_scrolling(
     samples: &[f32],
     visible_slots: usize,
     max_value: f32,
-    transition_t: f32,
+    scroll_lag: f32,
     bounds: Bounds<Pixels>,
 ) -> Vec<Point<Pixels>> {
     if samples.is_empty() {
@@ -93,13 +96,13 @@ pub fn project_series_scrolling(
     let bottom = f32::from(bounds.origin.y) + f32::from(bounds.size.height) - pad_y;
 
     let step_x = w / (slots - 1) as f32;
-    let t = transition_t.clamp(0.0, 1.0);
-    // Keep up to `slots + 1` samples so both the entering right edge and exiting left edge
-    // have smooth off-edge anchors clipped cleanly by `ContentMask`.
-    let keep = (slots + 1).min(samples.len());
+    // Keep up to `slots + 2` samples so both entering right-edge and exiting left-edge
+    // cubic Bézier tangents have off-screen neighbor points clipped cleanly by `ContentMask`.
+    let keep = (slots + 2).min(samples.len());
     let slice = &samples[samples.len().saturating_sub(keep)..];
     let n = slice.len();
-    let shift = if n >= 2 { 1.0 - t } else { 0.0 };
+    let max_lag = (n.saturating_sub(1) as f32).min(2.0);
+    let shift = scroll_lag.clamp(0.0, max_lag);
 
     let mut pts = Vec::with_capacity(n);
     for (i, &raw) in slice.iter().enumerate() {
@@ -115,6 +118,39 @@ pub fn project_series_scrolling(
         pts.push(point(px(x), px(y)));
     }
     pts
+}
+
+/// Computes Fritsch-Carlson monotonicity-clamped vertical control offsets `(dy1, dy2)` for
+/// segment `i -> i+1`, shared by both curve painting and hover crosshair dot evaluation.
+#[inline]
+fn segment_clamped_tangents(pts: &[Point<Pixels>], i: usize) -> (f32, f32) {
+    let n = pts.len();
+    let p0 = pts[i.saturating_sub(1)];
+    let p1 = pts[i];
+    let p2 = pts[i + 1];
+    let p3 = pts[(i + 2).min(n - 1)];
+
+    let y1 = f32::from(p1.y);
+    let y2 = f32::from(p2.y);
+
+    let mut dy1 = (y2 - f32::from(p0.y)) / 6.0;
+    let mut dy2 = (f32::from(p3.y) - y1) / 6.0;
+    let seg_dy = y2 - y1;
+    if seg_dy.abs() < 0.01 {
+        dy1 = 0.0;
+        dy2 = 0.0;
+    } else {
+        if dy1 * seg_dy < 0.0 {
+            dy1 = 0.0;
+        }
+        if dy2 * seg_dy < 0.0 {
+            dy2 = 0.0;
+        }
+        let max_dy = seg_dy.abs() * 0.5;
+        dy1 = dy1.clamp(-max_dy, max_dy);
+        dy2 = dy2.clamp(-max_dy, max_dy);
+    }
+    (dy1, dy2)
 }
 
 /// Appends monotonicity-clamped Catmull-Rom cubic Bézier segments through `pts`
@@ -138,34 +174,13 @@ fn append_smooth_segments(
 
     let n = pts.len();
     for i in 0..(n - 1) {
-        let p0 = pts[i.saturating_sub(1)];
         let p1 = pts[i];
         let p2 = pts[i + 1];
-        let p3 = pts[(i + 2).min(n - 1)];
-
         let x1 = f32::from(p1.x);
         let y1 = f32::from(p1.y);
         let x2 = f32::from(p2.x);
         let y2 = f32::from(p2.y);
-
-        // Fritsch-Carlson style clamped tangents prevent vertical overshoot past 0% / 100%.
-        let mut dy1 = (y2 - f32::from(p0.y)) / 6.0;
-        let mut dy2 = (f32::from(p3.y) - y1) / 6.0;
-        let seg_dy = y2 - y1;
-        if seg_dy.abs() < 0.01 {
-            dy1 = 0.0;
-            dy2 = 0.0;
-        } else {
-            if dy1 * seg_dy < 0.0 {
-                dy1 = 0.0;
-            }
-            if dy2 * seg_dy < 0.0 {
-                dy2 = 0.0;
-            }
-            let max_dy = seg_dy.abs() * 0.5;
-            dy1 = dy1.clamp(-max_dy, max_dy);
-            dy2 = dy2.clamp(-max_dy, max_dy);
-        }
+        let (dy1, dy2) = segment_clamped_tangents(pts, i);
 
         let dx = (x2 - x1) / 3.0;
         let c1 = point(px(x1 + dx), px((y1 + dy1).clamp(min_y, max_y)));
@@ -234,26 +249,38 @@ fn paint_series(
     }
 }
 
-/// Interpolates `(y, sample_value, samples_ago)` smoothly at horizontal cursor coordinate `mx`.
+/// Evaluates `(screen_point, sample_value, samples_ago)` smoothly at horizontal cursor `mx`,
+/// matching the exact Fritsch-Carlson cubic Bézier curve and measuring `samples_ago` from the
+/// visible right edge (`x = right`) so hovering the right edge always reports `"now"`.
 fn sample_at_cursor(
     mx: f32,
+    bounds: Bounds<Pixels>,
+    visible_slots: usize,
     pts: &[Point<Pixels>],
     samples: &[f32],
+    smooth: bool,
 ) -> Option<(Point<Pixels>, f32, f32)> {
     if pts.is_empty() {
         return None;
     }
+    let pad_x = 1.5_f32;
+    let min_y = f32::from(bounds.origin.y) + 2.0;
+    let max_y = f32::from(bounds.origin.y) + f32::from(bounds.size.height) - 2.0;
+    let left = f32::from(bounds.origin.x) + pad_x;
+    let right = f32::from(bounds.origin.x) + f32::from(bounds.size.width) - pad_x;
+    let step_x = ((right - left).max(1.0)) / (visible_slots.max(2) - 1) as f32;
+
     let slice_start = samples.len().saturating_sub(pts.len());
-    let first_x = f32::from(pts[0].x);
-    let last_x = f32::from(pts[pts.len() - 1].x);
-    if mx < first_x - 24.0 || mx > last_x + 24.0 {
+    let first_x = f32::from(pts[0].x).max(left);
+    let last_x = f32::from(pts[pts.len() - 1].x).min(right);
+    if last_x < first_x || mx < first_x - 24.0 || mx > last_x + 24.0 {
         return None;
     }
     let clamped_x = mx.clamp(first_x, last_x);
 
     if pts.len() == 1 {
         let v = samples.get(slice_start).copied().unwrap_or(0.0);
-        return Some((pts[0], v, 0.0));
+        return Some((pts[0], v, ((right - clamped_x) / step_x).max(0.0)));
     }
 
     // Find segment containing `clamped_x`.
@@ -268,16 +295,30 @@ fn sample_at_cursor(
     let x1 = f32::from(pts[seg + 1].x);
     let y0 = f32::from(pts[seg].y);
     let y1 = f32::from(pts[seg + 1].y);
-    let frac = if (x1 - x0).abs() > 1e-4 {
+    let u = if (x1 - x0).abs() > 1e-4 {
         ((clamped_x - x0) / (x1 - x0)).clamp(0.0, 1.0)
     } else {
         0.0
     };
-    let y = y0 + (y1 - y0) * frac;
+    let y = if smooth && pts.len() > 2 {
+        // Because x control points are uniformly spaced at x0 + dx/3 and x1 - dx/3,
+        // the cubic Bézier's x(t) is strictly linear: x(u) = x0 + u * (x1 - x0)!
+        let (dy1, dy2) = segment_clamped_tangents(pts, seg);
+        let cy1 = (y0 + dy1).clamp(min_y, max_y);
+        let cy2 = (y1 - dy2).clamp(min_y, max_y);
+        let inv = 1.0 - u;
+        (inv * inv * inv * y0
+            + 3.0 * inv * inv * u * cy1
+            + 3.0 * inv * u * u * cy2
+            + u * u * u * y1)
+            .clamp(min_y, max_y)
+    } else {
+        y0 + (y1 - y0) * u
+    };
     let v0 = samples.get(slice_start + seg).copied().unwrap_or(0.0);
     let v1 = samples.get(slice_start + seg + 1).copied().unwrap_or(v0);
-    let val = v0 + (v1 - v0) * frac;
-    let ago = ((pts.len() - 1) as f32 - (seg as f32 + frac)).max(0.0);
+    let val = v0 + (v1 - v0) * u;
+    let ago = ((right - clamped_x) / step_x).max(0.0);
     Some((point(px(clamped_x), px(y)), val, ago))
 }
 
@@ -314,7 +355,14 @@ fn paint_hover_crosshair(
     }
 
     let mx = f32::from(mouse.x);
-    let Some((pt, val, samples_ago)) = sample_at_cursor(mx, primary_pts, primary_samples) else {
+    let Some((pt, val, samples_ago)) = sample_at_cursor(
+        mx,
+        bounds,
+        config.capacity,
+        primary_pts,
+        primary_samples,
+        config.smooth,
+    ) else {
         return;
     };
 
@@ -350,7 +398,14 @@ fn paint_hover_crosshair(
     );
 
     if let (Some(sec_pts), Some(sec_samples)) = (secondary_pts, secondary_samples)
-        && let Some((spt, _, _)) = sample_at_cursor(mx, sec_pts, sec_samples)
+        && let Some((spt, _, _)) = sample_at_cursor(
+            mx,
+            bounds,
+            config.capacity,
+            sec_pts,
+            sec_samples,
+            config.smooth,
+        )
     {
         window.paint_quad(
             fill(
@@ -466,7 +521,7 @@ pub fn area_chart(config: ChartConfig) -> impl IntoElement {
                         &config.primary,
                         config.capacity,
                         config.max_value,
-                        config.transition_t,
+                        config.scroll_lag,
                         bounds,
                     );
 
@@ -475,7 +530,7 @@ pub fn area_chart(config: ChartConfig) -> impl IntoElement {
                             sec,
                             config.capacity,
                             config.max_value,
-                            config.transition_t,
+                            config.scroll_lag,
                             bounds,
                         )
                     });
@@ -527,7 +582,7 @@ pub fn sparkline(
     samples: Vec<f32>,
     capacity: usize,
     max_value: f32,
-    transition_t: f32,
+    scroll_lag: f32,
     color: Hsla,
     bg: Hsla,
     border: Hsla,
@@ -538,7 +593,7 @@ pub fn sparkline(
         secondary: None,
         capacity,
         max_value,
-        transition_t,
+        scroll_lag,
         primary_color: color,
         secondary_color: color,
         grid_color: border,
@@ -572,21 +627,46 @@ mod tests {
     }
 
     #[test]
-    fn continuous_scrolling_has_zero_jump_across_tick_boundary() {
+    fn continuous_scrolling_has_zero_jump_across_early_ontime_and_late_ticks() {
         let bounds = Bounds {
             origin: point(px(10.0), px(20.0)),
             size: size(px(100.0), px(50.0)),
         };
-        // End of tick k (t = 1.0): sample `40.0` is newest at index 2.
-        let end_k = project_series_scrolling(&[10.0, 20.0, 40.0], 10, 100.0, 1.0, bounds);
-        // Start of tick k+1 (t = 0.0): new sample `60.0` appended; `40.0` is now at index 2.
-        let start_k1 =
-            project_series_scrolling(&[10.0, 20.0, 40.0, 60.0], 10, 100.0, 0.0, bounds);
+        // Test across ALL jitter cases: on-time (lag 0.0->1.0), early (lag 0.45->1.45),
+        // and very early (lag 0.85->1.85). Every existing sample must stay at the EXACT pixel!
+        for pre_lag in [0.0_f32, 0.25, 0.45, 0.85] {
+            let before =
+                project_series_scrolling(&[10.0, 20.0, 40.0, 50.0], 10, 100.0, pre_lag, bounds);
+            let after = project_series_scrolling(
+                &[10.0, 20.0, 40.0, 50.0, 60.0],
+                10,
+                100.0,
+                pre_lag + 1.0,
+                bounds,
+            );
+            for i in 0..before.len() {
+                assert!(
+                    (f32::from(before[i].x) - f32::from(after[i].x)).abs() < 0.001,
+                    "x jumped at sample {i} for pre_lag={pre_lag}: {} vs {}",
+                    f32::from(before[i].x),
+                    f32::from(after[i].x)
+                );
+            }
+        }
+    }
 
-        // Every existing sample must remain at the EXACT same X coordinate across the tick boundary!
-        assert!((f32::from(end_k[2].x) - f32::from(start_k1[2].x)).abs() < 0.001);
-        assert!((f32::from(end_k[1].x) - f32::from(start_k1[1].x)).abs() < 0.001);
-        assert!((f32::from(end_k[0].x) - f32::from(start_k1[0].x)).abs() < 0.001);
+    #[test]
+    fn hover_at_right_edge_reports_now_even_while_scrolling() {
+        let bounds = Bounds {
+            origin: point(px(0.0), px(0.0)),
+            size: size(px(103.0), px(50.0)),
+        };
+        let samples = vec![10.0, 20.0, 30.0, 40.0, 50.0];
+        let pts = project_series_scrolling(&samples, 10, 100.0, 0.75, bounds);
+        let right = f32::from(bounds.origin.x) + f32::from(bounds.size.width) - 1.5;
+        let (_pt, _val, ago) =
+            sample_at_cursor(right, bounds, 10, &pts, &samples, true).expect("must hit right edge");
+        assert!(ago < 0.01, "right edge should read 'now' (ago~0), got {ago}");
     }
 
     #[test]
@@ -595,6 +675,6 @@ mod tests {
             origin: point(px(0.0), px(0.0)),
             size: size(px(100.0), px(50.0)),
         };
-        assert!(project_series_scrolling(&[], 60, 100.0, 1.0, bounds).is_empty());
+        assert!(project_series_scrolling(&[], 60, 100.0, 0.0, bounds).is_empty());
     }
 }

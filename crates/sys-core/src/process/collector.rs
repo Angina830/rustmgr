@@ -92,7 +92,6 @@ impl ProcessCollector {
         let mut processes = Vec::with_capacity(self.prev_samples.len().max(128));
         let mut cycle_deltas: Vec<u64> = Vec::with_capacity(self.prev_samples.len().max(128));
         let mut total_all_cycles: u128 = 0;
-        let mut idle_delta_cycles: u64 = 0;
         let mut next_samples = FxHashMap::with_capacity_and_hasher(
             self.prev_samples.len().max(128),
             Default::default(),
@@ -167,9 +166,6 @@ impl ProcessCollector {
                 };
 
             total_all_cycles = total_all_cycles.saturating_add(u128::from(delta_cycles));
-            if pid == 0 {
-                idle_delta_cycles = idle_delta_cycles.saturating_add(delta_cycles);
-            }
             cycle_deltas.push(delta_cycles);
 
             next_samples.insert(
@@ -249,8 +245,8 @@ impl ProcessCollector {
         }
 
         // Prefer RDTSC `cycle_time` ratios (matching Windows 10/11 Task Manager & System Informer)
-        // whenever PID 0 reports idle cycles, capturing sub-15.6ms bursty processes accurately.
-        if elapsed_secs > 0.001 && total_all_cycles > 0 && idle_delta_cycles > 0 {
+        // whenever total cycles are non-zero (works from 0% idle all the way to 100% pegged load).
+        if elapsed_secs > 0.001 && total_all_cycles > 0 {
             let denom = total_all_cycles as f64;
             for (proc, &d_cycles) in processes.iter_mut().zip(cycle_deltas.iter()) {
                 proc.cpu_percent = ((d_cycles as f64 / denom) * 100.0).clamp(0.0, 100.0) as f32;

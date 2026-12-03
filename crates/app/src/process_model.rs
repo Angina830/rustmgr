@@ -574,12 +574,14 @@ pub fn project_process_rows(
         }
     };
 
-    // Anchor the selected process / group at its visual slot so live metric fluctuations
-    // never make the highlighted row jump out from under the user's cursor.
-    if view_mode != ProcessViewMode::Tree
-        && let Some((target, anchor_idx)) = pinned_anchor
-    {
-        anchor_selected_row(&mut rows, processes, target, anchor_idx);
+    // Anchor the selected process / group at its visual slot across ALL view modes (Grouped, Flat,
+    // AND Tree) so live metric fluctuations never make the highlighted row jump out from under the cursor.
+    if let Some((target, anchor_idx)) = pinned_anchor {
+        if view_mode == ProcessViewMode::Tree {
+            anchor_selected_tree_row(&mut rows, processes, target, anchor_idx);
+        } else {
+            anchor_selected_row(&mut rows, processes, target, anchor_idx);
+        }
     }
 
     ProjectedProcessList {
@@ -596,21 +598,52 @@ pub fn find_target_row_index(
     processes: &[ProcessInfo],
     target: &PinnedTarget,
 ) -> Option<usize> {
-    rows.iter().position(|row| match (target, row) {
-        (PinnedTarget::Group(gk), ProcessDisplayRow::GroupHeader { group_key, .. }) => {
-            group_key == gk
-        }
-        (PinnedTarget::Process(pk), ProcessDisplayRow::Process { index, .. }) => {
-            processes.get(*index).is_some_and(|p| p.key() == *pk)
-        }
-        _ => false,
-    })
+    rows.iter()
+        .position(|row| match (target, row) {
+            (PinnedTarget::Group(gk), ProcessDisplayRow::GroupHeader { group_key, .. }) => {
+                group_key == gk
+            }
+            (PinnedTarget::Process(pk), ProcessDisplayRow::Process { index, .. }) => {
+                processes.get(*index).is_some_and(|p| p.key() == *pk)
+            }
+            _ => false,
+        })
+        .or_else(|| {
+            // Fallback: if a multi-process group shrank to 1 singleton Process (or a singleton grew
+            // into a GroupHeader), still locate the matching row instead of losing the anchor!
+            match target {
+                PinnedTarget::Group(gk) => rows.iter().position(|row| match row {
+                    ProcessDisplayRow::Process {
+                        index,
+                        parent_group: None,
+                        ..
+                    } => processes.get(*index).is_some_and(|p| {
+                        let key = p
+                            .metadata
+                            .as_deref()
+                            .and_then(|m| m.exe_path.as_deref())
+                            .map(|ep| ep.to_string_lossy().to_ascii_lowercase())
+                            .unwrap_or_else(|| p.name.to_ascii_lowercase());
+                        key == *gk
+                    }),
+                    _ => false,
+                }),
+                PinnedTarget::Process(pk) => rows.iter().position(|row| match row {
+                    ProcessDisplayRow::GroupHeader {
+                        representative_index,
+                        ..
+                    } => processes
+                        .get(*representative_index)
+                        .is_some_and(|p| p.key() == *pk),
+                    _ => false,
+                }),
+            }
+        })
 }
 
-/// Relocates the block representing `target` back to `anchor_idx` within its valid section
-/// (staying within its `CategoryHeader` bounds if categorized, and moving expanded group
-/// children together as a single atomic unit).
-fn anchor_selected_row(
+/// Anchors a selected node's contiguous subtree in `Tree` view within its sibling range
+/// (same depth under the same parent) so live CPU changes never cause tree rows to jump.
+fn anchor_selected_tree_row(
     rows: &mut Vec<ProcessDisplayRow>,
     processes: &[ProcessInfo],
     target: &PinnedTarget,
@@ -622,9 +655,79 @@ fn anchor_selected_row(
     if cur_idx == anchor_idx {
         return;
     }
+    let ProcessDisplayRow::Process {
+        depth: sel_depth, ..
+    } = rows[cur_idx]
+    else {
+        return;
+    };
 
-    // Do not detach an expanded child row (`depth > 0`) out of its parent group;
-    // instead anchor it within its sibling child range inside the same group.
+    // Contiguous subtree of `cur_idx`: `cur_idx` plus all following descendants (`depth > sel_depth`).
+    let mut block_end = cur_idx + 1;
+    while block_end < rows.len() {
+        if matches!(rows[block_end], ProcessDisplayRow::Process { depth, .. } if depth > sel_depth)
+        {
+            block_end += 1;
+        } else {
+            break;
+        }
+    }
+
+    // Sibling section bounded by nearest parent above/below (`depth < sel_depth`).
+    let mut sec_start = cur_idx;
+    while sec_start > 0 {
+        if matches!(rows[sec_start - 1], ProcessDisplayRow::Process { depth, .. } if depth < sel_depth)
+        {
+            break;
+        }
+        sec_start -= 1;
+    }
+    let mut sec_end = block_end;
+    while sec_end < rows.len() {
+        if matches!(rows[sec_end], ProcessDisplayRow::Process { depth, .. } if depth < sel_depth) {
+            break;
+        }
+        sec_end += 1;
+    }
+
+    let block_len = block_end - cur_idx;
+    let remaining_in_sec = (sec_end - sec_start).saturating_sub(block_len);
+    let clamped_target = anchor_idx.clamp(sec_start, sec_start + remaining_in_sec);
+    if clamped_target == cur_idx {
+        return;
+    }
+
+    let block: Vec<ProcessDisplayRow> = rows.drain(cur_idx..block_end).collect();
+    // Snap `insert_at` to a valid sibling boundary (`depth == sel_depth`) so we never split another subtree!
+    let mut insert_at = clamped_target.min(rows.len());
+    while insert_at < rows.len()
+        && matches!(rows[insert_at], ProcessDisplayRow::Process { depth, .. } if depth > sel_depth)
+    {
+        insert_at += 1;
+    }
+    rows.splice(insert_at..insert_at, block);
+}
+
+/// Relocates the block representing `target` back to `anchor_idx` within its valid section
+/// (staying within its `CategoryHeader` bounds if categorized, and moving expanded group
+/// children together as a single atomic unit — including moving the parent group when an
+/// expanded child is selected so the child stays stationary even if the group re-sorts!).
+fn anchor_selected_row(
+    rows: &mut Vec<ProcessDisplayRow>,
+    processes: &[ProcessInfo],
+    target: &PinnedTarget,
+    anchor_idx: usize,
+) {
+    let Some(mut cur_idx) = find_target_row_index(rows, processes, target) else {
+        return;
+    };
+    if cur_idx == anchor_idx {
+        return;
+    }
+
+    // If an expanded child row (`depth > 0`) is selected, first relocate its parent group block
+    // so the parent + child land as close as possible to `anchor_idx`, then fine-tune the child
+    // inside its sibling slice!
     if let ProcessDisplayRow::Process {
         depth,
         parent_group: Some(pg),
@@ -633,6 +736,26 @@ fn anchor_selected_row(
         && *depth > 0
     {
         let pg = pg.clone();
+        // Locate the parent GroupHeader immediately above this child slice.
+        let mut group_hdr_idx = cur_idx;
+        while group_hdr_idx > 0 {
+            group_hdr_idx -= 1;
+            if matches!(
+                &rows[group_hdr_idx],
+                ProcessDisplayRow::GroupHeader { group_key, .. } if *group_key == pg
+            ) {
+                break;
+            }
+        }
+        let child_offset_in_group = cur_idx.saturating_sub(group_hdr_idx);
+        let desired_group_hdr_idx = anchor_idx.saturating_sub(child_offset_in_group);
+        anchor_top_level_block(rows, group_hdr_idx, desired_group_hdr_idx);
+
+        // Re-locate `cur_idx` after parent group relocation, then fine-tune within sibling children.
+        let Some(new_cur) = find_target_row_index(rows, processes, target) else {
+            return;
+        };
+        cur_idx = new_cur;
         let mut start = cur_idx;
         while start > 0 {
             if matches!(
@@ -663,6 +786,13 @@ fn anchor_selected_row(
         return;
     }
 
+    anchor_top_level_block(rows, cur_idx, anchor_idx);
+}
+
+fn anchor_top_level_block(rows: &mut Vec<ProcessDisplayRow>, cur_idx: usize, anchor_idx: usize) {
+    if cur_idx >= rows.len() || cur_idx == anchor_idx {
+        return;
+    }
     // Determine the contiguous block to move (1 row for a standalone Process, or header + children for GroupHeader).
     let mut block_end = cur_idx + 1;
     if matches!(rows[cur_idx], ProcessDisplayRow::GroupHeader { .. }) {
@@ -698,7 +828,8 @@ fn anchor_selected_row(
         return;
     }
 
-    // Remove the block, then snap `insert_at` so it never splits another expanded group in half!
+    // Remove the block, then snap `insert_at` to the nearest valid top-level boundary
+    // so we never split another expanded group in half!
     let block: Vec<ProcessDisplayRow> = rows.drain(cur_idx..block_end).collect();
     let mut insert_at = clamped_target.min(rows.len());
     while insert_at < rows.len()
@@ -926,6 +1057,84 @@ mod tests {
         match &proj.rows[0] {
             ProcessDisplayRow::Process { index, .. } => assert_eq!(procs_tick2[*index].pid, 300),
             other => panic!("expected pinned Process row at 0, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn keep_selected_in_place_anchors_expanded_child_and_tree_nodes() {
+        // Case A: Expanded group child stays at anchor_idx=1 even when parent group drops below other apps!
+        let procs = vec![
+            mock_proc(10, 1, 1, "chrome.exe", ProcessCategory::App, 0.2),
+            mock_proc(11, 10, 2, "chrome.exe", ProcessCategory::App, 0.1),
+            mock_proc(20, 1, 3, "heavy1.exe", ProcessCategory::App, 30.0),
+            mock_proc(30, 1, 4, "heavy2.exe", ProcessCategory::App, 20.0),
+        ];
+        let gpu = FxHashMap::default();
+        let mut searcher = ProcessSearcher::new();
+        let mut expanded = FxHashSet::default();
+        expanded.insert("chrome.exe".to_string());
+        let anims = FxHashMap::default();
+        let collapsed = FxHashSet::default();
+        // Child PID 10 was previously at index 1 (header=0, child=1).
+        let target = PinnedTarget::Process(procs[0].key());
+
+        let proj = project_process_rows(
+            ProcessProjectionInput {
+                processes: &procs,
+                per_process_gpu: &gpu,
+                view_mode: ProcessViewMode::Grouped,
+                sort_column: UiSortColumn::Core(ProcessSortColumn::Cpu),
+                sort_direction: SortDirection::Descending,
+                search_query: "",
+                expanded_groups: &expanded,
+                group_anim_progress: &anims,
+                collapsed_tree_nodes: &collapsed,
+                group_by_type: false,
+                exclude_idle_process: true,
+                pinned_anchor: Some((&target, 1)),
+            },
+            &mut searcher,
+        );
+        match &proj.rows[1] {
+            ProcessDisplayRow::Process { index, .. } => {
+                assert_eq!(procs[*index].pid, 10, "expanded child must stay anchored at 1");
+            }
+            other => panic!("expected expanded child at index 1, got {other:?}"),
+        }
+
+        // Case B: Tree mode keeps selected root + descendants pinned at index 0!
+        let tree_procs = vec![
+            mock_proc(100, 0, 10, "parent.exe", ProcessCategory::App, 0.1),
+            mock_proc(101, 100, 11, "child.exe", ProcessCategory::App, 0.1),
+            mock_proc(200, 0, 20, "busy.exe", ProcessCategory::App, 45.0),
+        ];
+        let tree_target = PinnedTarget::Process(tree_procs[0].key());
+        let tree_proj = project_process_rows(
+            ProcessProjectionInput {
+                processes: &tree_procs,
+                per_process_gpu: &gpu,
+                view_mode: ProcessViewMode::Tree,
+                sort_column: UiSortColumn::Core(ProcessSortColumn::Cpu),
+                sort_direction: SortDirection::Descending,
+                search_query: "",
+                expanded_groups: &FxHashSet::default(),
+                group_anim_progress: &anims,
+                collapsed_tree_nodes: &collapsed,
+                group_by_type: false,
+                exclude_idle_process: true,
+                pinned_anchor: Some((&tree_target, 0)),
+            },
+            &mut searcher,
+        );
+        match (&tree_proj.rows[0], &tree_proj.rows[1]) {
+            (
+                ProcessDisplayRow::Process { index: i0, depth: 0, .. },
+                ProcessDisplayRow::Process { index: i1, depth: 1, .. },
+            ) => {
+                assert_eq!(tree_procs[*i0].pid, 100);
+                assert_eq!(tree_procs[*i1].pid, 101);
+            }
+            other => panic!("expected parent+child subtree pinned at 0..2, got {other:?}"),
         }
     }
 

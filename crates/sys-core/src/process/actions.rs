@@ -3,6 +3,7 @@
 
 use std::ffi::c_void;
 use std::mem::size_of;
+use std::os::windows::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::ptr::{null, null_mut};
@@ -11,7 +12,8 @@ use std::time::Duration;
 use rustc_hash::{FxHashMap, FxHashSet};
 use windows_sys::Win32::Foundation::{HWND, LPARAM};
 use windows_sys::Win32::System::Registry::{
-    HKEY_CURRENT_USER, KEY_READ, REG_EXPAND_SZ, REG_SZ, RegOpenKeyExW, RegQueryValueExW,
+    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, REG_EXPAND_SZ, REG_SZ, RegOpenKeyExW,
+    RegQueryValueExW,
 };
 use windows_sys::Win32::System::Threading::{
     GetPriorityClass, GetProcessAffinityMask, OpenProcess,
@@ -386,17 +388,34 @@ pub fn open_file_location(path: &Path) -> Result<()> {
         return Ok(());
     }
 
-    let select_arg = format!("/select,{}", path.display());
-    Command::new("explorer.exe").arg(select_arg).spawn()?;
+    // Windows Explorer uses a custom parser that requires `/select,"<path>"` (NOT `"/select,<path>"`)
+    // when paths contain spaces.
+    let raw_select = format!("/select,\"{}\"", path.display());
+    Command::new("explorer.exe").raw_arg(raw_select).spawn()?;
     Ok(())
 }
 
 fn detect_custom_file_manager() -> Option<PathBuf> {
-    for subkey in [
-        r"Software\Classes\Folder\shell\open\command",
-        r"Software\Classes\Directory\shell\open\command",
-    ] {
-        if let Some(cmd) = read_hkcu_default_command(subkey)
+    let candidates: [(HKEY, &str); 4] = [
+        (
+            HKEY_CURRENT_USER,
+            r"Software\Classes\Folder\shell\open\command",
+        ),
+        (
+            HKEY_CURRENT_USER,
+            r"Software\Classes\Directory\shell\open\command",
+        ),
+        (
+            HKEY_LOCAL_MACHINE,
+            r"SOFTWARE\Classes\Folder\shell\open\command",
+        ),
+        (
+            HKEY_LOCAL_MACHINE,
+            r"SOFTWARE\Classes\Directory\shell\open\command",
+        ),
+    ];
+    for (root, subkey) in candidates {
+        if let Some(cmd) = read_reg_default_command(root, subkey)
             && let Some(exe) = parse_shell_command_exe(&cmd)
         {
             let name = exe
@@ -412,11 +431,11 @@ fn detect_custom_file_manager() -> Option<PathBuf> {
     None
 }
 
-fn read_hkcu_default_command(subkey: &str) -> Option<String> {
+fn read_reg_default_command(root: HKEY, subkey: &str) -> Option<String> {
     let wide = to_wide_null(subkey);
     let mut raw_key = null_mut();
-    // SAFETY: Standard read-only registry open under HKCU.
-    if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, wide.as_ptr(), 0, KEY_READ, &mut raw_key) } != 0 {
+    // SAFETY: Standard read-only registry open.
+    if unsafe { RegOpenKeyExW(root, wide.as_ptr(), 0, KEY_READ, &mut raw_key) } != 0 {
         return None;
     }
     let key = OwnedRegKey::new(raw_key)?;
@@ -438,10 +457,43 @@ fn read_hkcu_default_command(subkey: &str) -> Option<String> {
         let count = ((bytes as usize) / 2).min(buf.len());
         let val = from_wide_null(&buf[..count]).trim().to_string();
         if !val.is_empty() {
-            return Some(val);
+            return Some(if reg_type == REG_EXPAND_SZ {
+                expand_env_vars(&val)
+            } else {
+                val
+            });
         }
     }
     None
+}
+
+/// Expands Windows `%VAR%` environment placeholders (used in `REG_EXPAND_SZ` shell commands).
+#[must_use]
+pub fn expand_env_vars(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find('%') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        if let Some(end) = after.find('%') {
+            let var_name = &after[..end];
+            if !var_name.is_empty()
+                && let Ok(val) = std::env::var(var_name)
+            {
+                out.push_str(&val);
+            } else {
+                out.push('%');
+                out.push_str(var_name);
+                out.push('%');
+            }
+            rest = &after[end + 1..];
+        } else {
+            out.push_str(&rest[start..]);
+            return out;
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Extracts the executable path from a Windows shell command template like
@@ -668,6 +720,16 @@ mod tests {
             Some(("notepad".to_string(), String::new()))
         );
         assert_eq!(split_command_line("  "), None);
+
+        let expanded = expand_env_vars(r"%SystemRoot%\explorer.exe");
+        assert!(
+            !expanded.contains("%SystemRoot%") && expanded.to_ascii_lowercase().ends_with("explorer.exe"),
+            "expected SystemRoot expansion, got '{expanded}'"
+        );
+        assert_eq!(
+            expand_env_vars(r"%NONEXISTENT_RUSTMGR_VAR%\bin"),
+            r"%NONEXISTENT_RUSTMGR_VAR%\bin"
+        );
     }
 
     #[test]

@@ -20,11 +20,12 @@ use crate::assets::{TabularStyled as _, tabular_font_features};
 use crate::components::charts::{
     ChartConfig, ChartValueFormatter, area_chart, auto_scale_max, sparkline,
 };
+use crate::components::ellipsis::ellipsis_text;
 use crate::format::{
     format_bytes, format_count, format_link_speed, format_mhz, format_network_bps,
     format_nonneg_1dp, format_percent, format_percent_int, format_rate, format_uptime,
 };
-use crate::i18n::{Language, tr};
+use crate::i18n::{Language, drive_type_label_i18n, tr};
 use crate::theme::{ThemePalette, ThemeStyle};
 
 /// Computes the localized rolling chart window label from visible slots and polling interval.
@@ -142,7 +143,7 @@ fn render_rail_item(
             secondary: Some(sec),
             capacity: DEFAULT_HISTORY_CAPACITY,
             max_value: max_val,
-            transition_t: t,
+            scroll_lag: t,
             primary_color: color,
             secondary_color: sec_color,
             grid_color: p.chart_grid,
@@ -226,8 +227,6 @@ fn render_rail_item(
                                 .flex_1()
                                 .min_w_0()
                                 .overflow_hidden()
-                                .text_ellipsis()
-                                .line_clamp(1)
                                 .text_size(px(12.5))
                                 .font_weight(if active {
                                     gpui::FontWeight::SEMIBOLD
@@ -235,7 +234,7 @@ fn render_rail_item(
                                     gpui::FontWeight::MEDIUM
                                 })
                                 .text_color(p.text_primary)
-                                .child(title),
+                                .child(ellipsis_text(title)),
                         )
                         .child(
                             div()
@@ -250,13 +249,12 @@ fn render_rail_item(
                 .child(
                     div()
                         .w_full()
+                        .min_w_0()
                         .overflow_hidden()
-                        .text_ellipsis()
-                        .line_clamp(1)
                         .font_features(tnum)
                         .text_size(px(11.0))
                         .text_color(p.text_muted)
-                        .child(subtitle),
+                        .child(ellipsis_text(subtitle)),
                 ),
         )
 }
@@ -268,7 +266,7 @@ fn render_resource_rail(
 ) -> impl IntoElement {
     let snap = &app.snapshot;
     let hist = &snap.history;
-    let t = app.chart_transition_t();
+    let t = app.chart_scroll_lag();
     let s = tr(app.prefs.language);
 
     let speed_mhz = if snap.cpu.current_speed_mhz > 0 {
@@ -567,7 +565,7 @@ fn render_cpu_detail(
     let hist = &app.snapshot.history;
     let s = tr(app.prefs.language);
     let dashed_grid = p.id.style == ThemeStyle::TaskManager;
-    let t = app.chart_transition_t();
+    let t = app.chart_scroll_lag();
     let entity = cx.entity();
     let tab_idx = match app.cpu_chart_view {
         CpuChartView::Overall => 0,
@@ -619,10 +617,12 @@ fn render_cpu_detail(
                         )
                         .child(
                             div()
-                                .truncate()
+                                .w_full()
+                                .min_w_0()
+                                .overflow_hidden()
                                 .text_size(px(12.5))
                                 .text_color(p.text_muted)
-                                .child(cpu.static_info.model_name.clone()),
+                                .child(ellipsis_text(cpu.static_info.model_name.clone())),
                         ),
                 )
                 .child(
@@ -654,7 +654,7 @@ fn render_cpu_detail(
                     secondary: None,
                     capacity: DEFAULT_HISTORY_CAPACITY,
                     max_value: 100.0,
-                    transition_t: t,
+                    scroll_lag: t,
                     primary_color: p.chart_cpu,
                     secondary_color: p.chart_cpu_kernel,
                     grid_color: p.chart_grid,
@@ -807,7 +807,7 @@ fn render_memory_detail(app: &RustMgrApp, p: &ThemePalette) -> impl IntoElement 
     let hist = &app.snapshot.history;
     let s = tr(app.prefs.language);
     let dashed_grid = p.id.style == ThemeStyle::TaskManager;
-    let t = app.chart_transition_t();
+    let t = app.chart_scroll_lag();
 
     let total = mem.total_physical_bytes.max(1) as f32;
     let in_use_frac = (mem.in_use_bytes as f32 / total).clamp(0.0, 1.0);
@@ -874,7 +874,7 @@ fn render_memory_detail(app: &RustMgrApp, p: &ThemePalette) -> impl IntoElement 
                     secondary: None,
                     capacity: DEFAULT_HISTORY_CAPACITY,
                     max_value: 100.0,
-                    transition_t: t,
+                    scroll_lag: t,
                     primary_color: p.chart_memory,
                     secondary_color: p.chart_memory,
                     grid_color: p.chart_grid,
@@ -1023,7 +1023,7 @@ fn render_disk_detail(app: &RustMgrApp, disk_name: &str, p: &ThemePalette) -> im
     let hist = &app.snapshot.history;
     let s = tr(app.prefs.language);
     let dashed_grid = p.id.style == ThemeStyle::TaskManager;
-    let t = app.chart_transition_t();
+    let t = app.chart_scroll_lag();
 
     let selected: Option<&PhysicalDiskTelemetry> = if disk_name.is_empty() {
         disk.disks.first()
@@ -1093,13 +1093,18 @@ fn render_disk_detail(app: &RustMgrApp, disk_name: &str, p: &ThemePalette) -> im
     let pct_fmt: ChartValueFormatter = Arc::new(format_percent);
     let rate_fmt: ChartValueFormatter = Arc::new(|v| format_rate(v.max(0.0) as u64));
 
-    // Match logical volumes belonging to this physical disk (fall back to all volumes if unmatched).
+    // Match logical volumes belonging to this physical disk (only show all volumes as fallback
+    // when there is a single physical disk; otherwise unlettered drives like Disk 0 should not
+    // falsely display another drive's C:\ partition).
     let letters = selected.map(|d| disk_drive_letters(&d.name)).unwrap_or_default();
     let matching_volumes: Vec<_> = if letters.is_empty() {
-        disk.volumes.iter().collect()
+        if disk.disks.len() <= 1 {
+            disk.volumes.iter().collect()
+        } else {
+            Vec::new()
+        }
     } else {
-        let filtered: Vec<_> = disk
-            .volumes
+        disk.volumes
             .iter()
             .filter(|v| {
                 v.root_path
@@ -1107,12 +1112,7 @@ fn render_disk_detail(app: &RustMgrApp, disk_name: &str, p: &ThemePalette) -> im
                     .next()
                     .is_some_and(|c| letters.contains(&c.to_ascii_uppercase()))
             })
-            .collect();
-        if filtered.is_empty() {
-            disk.volumes.iter().collect()
-        } else {
-            filtered
-        }
+            .collect()
     };
 
     v_flex()
@@ -1149,10 +1149,12 @@ fn render_disk_detail(app: &RustMgrApp, disk_name: &str, p: &ThemePalette) -> im
                         .when(!subtitle.is_empty(), |el| {
                             el.child(
                                 div()
-                                    .truncate()
+                                    .w_full()
+                                    .min_w_0()
+                                    .overflow_hidden()
                                     .text_size(px(12.5))
                                     .text_color(p.text_muted)
-                                    .child(subtitle),
+                                    .child(ellipsis_text(subtitle)),
                             )
                         }),
                 )
@@ -1187,7 +1189,7 @@ fn render_disk_detail(app: &RustMgrApp, disk_name: &str, p: &ThemePalette) -> im
                             secondary: None,
                             capacity: DEFAULT_HISTORY_CAPACITY,
                             max_value: 100.0,
-                            transition_t: t,
+                            scroll_lag: t,
                             primary_color: p.chart_disk,
                             secondary_color: p.chart_disk_secondary,
                             grid_color: p.chart_grid,
@@ -1218,7 +1220,7 @@ fn render_disk_detail(app: &RustMgrApp, disk_name: &str, p: &ThemePalette) -> im
                             secondary: write_series,
                             capacity: DEFAULT_HISTORY_CAPACITY,
                             max_value: tp_max,
-                            transition_t: t,
+                            scroll_lag: t,
                             primary_color: p.chart_disk,
                             secondary_color: p.chart_disk_secondary,
                             grid_color: p.chart_grid,
@@ -1307,7 +1309,13 @@ fn render_disk_detail(app: &RustMgrApp, disk_name: &str, p: &ThemePalette) -> im
                                             div()
                                                 .text_size(px(11.5))
                                                 .text_color(p.text_muted)
-                                                .child(v.drive_type.clone()),
+                                                .child(
+                                                    drive_type_label_i18n(
+                                                        &v.drive_type,
+                                                        app.prefs.language,
+                                                    )
+                                                    .to_string(),
+                                                ),
                                         ),
                                 )
                                 .child(Progress::new().h(px(6.0)).bg(bar_color).value(pct))
@@ -1339,7 +1347,7 @@ fn render_network_detail(app: &RustMgrApp, luid: u64, p: &ThemePalette) -> impl 
     let hist = &app.snapshot.history;
     let s = tr(app.prefs.language);
     let dashed_grid = p.id.style == ThemeStyle::TaskManager;
-    let t = app.chart_transition_t();
+    let t = app.chart_scroll_lag();
 
     let selected = if luid == 0 {
         net.interfaces.first()
@@ -1445,10 +1453,12 @@ fn render_network_detail(app: &RustMgrApp, luid: u64, p: &ThemePalette) -> impl 
                         .when(!description.is_empty(), |el| {
                             el.child(
                                 div()
-                                    .truncate()
+                                    .w_full()
+                                    .min_w_0()
+                                    .overflow_hidden()
                                     .text_size(px(12.5))
                                     .text_color(p.text_muted)
-                                    .child(description),
+                                    .child(ellipsis_text(description)),
                             )
                         }),
                 )
@@ -1482,7 +1492,7 @@ fn render_network_detail(app: &RustMgrApp, luid: u64, p: &ThemePalette) -> impl 
                     secondary: Some(sent),
                     capacity: DEFAULT_HISTORY_CAPACITY,
                     max_value: max_val,
-                    transition_t: t,
+                    scroll_lag: t,
                     primary_color: p.chart_network_rx,
                     secondary_color: p.chart_network_tx,
                     grid_color: p.chart_grid,
@@ -1555,7 +1565,7 @@ fn render_gpu_detail(app: &RustMgrApp, gpu_idx: usize, p: &ThemePalette) -> impl
     let hist = &app.snapshot.history;
     let s = tr(app.prefs.language);
     let dashed_grid = p.id.style == ThemeStyle::TaskManager;
-    let t = app.chart_transition_t();
+    let t = app.chart_scroll_lag();
     let window_lbl = history_window_label(
         DEFAULT_HISTORY_CAPACITY,
         app.prefs.poll_interval_ms,
@@ -1618,10 +1628,12 @@ fn render_gpu_detail(app: &RustMgrApp, gpu_idx: usize, p: &ThemePalette) -> impl
                         )
                         .child(
                             div()
-                                .truncate()
+                                .w_full()
+                                .min_w_0()
+                                .overflow_hidden()
                                 .text_size(px(12.5))
                                 .text_color(p.text_muted)
-                                .child(model_name),
+                                .child(ellipsis_text(model_name)),
                         ),
                 )
                 .when_some(selected, |el, ad| {
@@ -1646,7 +1658,7 @@ fn render_gpu_detail(app: &RustMgrApp, gpu_idx: usize, p: &ThemePalette) -> impl
                     secondary: None,
                     capacity: DEFAULT_HISTORY_CAPACITY,
                     max_value: 100.0,
-                    transition_t: t,
+                    scroll_lag: t,
                     primary_color: p.chart_gpu,
                     secondary_color: p.chart_gpu,
                     grid_color: p.chart_grid,
@@ -1810,7 +1822,14 @@ fn engine_meter(
                 .justify_between()
                 .gap_1()
                 .text_size(px(11.5))
-                .child(div().truncate().text_color(p.text_secondary).child(label))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .text_color(p.text_secondary)
+                        .child(ellipsis_text(label)),
+                )
                 .child(
                     div()
                         .flex_shrink_0()

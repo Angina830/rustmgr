@@ -17,6 +17,7 @@ use gpui_component::{Icon, IconName, Sizable as _, h_flex, v_flex};
 
 use crate::app::{RustMgrApp, SettingsCategory, UPDATE_SPEEDS_MS};
 use crate::assets::AppIcon;
+use crate::components::ellipsis::ellipsis_text;
 use crate::i18n::{Language, tr};
 use crate::theme::{ColorMode, ThemeId, ThemePalette, ThemeStyle};
 
@@ -735,10 +736,12 @@ fn shortcut_row(action: &'static str, keys: &'static str, p: &ThemePalette) -> i
         .py_1()
         .child(
             div()
-                .truncate()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
                 .text_size(px(12.0))
                 .text_color(p.text_secondary)
-                .child(action),
+                .child(ellipsis_text(action)),
         )
         .child(
             div()

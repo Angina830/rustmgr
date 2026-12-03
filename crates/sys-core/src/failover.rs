@@ -14,7 +14,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use tracing::error;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VK_LSHIFT, VK_RSHIFT, VK_SHIFT,
+    GetAsyncKeyState, VK_CONTROL, VK_LSHIFT, VK_MENU, VK_RSHIFT, VK_SHIFT,
 };
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
@@ -56,19 +56,26 @@ pub fn launch_native_taskmgr() -> Result<()> {
     Ok(())
 }
 
-/// Returns `true` if either Shift key is currently held down.
+/// Returns `true` if the emergency startup escape-hatch chord is held down:
+/// - `Shift` alone (e.g. Shift+clicking the shortcut), OR
+/// - `Ctrl+Alt+Shift` (explicitly bypassing even when invoked via hotkey).
 ///
-/// Called at the very start of `main()` before GUI/DX initialization as **Level 1**
-/// of the 3-level Escape Hatch: holding Shift while pressing `Ctrl+Shift+Esc` or
-/// launching Task Manager immediately bypasses `rustmgr` into native `taskmgr.exe`.
+/// Deliberately ignores `Ctrl+Shift` WITHOUT `Alt` so pressing Windows' standard
+/// `Ctrl+Shift+Esc` Task Manager hotkey never false-triggers the Shift bypass!
 #[must_use]
 pub fn is_shift_held_at_startup() -> bool {
     // High bit (0x8000) indicates the key is currently pressed down.
     // SAFETY: `GetAsyncKeyState` has no memory-safety preconditions.
     unsafe {
-        (GetAsyncKeyState(i32::from(VK_SHIFT)) as u16 & 0x8000) != 0
+        let shift = (GetAsyncKeyState(i32::from(VK_SHIFT)) as u16 & 0x8000) != 0
             || (GetAsyncKeyState(i32::from(VK_LSHIFT)) as u16 & 0x8000) != 0
-            || (GetAsyncKeyState(i32::from(VK_RSHIFT)) as u16 & 0x8000) != 0
+            || (GetAsyncKeyState(i32::from(VK_RSHIFT)) as u16 & 0x8000) != 0;
+        if !shift {
+            return false;
+        }
+        let ctrl = (GetAsyncKeyState(i32::from(VK_CONTROL)) as u16 & 0x8000) != 0;
+        let alt = (GetAsyncKeyState(i32::from(VK_MENU)) as u16 & 0x8000) != 0;
+        !ctrl || alt
     }
 }
 
