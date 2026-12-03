@@ -41,10 +41,13 @@ struct CachedIcon {
 }
 
 /// Bounded cache of executable icons uploaded to GPUI's GPU sprite atlas.
+///
+/// Keyed by 64-bit FNV-1a content hash so restarted processes and executables sharing the same
+/// Windows default icon always reuse the exact same GPU atlas tile instead of leaking atlas pages.
 #[derive(Default)]
 pub struct IconCache {
-    entries: FxHashMap<usize, CachedIcon>,
-    order: VecDeque<usize>,
+    entries: FxHashMap<u64, CachedIcon>,
+    order: VecDeque<u64>,
 }
 
 impl IconCache {
@@ -60,7 +63,7 @@ impl IconCache {
         icon: &Arc<IconImage>,
         window: &mut Window,
     ) -> Option<Arc<RenderImage>> {
-        let key = Arc::as_ptr(icon) as usize;
+        let key = icon.content_hash();
         if let Some(cached) = self.entries.get(&key) {
             return Some(Arc::clone(&cached.render));
         }

@@ -36,6 +36,7 @@ const WAIT_REASON_SUSPENDED: u32 = 5;
 #[derive(Debug, Clone, Copy)]
 struct PrevProcessSample {
     cpu_time_100ns: u64,
+    cycle_time: u64,
     read_bytes: u64,
     write_bytes: u64,
     other_bytes: u64,
@@ -89,6 +90,9 @@ impl ProcessCollector {
         let visible_window_pids = collect_visible_window_pids();
 
         let mut processes = Vec::with_capacity(self.prev_samples.len().max(128));
+        let mut cycle_deltas: Vec<u64> = Vec::with_capacity(self.prev_samples.len().max(128));
+        let mut total_all_cycles: u128 = 0;
+        let mut idle_delta_cycles: u64 = 0;
         let mut next_samples = FxHashMap::with_capacity_and_hasher(
             self.prev_samples.len().max(128),
             Default::default(),
@@ -132,14 +136,16 @@ impl ProcessCollector {
 
             let cpu_time_100ns =
                 (spi.kernel_time.max(0) as u64).saturating_add(spi.user_time.max(0) as u64);
+            let cycle_time = spi.cycle_time;
             let read_bytes = spi.read_transfer_count.max(0) as u64;
             let write_bytes = spi.write_transfer_count.max(0) as u64;
             let other_bytes = spi.other_transfer_count.max(0) as u64;
 
-            let (cpu_percent, disk_read_bps, disk_write_bps, disk_other_bps) =
+            let (cpu_percent, delta_cycles, disk_read_bps, disk_write_bps, disk_other_bps) =
                 if elapsed_secs > 0.001 {
                     if let Some(prev) = self.prev_samples.get(&key) {
                         let delta_cpu = cpu_time_100ns.saturating_sub(prev.cpu_time_100ns);
+                        let d_cycles = cycle_time.saturating_sub(prev.cycle_time);
                         let denom = elapsed_100ns * f64::from(self.logical_cpu_count);
                         let cpu = if denom > 0.0 {
                             ((delta_cpu as f64 / denom) * 100.0).clamp(0.0, 100.0) as f32
@@ -152,18 +158,25 @@ impl ProcessCollector {
                             / elapsed_secs) as u64;
                         let other_bps = ((other_bytes.saturating_sub(prev.other_bytes)) as f64
                             / elapsed_secs) as u64;
-                        (cpu, read_bps, write_bps, other_bps)
+                        (cpu, d_cycles, read_bps, write_bps, other_bps)
                     } else {
-                        (0.0, 0, 0, 0)
+                        (0.0, 0, 0, 0, 0)
                     }
                 } else {
-                    (0.0, 0, 0, 0)
+                    (0.0, 0, 0, 0, 0)
                 };
+
+            total_all_cycles = total_all_cycles.saturating_add(u128::from(delta_cycles));
+            if pid == 0 {
+                idle_delta_cycles = idle_delta_cycles.saturating_add(delta_cycles);
+            }
+            cycle_deltas.push(delta_cycles);
 
             next_samples.insert(
                 key,
                 PrevProcessSample {
                     cpu_time_100ns,
+                    cycle_time,
                     read_bytes,
                     write_bytes,
                     other_bytes,
@@ -181,7 +194,7 @@ impl ProcessCollector {
                 ProcessStatus::Running
             };
 
-            let metadata = self.metadata_cache.get_or_enqueue(key);
+            let (metadata, username) = self.metadata_cache.get_or_enqueue_with_user(key);
             let has_visible_window = visible_window_pids.contains(&pid);
             let category = classify_process(
                 pid,
@@ -204,6 +217,7 @@ impl ProcessCollector {
                 session_id: spi.session_id,
                 name,
                 cpu_percent,
+                cpu_time_100ns,
                 memory_private_bytes,
                 memory_working_set_bytes: spi.working_set_size as u64,
                 memory_peak_working_set_bytes: spi.peak_working_set_size as u64,
@@ -220,6 +234,7 @@ impl ProcessCollector {
                 status,
                 has_visible_window,
                 category,
+                username,
                 metadata,
             });
 
@@ -233,10 +248,51 @@ impl ProcessCollector {
             offset = next_offset;
         }
 
+        // Prefer RDTSC `cycle_time` ratios (matching Windows 10/11 Task Manager & System Informer)
+        // whenever PID 0 reports idle cycles, capturing sub-15.6ms bursty processes accurately.
+        if elapsed_secs > 0.001 && total_all_cycles > 0 && idle_delta_cycles > 0 {
+            let denom = total_all_cycles as f64;
+            for (proc, &d_cycles) in processes.iter_mut().zip(cycle_deltas.iter()) {
+                proc.cpu_percent = ((d_cycles as f64 / denom) * 100.0).clamp(0.0, 100.0) as f32;
+            }
+        }
+
         self.prev_instant = Some(now);
         self.prev_samples = next_samples;
         self.metadata_cache.retain_active_keys(&active_keys);
         Ok(processes)
+    }
+}
+
+/// Reconciles per-process cycle-based CPU percentages with system-wide `% Processor Utility`
+/// so Turbo Boost / P-state frequency scaling matches Windows Task Manager and active processes
+/// sum consistently with the CPU header readout.
+pub fn reconcile_process_cpu_with_system(processes: &mut [ProcessInfo], system_cpu_percent: f32) {
+    if !system_cpu_percent.is_finite() {
+        return;
+    }
+    let sys_cpu = system_cpu_percent.clamp(0.0, 100.0);
+    let raw_active_sum: f64 = processes
+        .iter()
+        .filter(|p| p.pid != 0)
+        .map(|p| f64::from(p.cpu_percent))
+        .sum();
+
+    if raw_active_sum > 0.05 && sys_cpu > 0.05 {
+        let scale = (f64::from(sys_cpu) / raw_active_sum).clamp(0.4, 2.5);
+        for proc in processes.iter_mut() {
+            if proc.pid == 0 {
+                proc.cpu_percent = (100.0 - sys_cpu).clamp(0.0, 100.0);
+            } else {
+                proc.cpu_percent = (f64::from(proc.cpu_percent) * scale).clamp(0.0, 100.0) as f32;
+            }
+        }
+    } else {
+        for proc in processes.iter_mut() {
+            if proc.pid == 0 {
+                proc.cpu_percent = (100.0 - sys_cpu).clamp(0.0, 100.0);
+            }
+        }
     }
 }
 

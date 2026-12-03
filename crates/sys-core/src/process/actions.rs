@@ -3,23 +3,37 @@
 
 use std::ffi::c_void;
 use std::mem::size_of;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::ptr::{null, null_mut};
+use std::time::Duration;
 
 use rustc_hash::{FxHashMap, FxHashSet};
+use windows_sys::Win32::Foundation::{HWND, LPARAM};
+use windows_sys::Win32::System::Registry::{
+    HKEY_CURRENT_USER, KEY_READ, REG_EXPAND_SZ, REG_SZ, RegOpenKeyExW, RegQueryValueExW,
+};
 use windows_sys::Win32::System::Threading::{
     GetPriorityClass, GetProcessAffinityMask, OpenProcess,
     PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
     PROCESS_POWER_THROTTLING_STATE, PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
-    PROCESS_SET_INFORMATION, PROCESS_SUSPEND_RESUME, PROCESS_TERMINATE, ProcessPowerThrottling,
-    SetPriorityClass, SetProcessAffinityMask, SetProcessInformation, TerminateProcess,
+    PROCESS_SET_INFORMATION, PROCESS_SUSPEND_RESUME, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+    ProcessPowerThrottling, SetPriorityClass, SetProcessAffinityMask, SetProcessInformation,
+    TerminateProcess, WaitForSingleObject,
 };
+use windows_sys::Win32::UI::Shell::ShellExecuteW;
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOPMOST, IsWindowVisible,
+    SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos,
+};
+use windows_sys::core::BOOL;
 
 use crate::error::{Result, SysError};
 use crate::process::collector::{collect_pid_relations, is_efficiency_mode_enabled};
 use crate::process::types::{ProcessAffinity, ProcessPriority};
-use crate::win32::handle::OwnedHandle;
+use crate::win32::handle::{OwnedHandle, OwnedRegKey};
 use crate::win32::ntapi::{nt_success, ntapi};
+use crate::win32::strings::{from_wide_null, to_wide_null};
 
 /// Terminates a single process by PID (`TerminateProcess` with exit code 1).
 pub fn kill_process(pid: u32) -> Result<()> {
@@ -296,15 +310,276 @@ pub fn set_efficiency_mode(pid: u32, enabled: bool) -> Result<()> {
     Ok(())
 }
 
-/// Opens Windows Explorer with `path` selected.
+/// Returns `true` if `process_name` refers to the Windows desktop shell (`explorer.exe`).
+#[must_use]
+pub fn is_windows_explorer(process_name: &str) -> bool {
+    process_name.eq_ignore_ascii_case("explorer.exe")
+}
+
+/// Safely restarts the Windows desktop shell (`explorer.exe`) instead of leaving the user
+/// without a taskbar or desktop.
+pub fn restart_explorer(pid: u32) -> Result<()> {
+    // Open with TERMINATE | SYNCHRONIZE so we can wait briefly for clean exit before respawning.
+    // SAFETY: Standard Win32 `OpenProcess`.
+    let raw = unsafe { OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, 0, pid) };
+    let handle = OwnedHandle::new(raw)
+        .or_else(|| {
+            // SAFETY: Fallback to terminate-only handle if synchronize denied.
+            OwnedHandle::new(unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) })
+        })
+        .ok_or_else(|| SysError::last_win32(format!("OpenProcess(restart explorer, pid={pid})")))?;
+
+    // SAFETY: `handle.raw()` is a valid owned handle with `PROCESS_TERMINATE`.
+    let ok = unsafe { TerminateProcess(handle.raw(), 0) };
+    if ok == 0 {
+        return Err(SysError::last_win32(format!(
+            "TerminateProcess(explorer, pid={pid})"
+        )));
+    }
+    // Wait up to 1.5s for the old shell instance to finish tearing down.
+    // SAFETY: `WaitForSingleObject` on a valid process handle is safe (returns WAIT_FAILED if no SYNCHRONIZE).
+    unsafe {
+        WaitForSingleObject(handle.raw(), 1_500);
+    }
+    std::thread::sleep(Duration::from_millis(120));
+
+    let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+    let explorer_exe = PathBuf::from(sys_root).join("explorer.exe");
+    if explorer_exe.exists() {
+        Command::new(explorer_exe).spawn()?;
+    } else {
+        Command::new("explorer.exe").spawn()?;
+    }
+    Ok(())
+}
+
+/// Opens the user's configured default file manager (such as RustyFiles, Files, or Explorer)
+/// at `path`, selecting the target file whenever supported.
 pub fn open_file_location(path: &Path) -> Result<()> {
     if !path.exists() {
         return Err(SysError::NotFound {
             context: format!("file location '{}'", path.display()),
         });
     }
+
+    // Respect per-user custom file manager registered under `HKCU\Software\Classes\Folder\shell\open\command`
+    // (or `Directory\shell\open\command`), e.g. RustyFiles, Files, OneCommander, Directory Opus.
+    if let Some(custom_exe) = detect_custom_file_manager() {
+        let exe_lower = custom_exe
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+
+        if matches!(exe_lower.as_str(), "rustyfiles.exe" | "files.exe") {
+            let select_arg = format!("/select,{}", path.display());
+            Command::new(&custom_exe).arg(select_arg).spawn()?;
+            return Ok(());
+        }
+
+        let target_dir = if path.is_dir() {
+            path
+        } else {
+            path.parent().unwrap_or(path)
+        };
+        Command::new(&custom_exe).arg(target_dir).spawn()?;
+        return Ok(());
+    }
+
     let select_arg = format!("/select,{}", path.display());
     Command::new("explorer.exe").arg(select_arg).spawn()?;
+    Ok(())
+}
+
+fn detect_custom_file_manager() -> Option<PathBuf> {
+    for subkey in [
+        r"Software\Classes\Folder\shell\open\command",
+        r"Software\Classes\Directory\shell\open\command",
+    ] {
+        if let Some(cmd) = read_hkcu_default_command(subkey)
+            && let Some(exe) = parse_shell_command_exe(&cmd)
+        {
+            let name = exe
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            if name != "explorer.exe" && exe.exists() {
+                return Some(exe);
+            }
+        }
+    }
+    None
+}
+
+fn read_hkcu_default_command(subkey: &str) -> Option<String> {
+    let wide = to_wide_null(subkey);
+    let mut raw_key = null_mut();
+    // SAFETY: Standard read-only registry open under HKCU.
+    if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, wide.as_ptr(), 0, KEY_READ, &mut raw_key) } != 0 {
+        return None;
+    }
+    let key = OwnedRegKey::new(raw_key)?;
+    let mut reg_type = 0u32;
+    let mut buf = vec![0u16; 512];
+    let mut bytes = (buf.len() * 2) as u32;
+    // SAFETY: Null value name reads the key's `(Default)` value into `buf`.
+    let rc = unsafe {
+        RegQueryValueExW(
+            key.raw(),
+            null(),
+            null(),
+            &mut reg_type,
+            buf.as_mut_ptr().cast::<u8>(),
+            &mut bytes,
+        )
+    };
+    if rc == 0 && (reg_type == REG_SZ || reg_type == REG_EXPAND_SZ) {
+        let count = ((bytes as usize) / 2).min(buf.len());
+        let val = from_wide_null(&buf[..count]).trim().to_string();
+        if !val.is_empty() {
+            return Some(val);
+        }
+    }
+    None
+}
+
+/// Extracts the executable path from a Windows shell command template like
+/// `"C:\Path With Spaces\rustyfiles.exe" "%1"`.
+#[must_use]
+pub fn parse_shell_command_exe(command_template: &str) -> Option<PathBuf> {
+    let trimmed = command_template.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let raw_exe = if let Some(after_quote) = trimmed.strip_prefix('"') {
+        let end = after_quote.find('"')?;
+        &after_quote[..end]
+    } else {
+        trimmed.split_whitespace().next()?
+    };
+    let exe_trimmed = raw_exe.trim();
+    if exe_trimmed.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(exe_trimmed))
+    }
+}
+
+/// Splits a user-entered "Run new task" command line into `(program, optional_arguments)`.
+#[must_use]
+pub fn split_command_line(input: &str) -> Option<(String, String)> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(after_quote) = trimmed.strip_prefix('"') {
+        if let Some(end_quote) = after_quote.find('"') {
+            let prog = after_quote[..end_quote].trim().to_string();
+            let args = after_quote[end_quote + 1..].trim().to_string();
+            if prog.is_empty() {
+                None
+            } else {
+                Some((prog, args))
+            }
+        } else {
+            Some((after_quote.trim().to_string(), String::new()))
+        }
+    } else if let Some((prog, args)) = trimmed.split_once(char::is_whitespace) {
+        Some((prog.trim().to_string(), args.trim().to_string()))
+    } else {
+        Some((trimmed.to_string(), String::new()))
+    }
+}
+
+/// Launches a program, folder, URL, or command via Win32 `ShellExecuteW` (matching Windows
+/// Task Manager's "Run new task" dialog, with optional UAC elevation via `"runas"`).
+pub fn run_new_task(command_line: &str, elevated: bool) -> Result<()> {
+    let Some((program, args)) = split_command_line(command_line) else {
+        return Err(SysError::InvalidInput(
+            "Enter a program, folder, or command to run".to_string(),
+        ));
+    };
+
+    let verb = to_wide_null(if elevated { "runas" } else { "open" });
+    let file = to_wide_null(&program);
+    let params = (!args.is_empty()).then(|| to_wide_null(&args));
+    let params_ptr = params.as_ref().map_or(null(), |v| v.as_ptr());
+
+    // SAFETY: All wide string pointers are valid NUL-terminated UTF-16 slices.
+    let res = unsafe {
+        ShellExecuteW(
+            null_mut(),
+            verb.as_ptr(),
+            file.as_ptr(),
+            params_ptr,
+            null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    let code = res as isize;
+    if code <= 32 {
+        return Err(SysError::Win32 {
+            code: code.max(0) as u32,
+            context: format!("ShellExecuteW('{program}')"),
+        });
+    }
+    Ok(())
+}
+
+/// Sets or clears `WS_EX_TOPMOST` (`HWND_TOPMOST` / `HWND_NOTOPMOST`) on all visible top-level
+/// windows owned by the current process.
+pub fn set_current_process_windows_topmost(topmost: bool) -> Result<()> {
+    struct EnumCtx {
+        target_pid: u32,
+        hwnds: Vec<HWND>,
+    }
+
+    unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        // SAFETY: `lparam` points to `EnumCtx` alive for the duration of `EnumWindows`.
+        let ctx = unsafe { &mut *(lparam as *mut EnumCtx) };
+        let mut pid = 0u32;
+        // SAFETY: `hwnd` is supplied by Windows `EnumWindows`.
+        unsafe {
+            GetWindowThreadProcessId(hwnd, &mut pid);
+        }
+        if pid == ctx.target_pid && unsafe { IsWindowVisible(hwnd) } != 0 {
+            ctx.hwnds.push(hwnd);
+        }
+        1
+    }
+
+    let mut ctx = EnumCtx {
+        target_pid: std::process::id(),
+        hwnds: Vec::new(),
+    };
+    // SAFETY: Callback mutates `ctx` synchronously on this thread.
+    unsafe {
+        EnumWindows(Some(enum_cb), (&mut ctx as *mut EnumCtx) as LPARAM);
+    }
+
+    let insert_after = if topmost {
+        HWND_TOPMOST
+    } else {
+        HWND_NOTOPMOST
+    };
+    for hwnd in ctx.hwnds {
+        // SAFETY: `hwnd` belongs to our own process and is a valid top-level window.
+        let ok = unsafe {
+            SetWindowPos(
+                hwnd,
+                insert_after,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            )
+        };
+        if ok == 0 {
+            return Err(SysError::last_win32("SetWindowPos(TOPMOST)"));
+        }
+    }
     Ok(())
 }
 
@@ -355,6 +630,44 @@ mod tests {
         assert!(kill_process(4).unwrap_err().is_access_denied());
         assert!(suspend_process(4).unwrap_err().is_access_denied());
         assert!(set_affinity(std::process::id(), 0).is_err());
+    }
+
+    #[test]
+    fn parses_shell_commands_and_detects_explorer() {
+        assert!(is_windows_explorer("explorer.exe"));
+        assert!(is_windows_explorer("EXPLORER.EXE"));
+        assert!(!is_windows_explorer("notepad.exe"));
+
+        assert_eq!(
+            parse_shell_command_exe(
+                r#""C:\Users\zakur\AppData\Local\rustyfiles\current\rustyfiles.exe" "%1""#
+            ),
+            Some(PathBuf::from(
+                r"C:\Users\zakur\AppData\Local\rustyfiles\current\rustyfiles.exe"
+            ))
+        );
+        assert_eq!(
+            parse_shell_command_exe(r"C:\Windows\Explorer.exe %1"),
+            Some(PathBuf::from(r"C:\Windows\Explorer.exe"))
+        );
+        assert_eq!(parse_shell_command_exe("   "), None);
+
+        assert_eq!(
+            split_command_line(r#""C:\Program Files\App\tool.exe" --flag 1"#),
+            Some((
+                r"C:\Program Files\App\tool.exe".to_string(),
+                "--flag 1".to_string()
+            ))
+        );
+        assert_eq!(
+            split_command_line("cmd /k dir"),
+            Some(("cmd".to_string(), "/k dir".to_string()))
+        );
+        assert_eq!(
+            split_command_line("notepad"),
+            Some(("notepad".to_string(), String::new()))
+        );
+        assert_eq!(split_command_line("  "), None);
     }
 
     #[test]

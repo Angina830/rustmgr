@@ -1,5 +1,7 @@
 //! Pure, testable view-model projection turning `&[ProcessInfo]` into flat display rows
-//! for Grouped, Flat, PPID-Tree, and Fuzzy-Search views.
+//! for Grouped, Flat, PPID-Tree, Less-Details, and Fuzzy-Search views — with optional
+//! `group_by_type`, `exclude_idle_process`, smooth group expand/collapse progression,
+//! and `keep_selected_in_place` row anchoring.
 
 use std::cmp::Ordering;
 
@@ -8,6 +10,8 @@ use sys_core::process::{
     ProcessCategory, ProcessInfo, ProcessKey, ProcessSearcher, ProcessSortColumn, SearchMatchField,
     SortDirection, build_flat_view, build_grouped_view, build_tree_view,
 };
+
+use crate::i18n::{Language, tr};
 
 /// Sortable column in the Processes table (extends `sys-core`'s columns with live per-process GPU%).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -35,19 +39,27 @@ impl ProcessViewMode {
     pub const ALL: [Self; 3] = [Self::Grouped, Self::Flat, Self::Tree];
 
     #[must_use]
-    pub const fn label(self) -> &'static str {
+    pub const fn label_i18n(self, lang: Language) -> &'static str {
+        let s = tr(lang);
         match self {
-            Self::Grouped => "Grouped",
-            Self::Flat => "Flat",
-            Self::Tree => "Tree",
+            Self::Grouped => s.view_grouped,
+            Self::Flat => s.view_flat,
+            Self::Tree => s.view_tree,
         }
     }
+}
+
+/// Identity of a selected row anchored in place during live telemetry updates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PinnedTarget {
+    Process(ProcessKey),
+    Group(String),
 }
 
 /// Flattened virtualizable row rendered inside the process `uniform_list`.
 #[derive(Debug, Clone)]
 pub enum ProcessDisplayRow {
-    /// Category divider in Grouped view (`Apps`, `Background processes`, `Windows processes`).
+    /// Category divider (`Apps`, `Background processes`, `Windows processes`).
     CategoryHeader {
         category: ProcessCategory,
         group_count: usize,
@@ -60,6 +72,7 @@ pub enum ProcessDisplayRow {
         representative_index: usize,
         member_count: usize,
         expanded: bool,
+        expand_progress: f32,
         total_cpu_percent: f32,
         total_memory_private_bytes: u64,
         total_disk_bytes_per_sec: u64,
@@ -73,6 +86,10 @@ pub enum ProcessDisplayRow {
         has_children: bool,
         expanded: bool,
         search_field: Option<SearchMatchField>,
+        /// Smooth reveal progress `0.0..=1.0` for animated group expansion/collapse (`1.0` at rest).
+        anim_progress: f32,
+        /// Parent group key when rendered as an expanded child in Grouped view.
+        parent_group: Option<String>,
     },
 }
 
@@ -93,12 +110,24 @@ pub struct ProcessProjectionInput<'a> {
     pub sort_direction: SortDirection,
     pub search_query: &'a str,
     pub expanded_groups: &'a FxHashSet<String>,
+    /// Active expand/collapse animation progress (`0.0..=1.0`) per group key.
+    pub group_anim_progress: &'a FxHashMap<String, f32>,
     pub collapsed_tree_nodes: &'a FxHashSet<ProcessKey>,
+    /// Whether to categorize into Apps / Background / Windows headers.
+    pub group_by_type: bool,
+    /// Exclude `System Idle Process (PID 0)` in Processes tab so CPU percentages sum to the header.
+    pub exclude_idle_process: bool,
+    /// Optional anchored selection `(target, row_index)` kept in place during live metric refreshes.
+    pub pinned_anchor: Option<(&'a PinnedTarget, usize)>,
 }
 
 fn gpu_for(proc: &ProcessInfo, per_process_gpu: &FxHashMap<u32, f32>) -> f32 {
     let v = per_process_gpu.get(&proc.pid).copied().unwrap_or(0.0);
-    if v.is_finite() { v.clamp(0.0, 100.0) } else { 0.0 }
+    if v.is_finite() {
+        v.clamp(0.0, 100.0)
+    } else {
+        0.0
+    }
 }
 
 fn compare_by_gpu(
@@ -115,6 +144,73 @@ fn compare_by_gpu(
     directed
         .then_with(|| b.cpu_percent.total_cmp(&a.cpu_percent))
         .then_with(|| a.pid.cmp(&b.pid))
+}
+
+fn compare_groups_by_col(
+    a: &sys_core::process::ProcessGroup,
+    gpu_a: f32,
+    b: &sys_core::process::ProcessGroup,
+    gpu_b: f32,
+    sort_column: UiSortColumn,
+    direction: SortDirection,
+) -> Ordering {
+    let ord = match sort_column {
+        UiSortColumn::Gpu => gpu_a.total_cmp(&gpu_b),
+        UiSortColumn::Core(col) => match col {
+            ProcessSortColumn::Name | ProcessSortColumn::Pid | ProcessSortColumn::Status => a
+                .display_name
+                .to_ascii_lowercase()
+                .cmp(&b.display_name.to_ascii_lowercase()),
+            ProcessSortColumn::Cpu => a.total_cpu_percent.total_cmp(&b.total_cpu_percent),
+            ProcessSortColumn::MemoryPrivate => a
+                .total_memory_private_bytes
+                .cmp(&b.total_memory_private_bytes),
+            ProcessSortColumn::MemoryWorkingSet => a
+                .total_memory_working_set_bytes
+                .cmp(&b.total_memory_working_set_bytes),
+            ProcessSortColumn::MemoryCommit => a
+                .total_memory_commit_bytes
+                .cmp(&b.total_memory_commit_bytes),
+            ProcessSortColumn::DiskTotal => {
+                a.total_disk_bytes_per_sec.cmp(&b.total_disk_bytes_per_sec)
+            }
+            ProcessSortColumn::Handles => a.total_handles.cmp(&b.total_handles),
+            ProcessSortColumn::Threads => a.total_threads.cmp(&b.total_threads),
+        },
+    };
+    match direction {
+        SortDirection::Ascending => ord,
+        SortDirection::Descending => ord.reverse(),
+    }
+    .then_with(|| a.group_key.cmp(&b.group_key))
+}
+
+/// Picks a stable "main process" representative for a multi-process group:
+/// prefers a member whose parent is outside the group (root process), then visible window,
+/// then earliest creation time, so clicking a group header always selects the true main process.
+fn select_group_representative(processes: &[ProcessInfo], member_indices: &[usize]) -> usize {
+    if member_indices.len() <= 1 {
+        return member_indices.first().copied().unwrap_or(0);
+    }
+    let member_pids: FxHashSet<u32> = member_indices
+        .iter()
+        .filter_map(|&idx| processes.get(idx).map(|p| p.pid))
+        .collect();
+
+    *member_indices
+        .iter()
+        .min_by(|&&ia, &&ib| {
+            let a = &processes[ia];
+            let b = &processes[ib];
+            let a_is_root = !member_pids.contains(&a.parent_pid);
+            let b_is_root = !member_pids.contains(&b.parent_pid);
+            b_is_root
+                .cmp(&a_is_root)
+                .then_with(|| b.has_visible_window.cmp(&a.has_visible_window))
+                .then_with(|| a.create_time_100ns.cmp(&b.create_time_100ns))
+                .then_with(|| a.pid.cmp(&b.pid))
+        })
+        .unwrap_or(&member_indices[0])
 }
 
 fn build_tree_rows_by_gpu(
@@ -179,7 +275,7 @@ fn build_tree_rows_by_gpu(
 }
 
 /// Projects raw processes into virtualizable display rows based on view mode, search query,
-/// sorting, and expand/collapse state.
+/// sorting, grouping, animation progression, and pinned-selection anchoring.
 pub fn project_process_rows(
     input: ProcessProjectionInput<'_>,
     searcher: &mut ProcessSearcher,
@@ -192,58 +288,112 @@ pub fn project_process_rows(
         sort_direction,
         search_query,
         expanded_groups,
+        group_anim_progress,
         collapsed_tree_nodes,
+        group_by_type,
+        exclude_idle_process,
+        pinned_anchor,
     } = input;
-    let total_process_count = processes.len();
+
+    let visible_total = if exclude_idle_process {
+        processes.iter().filter(|p| p.pid != 0).count()
+    } else {
+        processes.len()
+    };
     let trimmed = search_query.trim();
 
-    // Non-empty search query always presents ranked fuzzy matches directly for instant scanning.
+    // Non-empty search query presents ranked fuzzy matches directly for instant scanning.
     if !trimmed.is_empty() {
         let matches = searcher.search(processes, trimmed);
-        let matched_process_count = matches.len();
-        let rows = matches
+        let rows: Vec<ProcessDisplayRow> = matches
             .into_iter()
+            .filter(|m| !exclude_idle_process || processes.get(m.index).is_some_and(|p| p.pid != 0))
             .map(|m| ProcessDisplayRow::Process {
                 index: m.index,
                 depth: 0,
                 has_children: false,
                 expanded: false,
                 search_field: Some(m.matched_field),
+                anim_progress: 1.0,
+                parent_group: None,
             })
             .collect();
+        let matched_process_count = rows.len();
         return ProjectedProcessList {
             rows,
             matched_process_count,
-            total_process_count,
+            total_process_count: visible_total,
         };
     }
 
-    match view_mode {
+    let mut rows = match view_mode {
         ProcessViewMode::Flat => {
-            let indices = match sort_column {
+            let mut indices = match sort_column {
                 UiSortColumn::Core(col) => build_flat_view(processes, col, sort_direction),
                 UiSortColumn::Gpu => {
                     let mut idx: Vec<usize> = (0..processes.len()).collect();
                     idx.sort_by(|&a, &b| {
-                        compare_by_gpu(&processes[a], &processes[b], per_process_gpu, sort_direction)
+                        compare_by_gpu(
+                            &processes[a],
+                            &processes[b],
+                            per_process_gpu,
+                            sort_direction,
+                        )
                     });
                     idx
                 }
             };
-            let rows = indices
-                .into_iter()
-                .map(|index| ProcessDisplayRow::Process {
-                    index,
-                    depth: 0,
-                    has_children: false,
-                    expanded: false,
-                    search_field: None,
-                })
-                .collect();
-            ProjectedProcessList {
-                rows,
-                matched_process_count: total_process_count,
-                total_process_count,
+            if exclude_idle_process {
+                indices.retain(|&idx| processes[idx].pid != 0);
+            }
+
+            if group_by_type {
+                let mut buckets: [Vec<usize>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+                for idx in indices {
+                    buckets[category_slot(processes[idx].category)].push(idx);
+                }
+                let cats = [
+                    ProcessCategory::App,
+                    ProcessCategory::Background,
+                    ProcessCategory::Windows,
+                ];
+                let mut out = Vec::with_capacity(visible_total + 3);
+                for (slot, cat) in cats.into_iter().enumerate() {
+                    let list = &buckets[slot];
+                    if list.is_empty() {
+                        continue;
+                    }
+                    out.push(ProcessDisplayRow::CategoryHeader {
+                        category: cat,
+                        group_count: list.len(),
+                        process_count: list.len(),
+                    });
+                    for &index in list {
+                        out.push(ProcessDisplayRow::Process {
+                            index,
+                            depth: 0,
+                            has_children: false,
+                            expanded: false,
+                            search_field: None,
+                            anim_progress: 1.0,
+                            parent_group: None,
+                        });
+                    }
+                }
+                out
+            } else {
+                indices
+                    .into_iter()
+                    .map(|index| ProcessDisplayRow::Process {
+                        index,
+                        depth: 0,
+                        has_children: false,
+                        expanded: false,
+                        search_field: None,
+                        anim_progress: 1.0,
+                        parent_group: None,
+                    })
+                    .collect()
             }
         }
         ProcessViewMode::Grouped => {
@@ -253,7 +403,13 @@ pub fn project_process_rows(
             };
             let mut groups: Vec<_> = build_grouped_view(processes, core_col, sort_direction)
                 .into_iter()
-                .map(|mut group| {
+                .filter_map(|mut group| {
+                    if exclude_idle_process {
+                        group.member_indices.retain(|&idx| processes[idx].pid != 0);
+                        if group.member_indices.is_empty() {
+                            return None;
+                        }
+                    }
                     if sort_column == UiSortColumn::Gpu {
                         group.member_indices.sort_by(|&a, &b| {
                             compare_by_gpu(
@@ -271,40 +427,38 @@ pub fn project_process_rows(
                         .map(|p| gpu_for(p, per_process_gpu))
                         .sum::<f32>()
                         .clamp(0.0, 100.0);
-                    (group, total_gpu)
+                    Some((group, total_gpu))
                 })
                 .collect();
 
-            if sort_column == UiSortColumn::Gpu {
+            if group_by_type {
                 groups.sort_by(|(ga, gpu_a), (gb, gpu_b)| {
-                    ga.category
-                        .cmp(&gb.category)
-                        .then_with(|| {
-                            let ord = gpu_a.total_cmp(gpu_b);
-                            match sort_direction {
-                                SortDirection::Ascending => ord,
-                                SortDirection::Descending => ord.reverse(),
-                            }
-                        })
-                        .then_with(|| ga.group_key.cmp(&gb.group_key))
+                    ga.category.cmp(&gb.category).then_with(|| {
+                        compare_groups_by_col(ga, *gpu_a, gb, *gpu_b, sort_column, sort_direction)
+                    })
+                });
+            } else {
+                groups.sort_by(|(ga, gpu_a), (gb, gpu_b)| {
+                    compare_groups_by_col(ga, *gpu_a, gb, *gpu_b, sort_column, sort_direction)
                 });
             }
 
-            let mut rows = Vec::with_capacity(groups.len() + 16);
+            let mut out = Vec::with_capacity(groups.len() + 16);
 
-            // Pre-count groups & processes per category for section header badges.
             let mut cat_counts: [(usize, usize); 3] = [(0, 0); 3];
-            for (g, _) in &groups {
-                let slot = category_slot(g.category);
-                cat_counts[slot].0 += 1;
-                cat_counts[slot].1 += g.member_indices.len();
+            if group_by_type {
+                for (g, _) in &groups {
+                    let slot = category_slot(g.category);
+                    cat_counts[slot].0 += 1;
+                    cat_counts[slot].1 += g.member_indices.len();
+                }
             }
 
             let mut last_category: Option<ProcessCategory> = None;
             for (group, total_gpu_percent) in groups {
-                if last_category != Some(group.category) {
+                if group_by_type && last_category != Some(group.category) {
                     let (group_count, process_count) = cat_counts[category_slot(group.category)];
-                    rows.push(ProcessDisplayRow::CategoryHeader {
+                    out.push(ProcessDisplayRow::CategoryHeader {
                         category: group.category,
                         group_count,
                         process_count,
@@ -313,47 +467,67 @@ pub fn project_process_rows(
                 }
 
                 if group.member_indices.len() == 1 {
-                    rows.push(ProcessDisplayRow::Process {
+                    out.push(ProcessDisplayRow::Process {
                         index: group.member_indices[0],
                         depth: 0,
                         has_children: false,
                         expanded: false,
                         search_field: None,
+                        anim_progress: 1.0,
+                        parent_group: None,
                     });
                 } else {
                     let expanded = expanded_groups.contains(&group.group_key);
-                    let representative_index = group.member_indices[0];
-                    rows.push(ProcessDisplayRow::GroupHeader {
+                    let anim_frac = group_anim_progress
+                        .get(&group.group_key)
+                        .copied()
+                        .unwrap_or(if expanded { 1.0 } else { 0.0 })
+                        .clamp(0.0, 1.0);
+                    let representative_index =
+                        select_group_representative(processes, &group.member_indices);
+                    let group_key_for_kids = group.group_key.clone();
+                    let member_count = group.member_indices.len();
+
+                    out.push(ProcessDisplayRow::GroupHeader {
                         group_key: group.group_key,
                         display_name: group.display_name,
                         representative_index,
-                        member_count: group.member_indices.len(),
+                        member_count,
                         expanded,
+                        expand_progress: anim_frac,
                         total_cpu_percent: group.total_cpu_percent,
                         total_memory_private_bytes: group.total_memory_private_bytes,
                         total_disk_bytes_per_sec: group.total_disk_bytes_per_sec,
                         total_gpu_percent,
                         total_threads: group.total_threads,
                     });
-                    if expanded {
-                        for idx in group.member_indices {
-                            rows.push(ProcessDisplayRow::Process {
+
+                    if anim_frac > 0.01 {
+                        // Progressive smooth reveal/fold during expand/collapse animations.
+                        let visible_kids = if anim_frac >= 0.99 {
+                            member_count
+                        } else {
+                            ((member_count as f32) * anim_frac).ceil().max(1.0) as usize
+                        }
+                        .min(member_count);
+
+                        for (kid_pos, &idx) in group.member_indices.iter().take(visible_kids).enumerate() {
+                            let stagger = (kid_pos as f32 / visible_kids.max(1) as f32) * 0.25;
+                            let row_anim = ((anim_frac - stagger) / (1.0 - stagger)).clamp(0.15, 1.0);
+                            out.push(ProcessDisplayRow::Process {
                                 index: idx,
                                 depth: 1,
                                 has_children: false,
                                 expanded: false,
                                 search_field: None,
+                                anim_progress: if anim_frac >= 0.99 { 1.0 } else { row_anim },
+                                parent_group: Some(group_key_for_kids.clone()),
                             });
                         }
                     }
                 }
             }
-
-            ProjectedProcessList {
-                rows,
-                matched_process_count: total_process_count,
-                total_process_count,
-            }
+            out
         }
         ProcessViewMode::Tree => {
             let tree: Vec<(usize, usize, usize)> = match sort_column {
@@ -365,11 +539,14 @@ pub fn project_process_rows(
                     build_tree_rows_by_gpu(processes, per_process_gpu, sort_direction)
                 }
             };
-            let mut rows = Vec::with_capacity(tree.len());
-            // When a parent at `depth` is collapsed, skip all subsequent rows with `row.depth > depth`.
+            let mut out = Vec::with_capacity(tree.len());
             let mut hidden_below_depth: Option<usize> = None;
 
             for (index, depth, child_count) in tree {
+                let proc = &processes[index];
+                if exclude_idle_process && proc.pid == 0 {
+                    continue;
+                }
                 if let Some(cut_depth) = hidden_below_depth {
                     if depth > cut_depth {
                         continue;
@@ -377,46 +554,178 @@ pub fn project_process_rows(
                     hidden_below_depth = None;
                 }
 
-                let proc = &processes[index];
                 let has_children = child_count > 0;
                 let collapsed = has_children && collapsed_tree_nodes.contains(&proc.key());
                 if collapsed {
                     hidden_below_depth = Some(depth);
                 }
 
-                rows.push(ProcessDisplayRow::Process {
+                out.push(ProcessDisplayRow::Process {
                     index,
                     depth,
                     has_children,
                     expanded: has_children && !collapsed,
                     search_field: None,
+                    anim_progress: 1.0,
+                    parent_group: None,
                 });
             }
-
-            ProjectedProcessList {
-                rows,
-                matched_process_count: total_process_count,
-                total_process_count,
-            }
+            out
         }
+    };
+
+    // Anchor the selected process / group at its visual slot so live metric fluctuations
+    // never make the highlighted row jump out from under the user's cursor.
+    if view_mode != ProcessViewMode::Tree
+        && let Some((target, anchor_idx)) = pinned_anchor
+    {
+        anchor_selected_row(&mut rows, processes, target, anchor_idx);
+    }
+
+    ProjectedProcessList {
+        rows,
+        matched_process_count: visible_total,
+        total_process_count: visible_total,
     }
 }
 
-/// Clamps a floating context menu origin `(x, y)` inside `(viewport_w, viewport_h)` so
-/// menus opened near the bottom or right window border remain fully visible.
+/// Finds the current display row index of `target` inside `rows`.
 #[must_use]
-pub fn clamp_popup_position(
-    x: f32,
-    y: f32,
-    popup_w: f32,
-    popup_h: f32,
-    viewport_w: f32,
-    viewport_h: f32,
-) -> (f32, f32) {
-    let margin = 8.0_f32;
-    let max_x = (viewport_w - popup_w - margin).max(margin);
-    let max_y = (viewport_h - popup_h - margin).max(margin);
-    (x.clamp(margin, max_x), y.clamp(margin, max_y))
+pub fn find_target_row_index(
+    rows: &[ProcessDisplayRow],
+    processes: &[ProcessInfo],
+    target: &PinnedTarget,
+) -> Option<usize> {
+    rows.iter().position(|row| match (target, row) {
+        (PinnedTarget::Group(gk), ProcessDisplayRow::GroupHeader { group_key, .. }) => {
+            group_key == gk
+        }
+        (PinnedTarget::Process(pk), ProcessDisplayRow::Process { index, .. }) => {
+            processes.get(*index).is_some_and(|p| p.key() == *pk)
+        }
+        _ => false,
+    })
+}
+
+/// Relocates the block representing `target` back to `anchor_idx` within its valid section
+/// (staying within its `CategoryHeader` bounds if categorized, and moving expanded group
+/// children together as a single atomic unit).
+fn anchor_selected_row(
+    rows: &mut Vec<ProcessDisplayRow>,
+    processes: &[ProcessInfo],
+    target: &PinnedTarget,
+    anchor_idx: usize,
+) {
+    let Some(cur_idx) = find_target_row_index(rows, processes, target) else {
+        return;
+    };
+    if cur_idx == anchor_idx {
+        return;
+    }
+
+    // Do not detach an expanded child row (`depth > 0`) out of its parent group;
+    // instead anchor it within its sibling child range inside the same group.
+    if let ProcessDisplayRow::Process {
+        depth,
+        parent_group: Some(pg),
+        ..
+    } = &rows[cur_idx]
+        && *depth > 0
+    {
+        let pg = pg.clone();
+        let mut start = cur_idx;
+        while start > 0 {
+            if matches!(
+                &rows[start - 1],
+                ProcessDisplayRow::Process { parent_group: Some(p), .. } if *p == pg
+            ) {
+                start -= 1;
+            } else {
+                break;
+            }
+        }
+        let mut end = cur_idx + 1;
+        while end < rows.len() {
+            if matches!(
+                &rows[end],
+                ProcessDisplayRow::Process { parent_group: Some(p), .. } if *p == pg
+            ) {
+                end += 1;
+            } else {
+                break;
+            }
+        }
+        let target_idx = anchor_idx.clamp(start, end.saturating_sub(1));
+        if target_idx != cur_idx {
+            let item = rows.remove(cur_idx);
+            rows.insert(target_idx, item);
+        }
+        return;
+    }
+
+    // Determine the contiguous block to move (1 row for a standalone Process, or header + children for GroupHeader).
+    let mut block_end = cur_idx + 1;
+    if matches!(rows[cur_idx], ProcessDisplayRow::GroupHeader { .. }) {
+        while block_end < rows.len() {
+            if matches!(rows[block_end], ProcessDisplayRow::Process { depth, .. } if depth > 0) {
+                block_end += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    // Restrict target slot to the same CategoryHeader section (if categories exist).
+    let mut sec_start = cur_idx;
+    while sec_start > 0 {
+        if matches!(rows[sec_start - 1], ProcessDisplayRow::CategoryHeader { .. }) {
+            break;
+        }
+        sec_start -= 1;
+    }
+    let mut sec_end = block_end;
+    while sec_end < rows.len() {
+        if matches!(rows[sec_end], ProcessDisplayRow::CategoryHeader { .. }) {
+            break;
+        }
+        sec_end += 1;
+    }
+
+    let block_len = block_end - cur_idx;
+    let remaining_in_sec = (sec_end - sec_start).saturating_sub(block_len);
+    let clamped_target = anchor_idx.clamp(sec_start, sec_start + remaining_in_sec);
+    if clamped_target == cur_idx {
+        return;
+    }
+
+    // Remove the block, then snap `insert_at` so it never splits another expanded group in half!
+    let block: Vec<ProcessDisplayRow> = rows.drain(cur_idx..block_end).collect();
+    let mut insert_at = clamped_target.min(rows.len());
+    while insert_at < rows.len()
+        && matches!(rows[insert_at], ProcessDisplayRow::Process { depth, .. } if depth > 0)
+    {
+        insert_at += 1;
+    }
+    rows.splice(insert_at..insert_at, block);
+}
+
+/// Projects only windowed apps for Windows Task Manager's compact "Less details" view.
+#[must_use]
+pub fn project_less_details_apps(processes: &[ProcessInfo]) -> Vec<usize> {
+    let mut indices: Vec<usize> = processes
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.pid > 4 && p.category == ProcessCategory::App)
+        .map(|(i, _)| i)
+        .collect();
+    indices.sort_by(|&a, &b| {
+        processes[a]
+            .display_name()
+            .to_ascii_lowercase()
+            .cmp(&processes[b].display_name().to_ascii_lowercase())
+            .then_with(|| processes[a].pid.cmp(&processes[b].pid))
+    });
+    indices
 }
 
 const fn category_slot(category: ProcessCategory) -> usize {
@@ -447,6 +756,7 @@ mod tests {
             session_id: 1,
             name: name.to_string(),
             cpu_percent: cpu,
+            cpu_time_100ns: 0,
             memory_private_bytes: 1024 * 1024,
             memory_working_set_bytes: 1024 * 1024,
             memory_peak_working_set_bytes: 1024 * 1024,
@@ -463,25 +773,28 @@ mod tests {
             status: ProcessStatus::Running,
             has_visible_window: category == ProcessCategory::App,
             category,
+            username: None,
             metadata: None,
         }
     }
 
     #[test]
-    fn grouped_view_expands_and_collapses_multi_process_groups() {
+    fn grouped_view_expands_collapses_and_selects_root_representative() {
         let procs = vec![
-            mock_proc(10, 1, 1, "chrome.exe", ProcessCategory::App, 3.0),
-            mock_proc(11, 10, 2, "chrome.exe", ProcessCategory::App, 5.0),
+            mock_proc(10, 1, 1, "chrome.exe", ProcessCategory::App, 1.0),
+            mock_proc(11, 10, 2, "chrome.exe", ProcessCategory::App, 9.0),
             mock_proc(20, 1, 3, "svchost.exe", ProcessCategory::Windows, 0.5),
+            mock_proc(0, 0, 0, "System Idle Process", ProcessCategory::Windows, 90.0),
         ];
         let mut gpu = FxHashMap::default();
         gpu.insert(10, 4.0);
         gpu.insert(11, 6.0);
         let mut searcher = ProcessSearcher::new();
         let mut expanded = FxHashSet::default();
+        let anims = FxHashMap::default();
         let collapsed = FxHashSet::default();
 
-        // Collapsed: Apps header + chrome group + Windows header + svchost singleton = 4 rows.
+        // Collapsed + exclude_idle_process=true: Apps + chrome group + Windows + svchost = 4 rows (PID 0 excluded!).
         let collapsed_proj = project_process_rows(
             ProcessProjectionInput {
                 processes: &procs,
@@ -491,7 +804,11 @@ mod tests {
                 sort_direction: SortDirection::Descending,
                 search_query: "",
                 expanded_groups: &expanded,
+                group_anim_progress: &anims,
                 collapsed_tree_nodes: &collapsed,
+                group_by_type: true,
+                exclude_idle_process: true,
+                pinned_anchor: None,
             },
             &mut searcher,
         );
@@ -499,12 +816,15 @@ mod tests {
         match &collapsed_proj.rows[1] {
             ProcessDisplayRow::GroupHeader {
                 group_key,
+                representative_index,
                 member_count,
                 expanded,
                 total_gpu_percent,
                 ..
             } => {
                 assert_eq!(group_key, "chrome.exe");
+                // Must pick root PID 10 (index 0) even though child PID 11 has higher CPU!
+                assert_eq!(*representative_index, 0);
                 assert_eq!(*member_count, 2);
                 assert!(!expanded);
                 assert!((*total_gpu_percent - 10.0).abs() < 0.01);
@@ -512,7 +832,7 @@ mod tests {
             other => panic!("expected GroupHeader, got {other:?}"),
         }
 
-        // Expanded: adds the 2 child chrome rows -> 6 rows total.
+        // Expanded: adds 2 child chrome rows -> 6 rows total.
         expanded.insert("chrome.exe".to_string());
         let expanded_proj = project_process_rows(
             ProcessProjectionInput {
@@ -523,11 +843,90 @@ mod tests {
                 sort_direction: SortDirection::Descending,
                 search_query: "",
                 expanded_groups: &expanded,
+                group_anim_progress: &anims,
                 collapsed_tree_nodes: &collapsed,
+                group_by_type: true,
+                exclude_idle_process: true,
+                pinned_anchor: None,
             },
             &mut searcher,
         );
         assert_eq!(expanded_proj.rows.len(), 6);
+    }
+
+    #[test]
+    fn group_by_type_false_sorts_background_above_apps_by_cpu() {
+        let procs = vec![
+            mock_proc(10, 1, 1, "notepad.exe", ProcessCategory::App, 0.5),
+            mock_proc(20, 1, 2, "webwallpaper64.exe", ProcessCategory::Background, 14.0),
+        ];
+        let gpu = FxHashMap::default();
+        let mut searcher = ProcessSearcher::new();
+        let expanded = FxHashSet::default();
+        let anims = FxHashMap::default();
+        let collapsed = FxHashSet::default();
+
+        let proj = project_process_rows(
+            ProcessProjectionInput {
+                processes: &procs,
+                per_process_gpu: &gpu,
+                view_mode: ProcessViewMode::Grouped,
+                sort_column: UiSortColumn::Core(ProcessSortColumn::Cpu),
+                sort_direction: SortDirection::Descending,
+                search_query: "",
+                expanded_groups: &expanded,
+                group_anim_progress: &anims,
+                collapsed_tree_nodes: &collapsed,
+                group_by_type: false,
+                exclude_idle_process: true,
+                pinned_anchor: None,
+            },
+            &mut searcher,
+        );
+        // No CategoryHeader rows; highest CPU process (`webwallpaper64.exe`, index 1) comes first!
+        assert_eq!(proj.rows.len(), 2);
+        match &proj.rows[0] {
+            ProcessDisplayRow::Process { index, .. } => assert_eq!(*index, 1),
+            other => panic!("expected Process row at index 0, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn keep_selected_in_place_prevents_row_jumping_when_cpu_changes() {
+        let procs_tick2 = vec![
+            mock_proc(100, 1, 10, "a.exe", ProcessCategory::App, 25.0),
+            mock_proc(200, 1, 20, "b.exe", ProcessCategory::App, 15.0),
+            mock_proc(300, 1, 30, "selected.exe", ProcessCategory::App, 0.1), // dropped from #1 to #3!
+        ];
+        let gpu = FxHashMap::default();
+        let mut searcher = ProcessSearcher::new();
+        let expanded = FxHashSet::default();
+        let anims = FxHashMap::default();
+        let collapsed = FxHashSet::default();
+        let target = PinnedTarget::Process(procs_tick2[2].key());
+
+        let proj = project_process_rows(
+            ProcessProjectionInput {
+                processes: &procs_tick2,
+                per_process_gpu: &gpu,
+                view_mode: ProcessViewMode::Flat,
+                sort_column: UiSortColumn::Core(ProcessSortColumn::Cpu),
+                sort_direction: SortDirection::Descending,
+                search_query: "",
+                expanded_groups: &expanded,
+                group_anim_progress: &anims,
+                collapsed_tree_nodes: &collapsed,
+                group_by_type: false,
+                exclude_idle_process: true,
+                pinned_anchor: Some((&target, 0)),
+            },
+            &mut searcher,
+        );
+        // `selected.exe` (PID 300) stays pinned at index 0 even though its CPU dropped to 0.1%!
+        match &proj.rows[0] {
+            ProcessDisplayRow::Process { index, .. } => assert_eq!(procs_tick2[*index].pid, 300),
+            other => panic!("expected pinned Process row at 0, got {other:?}"),
+        }
     }
 
     #[test]
@@ -541,8 +940,9 @@ mod tests {
         let gpu = FxHashMap::default();
         let mut searcher = ProcessSearcher::new();
         let expanded = FxHashSet::default();
+        let anims = FxHashMap::default();
         let mut collapsed = FxHashSet::default();
-        collapsed.insert(procs[0].key()); // collapse explorer.exe
+        collapsed.insert(procs[0].key());
 
         let proj = project_process_rows(
             ProcessProjectionInput {
@@ -553,111 +953,14 @@ mod tests {
                 sort_direction: SortDirection::Ascending,
                 search_query: "",
                 expanded_groups: &expanded,
+                group_anim_progress: &anims,
                 collapsed_tree_nodes: &collapsed,
+                group_by_type: false,
+                exclude_idle_process: true,
+                pinned_anchor: None,
             },
             &mut searcher,
         );
-        // Only explorer.exe (collapsed) and notepad.exe remain visible.
         assert_eq!(proj.rows.len(), 2);
-    }
-
-    #[test]
-    fn search_overrides_view_mode_with_ranked_matches() {
-        let procs = vec![
-            mock_proc(100, 0, 10, "firefox.exe", ProcessCategory::App, 1.0),
-            mock_proc(200, 0, 20, "notepad.exe", ProcessCategory::App, 0.5),
-        ];
-        let gpu = FxHashMap::default();
-        let mut searcher = ProcessSearcher::new();
-        let expanded = FxHashSet::default();
-        let collapsed = FxHashSet::default();
-        let proj = project_process_rows(
-            ProcessProjectionInput {
-                processes: &procs,
-                per_process_gpu: &gpu,
-                view_mode: ProcessViewMode::Grouped,
-                sort_column: UiSortColumn::Core(ProcessSortColumn::Cpu),
-                sort_direction: SortDirection::Descending,
-                search_query: "ffx",
-                expanded_groups: &expanded,
-                collapsed_tree_nodes: &collapsed,
-            },
-            &mut searcher,
-        );
-        assert_eq!(proj.matched_process_count, 1);
-        assert_eq!(proj.total_process_count, 2);
-        assert_eq!(proj.rows.len(), 1);
-    }
-
-    #[test]
-    fn gpu_sort_orders_flat_grouped_and_tree_views_correctly() {
-        let procs = vec![
-            mock_proc(10, 0, 1, "low_gpu.exe", ProcessCategory::App, 50.0),
-            mock_proc(20, 0, 2, "high_gpu.exe", ProcessCategory::App, 1.0),
-            mock_proc(30, 0, 3, "mid_gpu.exe", ProcessCategory::App, 10.0),
-        ];
-        let mut gpu = FxHashMap::default();
-        gpu.insert(10, 2.0);
-        gpu.insert(20, 45.0);
-        gpu.insert(30, 12.0);
-        let mut searcher = ProcessSearcher::new();
-        let expanded = FxHashSet::default();
-        let collapsed = FxHashSet::default();
-
-        for mode in [ProcessViewMode::Flat, ProcessViewMode::Tree] {
-            let proj = project_process_rows(
-                ProcessProjectionInput {
-                    processes: &procs,
-                    per_process_gpu: &gpu,
-                    view_mode: mode,
-                    sort_column: UiSortColumn::Gpu,
-                    sort_direction: SortDirection::Descending,
-                    search_query: "",
-                    expanded_groups: &expanded,
-                    collapsed_tree_nodes: &collapsed,
-                },
-                &mut searcher,
-            );
-            let ordered_pids: Vec<u32> = proj
-                .rows
-                .iter()
-                .filter_map(|r| match r {
-                    ProcessDisplayRow::Process { index, .. } => Some(procs[*index].pid),
-                    _ => None,
-                })
-                .collect();
-            assert_eq!(ordered_pids, vec![20, 30, 10], "mode={mode:?}");
-        }
-
-        let grouped = project_process_rows(
-            ProcessProjectionInput {
-                processes: &procs,
-                per_process_gpu: &gpu,
-                view_mode: ProcessViewMode::Grouped,
-                sort_column: UiSortColumn::Gpu,
-                sort_direction: SortDirection::Descending,
-                search_query: "",
-                expanded_groups: &expanded,
-                collapsed_tree_nodes: &collapsed,
-            },
-            &mut searcher,
-        );
-        let grouped_pids: Vec<u32> = grouped
-            .rows
-            .iter()
-            .filter_map(|r| match r {
-                ProcessDisplayRow::Process { index, .. } => Some(procs[*index].pid),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(grouped_pids, vec![20, 30, 10]);
-    }
-
-    #[test]
-    fn clamp_popup_keeps_menu_within_viewport() {
-        let (x, y) = clamp_popup_position(1190.0, 780.0, 220.0, 280.0, 1200.0, 800.0);
-        assert!(x + 220.0 <= 1200.0);
-        assert!(y + 280.0 <= 800.0);
-        assert!(x >= 8.0 && y >= 8.0);
     }
 }

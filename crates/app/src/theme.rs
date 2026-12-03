@@ -1,42 +1,70 @@
-//! Multi-theme visual system: Liquid Glass, Strict (Antigravity), and Windows Task Manager+,
-//! each crafted in both Dark and Light modes, with JSON preferences persistence.
+﻿//! Multi-theme visual system: **Strict UI (Antigravity)** and refreshed
+//! **Windows Task Manager+**, each crafted in both Dark and Light modes,
+//! synchronized directly into `gpui_component::Theme` and persisted to JSON.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use gpui::{
-    Background, BoxShadow, Hsla, Pixels, WindowBackgroundAppearance, hsla, linear_color_stop,
-    linear_gradient, point, px, rgb, rgba,
+    App, Background, BoxShadow, Hsla, Pixels, WindowBackgroundAppearance, hsla, point, px, rgb,
+    rgba,
 };
-use serde::{Deserialize, Serialize};
+use gpui_component::Theme as ComponentTheme;
+use gpui_component::ThemeMode;
+use gpui_component::scroll::ScrollbarShow;
+use serde::{Deserialize, Deserializer, Serialize};
 use sys_core::failover::default_crash_log_dir;
 
+use crate::assets::{MONO_FONT_FAMILY, UI_FONT_FAMILY};
+use crate::i18n::{Language, tr};
+
 /// High-level visual aesthetic selectable live by the user.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Default)]
 pub enum ThemeStyle {
-    /// Translucent frosted glass with Windows Acrylic window backdrop, specular borders,
-    /// subtle sheen gradients, soft ambient shadows, and luminous accents.
-    LiquidGlass,
-    /// Strict precision engineering UI inspired by Antigravity / Zed: sharp corners,
-    /// crisp 1px structural borders, high-density monospace metrics, zero visual noise.
+    /// Strict precision engineering UI inspired by Antigravity: neutral obsidian/paper
+    /// surfaces, crisp 1px borders, flat discipline, restrained cobalt accent, high density.
     #[default]
     Antigravity,
-    /// Refreshed Windows 11 Task Manager Fluent UI: familiar layout, warm heat-mapped
-    /// process cells, left accent navigation rail, and classic resource chart hues.
+    /// Refreshed Windows 11 Fluent Task Manager: calm neutral surfaces, warm amber-orange
+    /// process heat cells, left accent nav indicator, classic telemetry chart hues.
     TaskManager,
 }
 
-impl ThemeStyle {
-    /// All visual styles in switcher order.
-    pub const ALL: [Self; 3] = [Self::LiquidGlass, Self::Antigravity, Self::TaskManager];
+impl<'de> Deserialize<'de> for ThemeStyle {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        Ok(match raw.as_str() {
+            "TaskManager" => Self::TaskManager,
+            // Legacy `"LiquidGlass"` or any unknown value migrates cleanly to `Antigravity`.
+            _ => Self::Antigravity,
+        })
+    }
+}
 
-    /// Compact label for the top switcher pill.
+impl ThemeStyle {
+    /// All visual styles in display order.
+    pub const ALL: [Self; 2] = [Self::Antigravity, Self::TaskManager];
+
+    /// Localized style name shown in Settings and notifications.
     #[must_use]
-    pub const fn short_label(self) -> &'static str {
+    pub const fn label_i18n(self, lang: Language) -> &'static str {
+        let s = tr(lang);
         match self {
-            Self::LiquidGlass => "Liquid Glass",
-            Self::Antigravity => "Strict UI",
-            Self::TaskManager => "Task Manager+",
+            Self::Antigravity => s.theme_strict_label,
+            Self::TaskManager => s.theme_taskmgr_label,
+        }
+    }
+
+    /// Localized 1-line description for the Settings theme selector cards.
+    #[must_use]
+    pub const fn description_i18n(self, lang: Language) -> &'static str {
+        let s = tr(lang);
+        match self {
+            Self::Antigravity => s.theme_strict_desc,
+            Self::TaskManager => s.theme_taskmgr_desc,
         }
     }
 }
@@ -57,14 +85,6 @@ impl ColorMode {
             Self::Light => Self::Dark,
         }
     }
-
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Dark => "Dark",
-            Self::Light => "Light",
-        }
-    }
 }
 
 /// Complete persisted UI theme selection (`style` x `mode`).
@@ -77,25 +97,112 @@ pub struct ThemeId {
 impl Default for ThemeId {
     fn default() -> Self {
         Self {
-            style: ThemeStyle::LiquidGlass,
+            style: ThemeStyle::Antigravity,
             mode: ColorMode::Dark,
         }
     }
+}
+
+/// Persisted resizable column widths (in logical pixels) for the Processes table.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProcessColumnWidths {
+    pub name: f32,
+    pub pid: f32,
+    pub status: f32,
+    pub cpu: f32,
+    pub memory: f32,
+    pub disk: f32,
+    pub gpu: f32,
+    pub threads: f32,
+}
+
+impl Eq for ProcessColumnWidths {}
+
+impl Default for ProcessColumnWidths {
+    fn default() -> Self {
+        Self {
+            name: 380.0,
+            pid: 72.0,
+            status: 88.0,
+            cpu: 82.0,
+            memory: 98.0,
+            disk: 100.0,
+            gpu: 76.0,
+            threads: 74.0,
+        }
+    }
+}
+
+impl ProcessColumnWidths {
+    /// Clamps every column width to safe ergonomic bounds.
+    pub fn clamp_all(&mut self) {
+        self.name = self.name.clamp(140.0, 720.0);
+        self.pid = self.pid.clamp(48.0, 140.0);
+        self.status = self.status.clamp(60.0, 180.0);
+        self.cpu = self.cpu.clamp(56.0, 160.0);
+        self.memory = self.memory.clamp(68.0, 200.0);
+        self.disk = self.disk.clamp(68.0, 220.0);
+        self.gpu = self.gpu.clamp(52.0, 160.0);
+        self.threads = self.threads.clamp(52.0, 140.0);
+    }
+
+    /// Total width of all fixed numeric columns (excluding `name`).
+    #[must_use]
+    pub fn fixed_columns_sum(&self) -> f32 {
+        self.pid + self.status + self.cpu + self.memory + self.disk + self.gpu + self.threads
+    }
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// Persisted user preferences saved to `%LOCALAPPDATA%\rustmgr\preferences.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppPreferences {
     pub theme: ThemeId,
+    /// UI language (English / Russian).
+    #[serde(default)]
+    pub language: Language,
     /// Update interval in milliseconds (default 1000ms).
     pub poll_interval_ms: u64,
+    /// Whether the left navigation sidebar starts collapsed to icon rail mode.
+    #[serde(default)]
+    pub sidebar_collapsed: bool,
+    /// Whether the right-side process inspector drawer opens when a process is selected.
+    #[serde(default = "default_true")]
+    pub show_process_inspector: bool,
+    /// Keep the selected process row anchored in place during live metric updates (enabled by default).
+    #[serde(default = "default_true")]
+    pub keep_selected_in_place: bool,
+    /// Separate processes into Apps / Background / Windows category sections.
+    #[serde(default = "default_true")]
+    pub group_by_type: bool,
+    /// Pin window above other desktop windows (`HWND_TOPMOST`).
+    #[serde(default)]
+    pub always_on_top: bool,
+    /// Compact "Less details" mode showing only running windowed apps.
+    #[serde(default)]
+    pub less_details: bool,
+    /// User-customized resizable process table column widths.
+    #[serde(default)]
+    pub column_widths: ProcessColumnWidths,
 }
 
 impl Default for AppPreferences {
     fn default() -> Self {
         Self {
             theme: ThemeId::default(),
+            language: Language::default(),
             poll_interval_ms: 1_000,
+            sidebar_collapsed: false,
+            show_process_inspector: true,
+            keep_selected_in_place: true,
+            group_by_type: true,
+            always_on_top: false,
+            less_details: false,
+            column_widths: ProcessColumnWidths::default(),
         }
     }
 }
@@ -114,7 +221,9 @@ impl AppPreferences {
             return Self::default();
         };
         let cleaned = raw.trim_start_matches('\u{FEFF}');
-        serde_json::from_str(cleaned).unwrap_or_default()
+        let mut prefs: Self = serde_json::from_str(cleaned).unwrap_or_default();
+        prefs.column_widths.clamp_all();
+        prefs
     }
 
     /// Loads preferences from the default per-user path.
@@ -139,8 +248,6 @@ impl AppPreferences {
         );
         let tmp_path = path.with_file_name(tmp_name);
         fs::write(&tmp_path, &json)?;
-        // On Windows `fs::rename` fails if destination already exists on older FS layers or
-        // racing readers; fall back cleanly to overwrite after temp write succeeds.
         if fs::rename(&tmp_path, path).is_err() {
             fs::write(path, &json)?;
             let _ = fs::remove_file(&tmp_path);
@@ -154,8 +261,8 @@ impl AppPreferences {
     }
 }
 
-/// Complete set of design tokens driving layout geometry, materials, borders,
-/// typography, and telemetry colors across all 6 themes.
+/// Complete design-token palette driving surfaces, typography, telemetry series,
+/// and `gpui_component::Theme` synchronization across all 4 themes.
 #[derive(Clone, Debug)]
 pub struct ThemePalette {
     pub id: ThemeId,
@@ -166,21 +273,18 @@ pub struct ThemePalette {
     pub titlebar_bg: Hsla,
     pub sidebar_bg: Hsla,
     pub panel_bg: Hsla,
-    pub card_bg: Hsla,
-    pub card_bg_sheen_top: Hsla,
-    pub card_bg_sheen_bottom: Hsla,
+    pub surface_bg: Hsla,
     pub elevated_bg: Hsla,
     pub input_bg: Hsla,
     pub header_bg: Hsla,
     pub row_alt_bg: Hsla,
     pub row_hover_bg: Hsla,
     pub row_selected_bg: Hsla,
-    pub menu_bg: Hsla,
+    pub popover_bg: Hsla,
 
-    // Borders & hairlines
+    // Hairline borders & rules
     pub border_subtle: Hsla,
     pub border_strong: Hsla,
-    pub border_specular: Hsla,
     pub divider: Hsla,
 
     // Typography inks
@@ -189,7 +293,7 @@ pub struct ThemePalette {
     pub text_muted: Hsla,
     pub text_on_accent: Hsla,
 
-    // Brand & interactive accents
+    // Interactive accent
     pub accent: Hsla,
     pub accent_soft: Hsla,
     pub accent_hover: Hsla,
@@ -197,15 +301,13 @@ pub struct ThemePalette {
 
     // Semantic statuses
     pub success: Hsla,
-    pub success_soft: Hsla,
     pub warning: Hsla,
     pub warning_soft: Hsla,
     pub danger: Hsla,
-    pub danger_soft: Hsla,
     pub eco: Hsla,
     pub eco_soft: Hsla,
 
-    // Subsystem telemetry chart colors
+    // Subsystem telemetry chart series colors
     pub chart_cpu: Hsla,
     pub chart_cpu_kernel: Hsla,
     pub chart_memory: Hsla,
@@ -215,19 +317,16 @@ pub struct ThemePalette {
     pub chart_network_tx: Hsla,
     pub chart_gpu: Hsla,
     pub chart_grid: Hsla,
+    pub chart_bg: Hsla,
 
-    // Structural geometry differentiating the 3 design languages
-    pub radius_card: Pixels,
+    // Structural geometry differentiating the 2 design languages
+    pub radius_surface: Pixels,
     pub radius_control: Pixels,
     pub radius_badge: Pixels,
     pub row_height: Pixels,
-    pub panel_gap: Pixels,
-    pub use_glass_gradient: bool,
     pub use_heat_map_cells: bool,
     pub use_left_nav_pill: bool,
-    pub use_mono_headers: bool,
-    pub card_shadow: Vec<BoxShadow>,
-    pub menu_shadow: Vec<BoxShadow>,
+    pub surface_shadow: Vec<BoxShadow>,
     pub font_ui: &'static str,
     pub font_mono: &'static str,
 }
@@ -237,8 +336,6 @@ impl ThemePalette {
     #[must_use]
     pub fn for_theme(id: ThemeId) -> Self {
         match (id.style, id.mode) {
-            (ThemeStyle::LiquidGlass, ColorMode::Dark) => Self::liquid_glass_dark(id),
-            (ThemeStyle::LiquidGlass, ColorMode::Light) => Self::liquid_glass_light(id),
             (ThemeStyle::Antigravity, ColorMode::Dark) => Self::antigravity_dark(id),
             (ThemeStyle::Antigravity, ColorMode::Light) => Self::antigravity_light(id),
             (ThemeStyle::TaskManager, ColorMode::Dark) => Self::task_manager_dark(id),
@@ -246,23 +343,133 @@ impl ThemePalette {
         }
     }
 
-    /// Background brush for primary cards — applies a subtle diagonal specular sheen
-    /// in Liquid Glass mode and a crisp solid fill in Strict / Task Manager+ modes.
-    #[must_use]
-    pub fn card_surface(&self) -> Background {
-        if self.use_glass_gradient {
-            linear_gradient(
-                155.0,
-                linear_color_stop(self.card_bg_sheen_top, 0.0),
-                linear_color_stop(self.card_bg_sheen_bottom, 1.0),
-            )
-        } else {
-            self.card_bg.into()
-        }
+    /// Synchronizes every `gpui_component::Theme` token so native GPUI components match seamlessly.
+    pub fn apply_to_gpui_theme(&self, cx: &mut App) {
+        let theme = ComponentTheme::global_mut(cx);
+        theme.mode = match self.id.mode {
+            ColorMode::Dark => ThemeMode::Dark,
+            ColorMode::Light => ThemeMode::Light,
+        };
+        theme.font_family = self.font_ui.into();
+        theme.mono_font_family = self.font_mono.into();
+        theme.font_size = px(14.0);
+        theme.mono_font_size = px(12.5);
+        theme.radius = self.radius_control;
+        theme.radius_lg = self.radius_surface;
+        theme.shadow = !self.surface_shadow.is_empty();
+        theme.scrollbar_show = ScrollbarShow::Hover;
+
+        let c = &mut theme.colors;
+        c.background = self.canvas_bg;
+        c.foreground = self.text_primary;
+        c.border = self.border_subtle;
+        c.input = self.border_strong;
+        c.ring = self.accent;
+        c.caret = self.accent;
+        c.selection = self.accent.alpha(0.28);
+
+        c.muted = self.elevated_bg;
+        c.muted_foreground = self.text_muted;
+
+        c.primary = self.accent;
+        c.primary_hover = self.accent_hover;
+        c.primary_active = self.accent.alpha(0.85);
+        c.primary_foreground = self.text_on_accent;
+
+        c.secondary = self.elevated_bg;
+        c.secondary_hover = self.row_hover_bg;
+        c.secondary_active = self.row_selected_bg;
+        c.secondary_foreground = self.text_primary;
+
+        c.accent = self.row_hover_bg;
+        c.accent_foreground = self.text_primary;
+
+        c.danger = self.danger;
+        c.danger_hover = self.danger.alpha(0.88);
+        c.danger_active = self.danger.alpha(0.76);
+        c.danger_foreground = rgb(0xFFFFFF).into();
+
+        c.success = self.success;
+        c.success_hover = self.success.alpha(0.88);
+        c.success_active = self.success.alpha(0.76);
+        c.success_foreground = rgb(0xFFFFFF).into();
+
+        c.warning = self.warning;
+        c.warning_hover = self.warning.alpha(0.88);
+        c.warning_active = self.warning.alpha(0.76);
+        c.warning_foreground = rgb(0x111111).into();
+
+        c.info = self.accent;
+        c.info_hover = self.accent_hover;
+        c.info_active = self.accent.alpha(0.85);
+        c.info_foreground = self.text_on_accent;
+
+        c.title_bar = self.titlebar_bg;
+        c.title_bar_border = self.border_subtle;
+
+        c.sidebar = self.sidebar_bg;
+        c.sidebar_foreground = self.text_secondary;
+        c.sidebar_border = self.border_subtle;
+        c.sidebar_accent = self.accent_soft;
+        c.sidebar_accent_foreground = self.text_primary;
+        c.sidebar_primary = self.accent;
+        c.sidebar_primary_foreground = self.text_on_accent;
+
+        c.popover = self.popover_bg;
+        c.popover_foreground = self.text_primary;
+        c.group_box = self.surface_bg;
+        c.group_box_foreground = self.text_primary;
+
+        c.tab_bar = self.header_bg;
+        c.tab_bar_segmented = self.input_bg;
+        c.tab = gpui::transparent_black();
+        c.tab_foreground = self.text_secondary;
+        c.tab_active = self.elevated_bg;
+        c.tab_active_foreground = self.text_primary;
+
+        c.list = self.panel_bg;
+        c.list_even = self.row_alt_bg;
+        c.list_hover = self.row_hover_bg;
+        c.list_active = self.row_selected_bg;
+        c.list_active_border = self.accent_border;
+        c.list_head = self.header_bg;
+
+        c.table = self.panel_bg;
+        c.table_even = self.row_alt_bg;
+        c.table_hover = self.row_hover_bg;
+        c.table_active = self.row_selected_bg;
+        c.table_active_border = self.accent_border;
+        c.table_head = self.header_bg;
+        c.table_head_foreground = self.text_secondary;
+        c.table_row_border = self.divider;
+
+        c.scrollbar = gpui::transparent_black();
+        c.scrollbar_thumb = self.border_strong.alpha(0.65);
+        c.scrollbar_thumb_hover = self.text_muted.alpha(0.85);
+
+        c.switch = self.border_strong;
+        c.switch_thumb = rgb(0xFFFFFF).into();
+        c.progress_bar = self.accent;
+        c.overlay = match self.id.mode {
+            ColorMode::Dark => hsla(0.0, 0.0, 0.0, 0.52),
+            ColorMode::Light => hsla(0.0, 0.0, 0.0, 0.28),
+        };
+
+        c.chart_1 = self.chart_cpu;
+        c.chart_2 = self.chart_memory;
+        c.chart_3 = self.chart_disk;
+        c.chart_4 = self.chart_network_rx;
+        c.chart_5 = self.chart_gpu;
     }
 
-    /// Returns a subtle heat-map fill color for table cells (strong warm amber/orange in
-    /// Windows Task Manager+ mode, subtle cool/semantic tint in Liquid Glass & Strict modes).
+    /// Background brush for elevated surfaces.
+    #[must_use]
+    pub fn surface_brush(&self) -> Background {
+        self.surface_bg.into()
+    }
+
+    /// Subtle heat-map fill for numeric process table cells (rich warm amber/orange in
+    /// Task Manager+, quiet semantic tint in Strict UI).
     #[must_use]
     pub fn heat_cell_bg(&self, ratio: f32) -> Option<Hsla> {
         let r = ratio.clamp(0.0, 1.0);
@@ -270,19 +477,16 @@ impl ThemePalette {
             return None;
         }
         if self.use_heat_map_cells {
-            // Classic refreshed Windows Task Manager warm amber -> orange heat intensity.
-            let is_dark = self.id.mode == ColorMode::Dark;
-            if is_dark {
-                let alpha = 0.08 + r * 0.34;
-                let hue = 0.11 - r * 0.055; // warm gold -> deep orange
-                Some(hsla(hue, 0.85, 0.50, alpha))
+            if self.id.mode == ColorMode::Dark {
+                let alpha = 0.08 + r * 0.30;
+                let hue = 0.108 - r * 0.052;
+                Some(hsla(hue, 0.86, 0.50, alpha))
             } else {
-                let alpha = 0.12 + r * 0.42;
-                let hue = 0.125 - r * 0.06; // soft cream-gold -> rich Task Manager amber
+                let alpha = 0.12 + r * 0.38;
+                let hue = 0.122 - r * 0.058;
                 Some(hsla(hue, 0.92, 0.56, alpha))
             }
         } else {
-            // Subtle accent glow for high-utilization cells in Glass & Strict modes.
             let base = if r > 0.70 {
                 self.danger
             } else if r > 0.35 {
@@ -290,174 +494,8 @@ impl ThemePalette {
             } else {
                 self.accent
             };
-            let alpha = match self.id.style {
-                ThemeStyle::LiquidGlass => 0.06 + r * 0.18,
-                ThemeStyle::Antigravity => 0.05 + r * 0.14,
-                ThemeStyle::TaskManager => 0.08 + r * 0.25,
-            };
+            let alpha = 0.04 + r * 0.12;
             Some(base.alpha(alpha))
-        }
-    }
-
-    fn liquid_glass_dark(id: ThemeId) -> Self {
-        Self {
-            id,
-            window_background: WindowBackgroundAppearance::Blurred,
-
-            // Translucent deep oceanic obsidian allowing Windows Acrylic blur to glow through
-            canvas_bg: rgba(0x0B1220B8).into(),
-            titlebar_bg: rgba(0x0D162888).into(),
-            sidebar_bg: rgba(0x101B3078).into(),
-            panel_bg: rgba(0x0F1A2E7A).into(),
-            card_bg: rgba(0x17253F8C).into(),
-            card_bg_sheen_top: rgba(0xFFFFFF22).into(),
-            card_bg_sheen_bottom: rgba(0x13203892).into(),
-            elevated_bg: rgba(0x1E3052A8).into(),
-            input_bg: rgba(0x091120A6).into(),
-            header_bg: rgba(0x132138A4).into(),
-            row_alt_bg: rgba(0xFFFFFF07).into(),
-            row_hover_bg: rgba(0x7DD3FC1E).into(),
-            row_selected_bg: rgba(0x38BDF838).into(),
-            menu_bg: rgba(0x121E34F2).into(),
-
-            border_subtle: rgba(0xFFFFFF1C).into(),
-            border_strong: rgba(0xFFFFFF30).into(),
-            border_specular: rgba(0xBAE6FD42).into(),
-            divider: rgba(0xFFFFFF16).into(),
-
-            text_primary: rgb(0xF1F7FF).into(),
-            text_secondary: rgb(0xB4C6E0).into(),
-            text_muted: rgb(0x7A90B2).into(),
-            text_on_accent: rgb(0x06131F).into(),
-
-            accent: rgb(0x38BDF8).into(),
-            accent_soft: rgba(0x38BDF82C).into(),
-            accent_hover: rgb(0x7DD3FC).into(),
-            accent_border: rgba(0x7DD3FC66).into(),
-
-            success: rgb(0x34D399).into(),
-            success_soft: rgba(0x34D39928).into(),
-            warning: rgb(0xFBBF24).into(),
-            warning_soft: rgba(0xFBBF2428).into(),
-            danger: rgb(0xFB7185).into(),
-            danger_soft: rgba(0xFB71852E).into(),
-            eco: rgb(0x4ADE80).into(),
-            eco_soft: rgba(0x4ADE8026).into(),
-
-            chart_cpu: rgb(0x38BDF8).into(),
-            chart_cpu_kernel: rgb(0xF472B6).into(),
-            chart_memory: rgb(0xA78BFA).into(),
-            chart_disk: rgb(0x34D399).into(),
-            chart_disk_secondary: rgb(0xFBBF24).into(),
-            chart_network_rx: rgb(0x2DD4BF).into(),
-            chart_network_tx: rgb(0xFB923C).into(),
-            chart_gpu: rgb(0x818CF8).into(),
-            chart_grid: rgba(0xFFFFFF18).into(),
-
-            radius_card: px(14.0),
-            radius_control: px(10.0),
-            radius_badge: px(999.0),
-            row_height: px(32.0),
-            panel_gap: px(12.0),
-            use_glass_gradient: true,
-            use_heat_map_cells: false,
-            use_left_nav_pill: false,
-            use_mono_headers: false,
-            card_shadow: vec![BoxShadow {
-                color: hsla(0.60, 0.55, 0.03, 0.34),
-                offset: point(px(0.0), px(8.0)),
-                blur_radius: px(22.0),
-                spread_radius: px(-4.0),
-            }],
-            menu_shadow: vec![BoxShadow {
-                color: hsla(0.60, 0.60, 0.02, 0.55),
-                offset: point(px(0.0), px(12.0)),
-                blur_radius: px(28.0),
-                spread_radius: px(-2.0),
-            }],
-            font_ui: "Segoe UI",
-            font_mono: "Cascadia Mono",
-        }
-    }
-
-    fn liquid_glass_light(id: ThemeId) -> Self {
-        Self {
-            id,
-            window_background: WindowBackgroundAppearance::Blurred,
-
-            // Luminous frosted crystalline glass over Windows Acrylic blur
-            canvas_bg: rgba(0xE8F1FCD4).into(),
-            titlebar_bg: rgba(0xF2F7FFA8).into(),
-            sidebar_bg: rgba(0xFFFFFF8C).into(),
-            panel_bg: rgba(0xFFFFFF99).into(),
-            card_bg: rgba(0xFFFFFFB8).into(),
-            card_bg_sheen_top: rgba(0xFFFFFFE8).into(),
-            card_bg_sheen_bottom: rgba(0xE6F0FCA8).into(),
-            elevated_bg: rgba(0xFFFFFFD8).into(),
-            input_bg: rgba(0xFFFFFFC8).into(),
-            header_bg: rgba(0xEEF5FFC8).into(),
-            row_alt_bg: rgba(0x0F294A08).into(),
-            row_hover_bg: rgba(0x0284C718).into(),
-            row_selected_bg: rgba(0x0284C72C).into(),
-            menu_bg: rgba(0xF8FBFFF5).into(),
-
-            border_subtle: rgba(0xFFFFFFC8).into(),
-            border_strong: rgba(0x94A3B866).into(),
-            border_specular: rgba(0xFFFFFFF0).into(),
-            divider: rgba(0x0F172A14).into(),
-
-            text_primary: rgb(0x0F172A).into(),
-            text_secondary: rgb(0x334155).into(),
-            text_muted: rgb(0x64748B).into(),
-            text_on_accent: rgb(0xFFFFFF).into(),
-
-            accent: rgb(0x0284C7).into(),
-            accent_soft: rgba(0x0284C71E).into(),
-            accent_hover: rgb(0x0369A1).into(),
-            accent_border: rgba(0x0284C755).into(),
-
-            success: rgb(0x059669).into(),
-            success_soft: rgba(0x0596691F).into(),
-            warning: rgb(0xD97706).into(),
-            warning_soft: rgba(0xD9770620).into(),
-            danger: rgb(0xE11D48).into(),
-            danger_soft: rgba(0xE11D481E).into(),
-            eco: rgb(0x16A34A).into(),
-            eco_soft: rgba(0x16A34A1E).into(),
-
-            chart_cpu: rgb(0x0284C7).into(),
-            chart_cpu_kernel: rgb(0xDB2777).into(),
-            chart_memory: rgb(0x7C3AED).into(),
-            chart_disk: rgb(0x059669).into(),
-            chart_disk_secondary: rgb(0xD97706).into(),
-            chart_network_rx: rgb(0x0D9488).into(),
-            chart_network_tx: rgb(0xEA580C).into(),
-            chart_gpu: rgb(0x4F46E5).into(),
-            chart_grid: rgba(0x0F172A18).into(),
-
-            radius_card: px(14.0),
-            radius_control: px(10.0),
-            radius_badge: px(999.0),
-            row_height: px(32.0),
-            panel_gap: px(12.0),
-            use_glass_gradient: true,
-            use_heat_map_cells: false,
-            use_left_nav_pill: false,
-            use_mono_headers: false,
-            card_shadow: vec![BoxShadow {
-                color: hsla(0.58, 0.35, 0.25, 0.14),
-                offset: point(px(0.0), px(8.0)),
-                blur_radius: px(20.0),
-                spread_radius: px(-4.0),
-            }],
-            menu_shadow: vec![BoxShadow {
-                color: hsla(0.58, 0.30, 0.15, 0.22),
-                offset: point(px(0.0), px(12.0)),
-                blur_radius: px(26.0),
-                spread_radius: px(-2.0),
-            }],
-            font_ui: "Segoe UI",
-            font_mono: "Cascadia Mono",
         }
     }
 
@@ -466,74 +504,60 @@ impl ThemePalette {
             id,
             window_background: WindowBackgroundAppearance::Opaque,
 
-            // Crisp obsidian engineering studio palette
-            canvas_bg: rgb(0x0A0C10).into(),
-            titlebar_bg: rgb(0x0D1016).into(),
-            sidebar_bg: rgb(0x0E1117).into(),
-            panel_bg: rgb(0x11151C).into(),
-            card_bg: rgb(0x141922).into(),
-            card_bg_sheen_top: rgb(0x141922).into(),
-            card_bg_sheen_bottom: rgb(0x141922).into(),
-            elevated_bg: rgb(0x1B222E).into(),
-            input_bg: rgb(0x0B0E14).into(),
-            header_bg: rgb(0x121720).into(),
-            row_alt_bg: rgb(0x0F131A).into(),
-            row_hover_bg: rgb(0x1A212E).into(),
-            row_selected_bg: rgba(0x5E9BFF26).into(),
-            menu_bg: rgb(0x161B24).into(),
+            canvas_bg: rgb(0x111113).into(),
+            titlebar_bg: rgb(0x141416).into(),
+            sidebar_bg: rgb(0x161618).into(),
+            panel_bg: rgb(0x111113).into(),
+            surface_bg: rgb(0x18181B).into(),
+            elevated_bg: rgb(0x222226).into(),
+            input_bg: rgb(0x18181B).into(),
+            header_bg: rgb(0x161619).into(),
+            row_alt_bg: rgb(0x141417).into(),
+            row_hover_bg: rgb(0x1F1F23).into(),
+            row_selected_bg: rgba(0x3B82F622).into(),
+            popover_bg: rgb(0x1C1C20).into(),
 
-            border_subtle: rgb(0x1E2531).into(),
-            border_strong: rgb(0x2D3647).into(),
-            border_specular: rgb(0x273040).into(),
-            divider: rgb(0x1C222E).into(),
+            border_subtle: rgb(0x252529).into(),
+            border_strong: rgb(0x36363C).into(),
+            divider: rgb(0x222226).into(),
 
-            text_primary: rgb(0xE8EDF5).into(),
-            text_secondary: rgb(0x9BA7BA).into(),
-            text_muted: rgb(0x637085).into(),
-            text_on_accent: rgb(0x08101E).into(),
+            text_primary: rgb(0xECECEF).into(),
+            text_secondary: rgb(0xA1A1AA).into(),
+            text_muted: rgb(0x71717A).into(),
+            text_on_accent: rgb(0xFFFFFF).into(),
 
-            accent: rgb(0x5E9BFF).into(),
-            accent_soft: rgba(0x5E9BFF20).into(),
-            accent_hover: rgb(0x82B2FF).into(),
-            accent_border: rgba(0x5E9BFF66).into(),
+            accent: rgb(0x3B82F6).into(),
+            accent_soft: rgba(0x3B82F61C).into(),
+            accent_hover: rgb(0x60A5FA).into(),
+            accent_border: rgba(0x3B82F655).into(),
 
-            success: rgb(0x2FD494).into(),
-            success_soft: rgba(0x2FD4941E).into(),
-            warning: rgb(0xF5B041).into(),
-            warning_soft: rgba(0xF5B0411E).into(),
-            danger: rgb(0xF45B69).into(),
-            danger_soft: rgba(0xF45B6922).into(),
-            eco: rgb(0x4ADE80).into(),
-            eco_soft: rgba(0x4ADE801C).into(),
+            success: rgb(0x22C55E).into(),
+            warning: rgb(0xEAB308).into(),
+            warning_soft: rgba(0xEAB3081C).into(),
+            danger: rgb(0xEF4444).into(),
+            eco: rgb(0x22C55E).into(),
+            eco_soft: rgba(0x22C55E1A).into(),
 
-            chart_cpu: rgb(0x5E9BFF).into(),
-            chart_cpu_kernel: rgb(0xF45B69).into(),
-            chart_memory: rgb(0xB28DFF).into(),
-            chart_disk: rgb(0x2FD494).into(),
-            chart_disk_secondary: rgb(0xF5B041).into(),
-            chart_network_rx: rgb(0x38D9D9).into(),
-            chart_network_tx: rgb(0xFF9F43).into(),
-            chart_gpu: rgb(0x7E8CE0).into(),
-            chart_grid: rgba(0xFFFFFF10).into(),
+            chart_cpu: rgb(0x3B82F6).into(),
+            chart_cpu_kernel: rgb(0xF43F5E).into(),
+            chart_memory: rgb(0xA855F7).into(),
+            chart_disk: rgb(0x10B981).into(),
+            chart_disk_secondary: rgb(0xF59E0B).into(),
+            chart_network_rx: rgb(0x06B6D4).into(),
+            chart_network_tx: rgb(0xF97316).into(),
+            chart_gpu: rgb(0x6366F1).into(),
+            chart_grid: rgba(0xFFFFFF0D).into(),
+            chart_bg: rgb(0x141417).into(),
 
-            radius_card: px(6.0),
-            radius_control: px(4.0),
-            radius_badge: px(3.0),
+            radius_surface: px(6.0),
+            radius_control: px(5.0),
+            radius_badge: px(4.0),
             row_height: px(28.0),
-            panel_gap: px(8.0),
-            use_glass_gradient: false,
             use_heat_map_cells: false,
             use_left_nav_pill: false,
-            use_mono_headers: true,
-            card_shadow: Vec::new(),
-            menu_shadow: vec![BoxShadow {
-                color: hsla(0.0, 0.0, 0.0, 0.55),
-                offset: point(px(0.0), px(8.0)),
-                blur_radius: px(20.0),
-                spread_radius: px(0.0),
-            }],
-            font_ui: "Segoe UI",
-            font_mono: "Cascadia Mono",
+            surface_shadow: Vec::new(),
+            font_ui: UI_FONT_FAMILY,
+            font_mono: MONO_FONT_FAMILY,
         }
     }
 
@@ -542,43 +566,37 @@ impl ThemePalette {
             id,
             window_background: WindowBackgroundAppearance::Opaque,
 
-            // Crisp architectural paper & hairline slate studio aesthetic
-            canvas_bg: rgb(0xF6F7F9).into(),
-            titlebar_bg: rgb(0xFFFFFF).into(),
-            sidebar_bg: rgb(0xF9FAFB).into(),
+            canvas_bg: rgb(0xFFFFFF).into(),
+            titlebar_bg: rgb(0xF8F8FA).into(),
+            sidebar_bg: rgb(0xF8F8FA).into(),
             panel_bg: rgb(0xFFFFFF).into(),
-            card_bg: rgb(0xFFFFFF).into(),
-            card_bg_sheen_top: rgb(0xFFFFFF).into(),
-            card_bg_sheen_bottom: rgb(0xFFFFFF).into(),
-            elevated_bg: rgb(0xF1F3F7).into(),
-            input_bg: rgb(0xF9FAFC).into(),
-            header_bg: rgb(0xF4F6F9).into(),
-            row_alt_bg: rgb(0xFAFBFD).into(),
-            row_hover_bg: rgb(0xEEF2F8).into(),
-            row_selected_bg: rgba(0x2563EB1A).into(),
-            menu_bg: rgb(0xFFFFFF).into(),
+            surface_bg: rgb(0xFAFAFB).into(),
+            elevated_bg: rgb(0xF1F1F4).into(),
+            input_bg: rgb(0xF4F4F6).into(),
+            header_bg: rgb(0xFAFAFB).into(),
+            row_alt_bg: rgb(0xFCFCFD).into(),
+            row_hover_bg: rgb(0xF3F4F6).into(),
+            row_selected_bg: rgba(0x2563EB14).into(),
+            popover_bg: rgb(0xFFFFFF).into(),
 
-            border_subtle: rgb(0xE4E8EF).into(),
-            border_strong: rgb(0xCBD3E1).into(),
-            border_specular: rgb(0xDCE2EC).into(),
-            divider: rgb(0xE7EBF2).into(),
+            border_subtle: rgb(0xE4E4E7).into(),
+            border_strong: rgb(0xD4D4D8).into(),
+            divider: rgb(0xECECEF).into(),
 
-            text_primary: rgb(0x111827).into(),
-            text_secondary: rgb(0x4B5563).into(),
-            text_muted: rgb(0x7B8494).into(),
+            text_primary: rgb(0x18181B).into(),
+            text_secondary: rgb(0x52525B).into(),
+            text_muted: rgb(0x71717A).into(),
             text_on_accent: rgb(0xFFFFFF).into(),
 
             accent: rgb(0x2563EB).into(),
-            accent_soft: rgba(0x2563EB16).into(),
+            accent_soft: rgba(0x2563EB14).into(),
             accent_hover: rgb(0x1D4ED8).into(),
-            accent_border: rgba(0x2563EB4D).into(),
+            accent_border: rgba(0x2563EB44).into(),
 
-            success: rgb(0x059669).into(),
-            success_soft: rgba(0x05966916).into(),
-            warning: rgb(0xD97706).into(),
-            warning_soft: rgba(0xD9770618).into(),
+            success: rgb(0x16A34A).into(),
+            warning: rgb(0xCA8A04).into(),
+            warning_soft: rgba(0xCA8A0418).into(),
             danger: rgb(0xDC2626).into(),
-            danger_soft: rgba(0xDC262618).into(),
             eco: rgb(0x15803D).into(),
             eco_soft: rgba(0x15803D16).into(),
 
@@ -590,26 +608,18 @@ impl ThemePalette {
             chart_network_rx: rgb(0x0D9488).into(),
             chart_network_tx: rgb(0xEA580C).into(),
             chart_gpu: rgb(0x4F46E5).into(),
-            chart_grid: rgba(0x0F172A12).into(),
+            chart_grid: rgba(0x18181B0F).into(),
+            chart_bg: rgb(0xFAFAFC).into(),
 
-            radius_card: px(6.0),
-            radius_control: px(4.0),
-            radius_badge: px(3.0),
+            radius_surface: px(6.0),
+            radius_control: px(5.0),
+            radius_badge: px(4.0),
             row_height: px(28.0),
-            panel_gap: px(8.0),
-            use_glass_gradient: false,
             use_heat_map_cells: false,
             use_left_nav_pill: false,
-            use_mono_headers: true,
-            card_shadow: Vec::new(),
-            menu_shadow: vec![BoxShadow {
-                color: hsla(0.60, 0.15, 0.15, 0.16),
-                offset: point(px(0.0), px(8.0)),
-                blur_radius: px(20.0),
-                spread_radius: px(0.0),
-            }],
-            font_ui: "Segoe UI",
-            font_mono: "Cascadia Mono",
+            surface_shadow: Vec::new(),
+            font_ui: UI_FONT_FAMILY,
+            font_mono: MONO_FONT_FAMILY,
         }
     }
 
@@ -618,25 +628,21 @@ impl ThemePalette {
             id,
             window_background: WindowBackgroundAppearance::Opaque,
 
-            // Refreshed Windows 11 Fluent Dark Task Manager palette
-            canvas_bg: rgb(0x1C1C1C).into(),
-            titlebar_bg: rgb(0x1C1C1C).into(),
+            canvas_bg: rgb(0x202020).into(),
+            titlebar_bg: rgb(0x202020).into(),
             sidebar_bg: rgb(0x202020).into(),
-            panel_bg: rgb(0x242424).into(),
-            card_bg: rgb(0x2B2B2B).into(),
-            card_bg_sheen_top: rgb(0x2B2B2B).into(),
-            card_bg_sheen_bottom: rgb(0x2B2B2B).into(),
-            elevated_bg: rgb(0x333333).into(),
+            panel_bg: rgb(0x272727).into(),
+            surface_bg: rgb(0x2C2C2C).into(),
+            elevated_bg: rgb(0x343434).into(),
             input_bg: rgb(0x2D2D2D).into(),
-            header_bg: rgb(0x262626).into(),
-            row_alt_bg: rgb(0x252525).into(),
-            row_hover_bg: rgb(0x323232).into(),
-            row_selected_bg: rgba(0x60CDFF28).into(),
-            menu_bg: rgb(0x2C2C2C).into(),
+            header_bg: rgb(0x282828).into(),
+            row_alt_bg: rgb(0x292929).into(),
+            row_hover_bg: rgb(0x333333).into(),
+            row_selected_bg: rgba(0x60CDFF22).into(),
+            popover_bg: rgb(0x2C2C2C).into(),
 
             border_subtle: rgb(0x353535).into(),
             border_strong: rgb(0x474747).into(),
-            border_specular: rgb(0x3D3D3D).into(),
             divider: rgb(0x323232).into(),
 
             text_primary: rgb(0xF5F5F5).into(),
@@ -645,20 +651,17 @@ impl ThemePalette {
             text_on_accent: rgb(0x000000).into(),
 
             accent: rgb(0x60CDFF).into(),
-            accent_soft: rgba(0x60CDFF22).into(),
+            accent_soft: rgba(0x60CDFF1F).into(),
             accent_hover: rgb(0x7CD7FF).into(),
-            accent_border: rgba(0x60CDFF66).into(),
+            accent_border: rgba(0x60CDFF58).into(),
 
             success: rgb(0x6CCB5F).into(),
-            success_soft: rgba(0x6CCB5F24).into(),
             warning: rgb(0xFCE100).into(),
-            warning_soft: rgba(0xFCE10022).into(),
+            warning_soft: rgba(0xFCE1001E).into(),
             danger: rgb(0xFF99A4).into(),
-            danger_soft: rgba(0xFF99A426).into(),
             eco: rgb(0x6CCB5F).into(),
-            eco_soft: rgba(0x6CCB5F24).into(),
+            eco_soft: rgba(0x6CCB5F20).into(),
 
-            // Classic Windows Task Manager subsystem hues (vibrant on dark)
             chart_cpu: rgb(0x35A7FF).into(),
             chart_cpu_kernel: rgb(0xFF6B6B).into(),
             chart_memory: rgb(0xC084FC).into(),
@@ -667,31 +670,23 @@ impl ThemePalette {
             chart_network_rx: rgb(0xF59E0B).into(),
             chart_network_tx: rgb(0xFB7185).into(),
             chart_gpu: rgb(0x60A5FA).into(),
-            chart_grid: rgba(0xFFFFFF14).into(),
+            chart_grid: rgba(0xFFFFFF12).into(),
+            chart_bg: rgb(0x232323).into(),
 
-            radius_card: px(8.0),
-            radius_control: px(6.0),
+            radius_surface: px(8.0),
+            radius_control: px(5.0),
             radius_badge: px(4.0),
             row_height: px(30.0),
-            panel_gap: px(10.0),
-            use_glass_gradient: false,
             use_heat_map_cells: true,
             use_left_nav_pill: true,
-            use_mono_headers: false,
-            card_shadow: vec![BoxShadow {
-                color: hsla(0.0, 0.0, 0.0, 0.25),
+            surface_shadow: vec![BoxShadow {
+                color: hsla(0.0, 0.0, 0.0, 0.22),
                 offset: point(px(0.0), px(2.0)),
                 blur_radius: px(8.0),
                 spread_radius: px(0.0),
             }],
-            menu_shadow: vec![BoxShadow {
-                color: hsla(0.0, 0.0, 0.0, 0.45),
-                offset: point(px(0.0), px(8.0)),
-                blur_radius: px(18.0),
-                spread_radius: px(0.0),
-            }],
-            font_ui: "Segoe UI",
-            font_mono: "Cascadia Mono",
+            font_ui: UI_FONT_FAMILY,
+            font_mono: MONO_FONT_FAMILY,
         }
     }
 
@@ -700,25 +695,21 @@ impl ThemePalette {
             id,
             window_background: WindowBackgroundAppearance::Opaque,
 
-            // Refreshed Windows 11 Fluent Light Task Manager palette
             canvas_bg: rgb(0xF3F3F3).into(),
             titlebar_bg: rgb(0xF3F3F3).into(),
-            sidebar_bg: rgb(0xEFEFEF).into(),
+            sidebar_bg: rgb(0xF3F3F3).into(),
             panel_bg: rgb(0xFBFBFB).into(),
-            card_bg: rgb(0xFFFFFF).into(),
-            card_bg_sheen_top: rgb(0xFFFFFF).into(),
-            card_bg_sheen_bottom: rgb(0xFFFFFF).into(),
+            surface_bg: rgb(0xFFFFFF).into(),
             elevated_bg: rgb(0xF5F5F5).into(),
             input_bg: rgb(0xFFFFFF).into(),
             header_bg: rgb(0xF7F7F7).into(),
             row_alt_bg: rgb(0xFAFAFA).into(),
             row_hover_bg: rgb(0xEFEFEF).into(),
-            row_selected_bg: rgba(0x0067C01C).into(),
-            menu_bg: rgb(0xFCFCFC).into(),
+            row_selected_bg: rgba(0x0067C018).into(),
+            popover_bg: rgb(0xFCFCFC).into(),
 
             border_subtle: rgb(0xE5E5E5).into(),
             border_strong: rgb(0xCCCCCC).into(),
-            border_specular: rgb(0xE0E0E0).into(),
             divider: rgb(0xE8E8E8).into(),
 
             text_primary: rgb(0x1A1A1A).into(),
@@ -727,20 +718,17 @@ impl ThemePalette {
             text_on_accent: rgb(0xFFFFFF).into(),
 
             accent: rgb(0x0067C0).into(),
-            accent_soft: rgba(0x0067C016).into(),
+            accent_soft: rgba(0x0067C014).into(),
             accent_hover: rgb(0x005A9E).into(),
-            accent_border: rgba(0x0067C048).into(),
+            accent_border: rgba(0x0067C044).into(),
 
             success: rgb(0x0F7B0F).into(),
-            success_soft: rgba(0x0F7B0F18).into(),
             warning: rgb(0x9D5D00).into(),
             warning_soft: rgba(0x9D5D001A).into(),
             danger: rgb(0xC42B1C).into(),
-            danger_soft: rgba(0xC42B1C1A).into(),
             eco: rgb(0x0F7B0F).into(),
             eco_soft: rgba(0x0F7B0F18).into(),
 
-            // Classic Windows Task Manager subsystem hues
             chart_cpu: rgb(0x117DBB).into(),
             chart_cpu_kernel: rgb(0xC42B1C).into(),
             chart_memory: rgb(0x8B12AE).into(),
@@ -749,31 +737,23 @@ impl ThemePalette {
             chart_network_rx: rgb(0xA74F01).into(),
             chart_network_tx: rgb(0xC42B1C).into(),
             chart_gpu: rgb(0x117DBB).into(),
-            chart_grid: rgba(0x00000014).into(),
+            chart_grid: rgba(0x00000012).into(),
+            chart_bg: rgb(0xFFFFFF).into(),
 
-            radius_card: px(8.0),
-            radius_control: px(6.0),
+            radius_surface: px(8.0),
+            radius_control: px(5.0),
             radius_badge: px(4.0),
             row_height: px(30.0),
-            panel_gap: px(10.0),
-            use_glass_gradient: false,
             use_heat_map_cells: true,
             use_left_nav_pill: true,
-            use_mono_headers: false,
-            card_shadow: vec![BoxShadow {
+            surface_shadow: vec![BoxShadow {
                 color: hsla(0.0, 0.0, 0.0, 0.06),
                 offset: point(px(0.0), px(2.0)),
                 blur_radius: px(6.0),
                 spread_radius: px(0.0),
             }],
-            menu_shadow: vec![BoxShadow {
-                color: hsla(0.0, 0.0, 0.0, 0.16),
-                offset: point(px(0.0), px(6.0)),
-                blur_radius: px(16.0),
-                spread_radius: px(0.0),
-            }],
-            font_ui: "Segoe UI",
-            font_mono: "Cascadia Mono",
+            font_ui: UI_FONT_FAMILY,
+            font_mono: MONO_FONT_FAMILY,
         }
     }
 }
@@ -783,26 +763,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn all_six_theme_combinations_build_distinct_palettes() {
+    fn all_four_theme_combinations_build_distinct_opaque_palettes() {
         let mut palettes = Vec::new();
         for style in ThemeStyle::ALL {
             for mode in [ColorMode::Dark, ColorMode::Light] {
                 let id = ThemeId { style, mode };
                 let p = ThemePalette::for_theme(id);
                 assert_eq!(p.id, id);
-                if style == ThemeStyle::LiquidGlass {
-                    assert_eq!(p.window_background, WindowBackgroundAppearance::Blurred);
-                    assert!(p.use_glass_gradient);
-                } else {
-                    assert_eq!(p.window_background, WindowBackgroundAppearance::Opaque);
-                    assert!(!p.use_glass_gradient);
-                }
+                assert_eq!(p.window_background, WindowBackgroundAppearance::Opaque);
                 assert_eq!(p.use_heat_map_cells, style == ThemeStyle::TaskManager);
                 palettes.push(p);
             }
         }
-        assert_eq!(palettes.len(), 6);
-        // Verify canvas backgrounds are distinct across all 6 combinations.
+        assert_eq!(palettes.len(), 4);
         for i in 0..palettes.len() {
             for j in (i + 1)..palettes.len() {
                 assert_ne!(
@@ -815,30 +788,50 @@ mod tests {
     }
 
     #[test]
-    fn preferences_roundtrip_and_fallback_on_corrupt_json() {
+    fn preferences_roundtrip_migrates_removed_liquid_glass_and_handles_corrupt_json() {
         let dir = std::env::temp_dir().join(format!("rustmgr_prefs_test_{}", std::process::id()));
         let path = dir.join("preferences.json");
         let _ = fs::remove_dir_all(&dir);
 
-        // Missing file returns defaults.
         assert_eq!(AppPreferences::load_from(&path), AppPreferences::default());
+        assert!(AppPreferences::default().keep_selected_in_place);
+        assert!(AppPreferences::default().group_by_type);
 
         let custom = AppPreferences {
             theme: ThemeId {
                 style: ThemeStyle::TaskManager,
                 mode: ColorMode::Light,
             },
+            language: Language::Ru,
             poll_interval_ms: 500,
+            sidebar_collapsed: true,
+            show_process_inspector: false,
+            keep_selected_in_place: false,
+            group_by_type: false,
+            always_on_top: true,
+            less_details: true,
+            column_widths: ProcessColumnWidths {
+                name: 340.0,
+                ..ProcessColumnWidths::default()
+            },
         };
         custom.save_to(&path).expect("save preferences");
         assert_eq!(AppPreferences::load_from(&path), custom);
 
-        // UTF-8 BOM (common when edited on Windows/PowerShell) must parse cleanly.
+        // Legacy JSON referencing removed `"LiquidGlass"` migrates cleanly to `Antigravity`.
+        let legacy = r#"{"theme":{"style":"LiquidGlass","mode":"Dark"},"poll_interval_ms":2000}"#;
+        fs::write(&path, legacy).expect("write legacy json");
+        let loaded = AppPreferences::load_from(&path);
+        assert_eq!(loaded.theme.style, ThemeStyle::Antigravity);
+        assert_eq!(loaded.poll_interval_ms, 2000);
+        assert!(loaded.keep_selected_in_place);
+        assert!(loaded.group_by_type);
+        assert!(loaded.show_process_inspector);
+
         let with_bom = format!("\u{FEFF}{}", serde_json::to_string(&custom).unwrap());
         fs::write(&path, with_bom).expect("write bom json");
         assert_eq!(AppPreferences::load_from(&path), custom);
 
-        // Corrupt JSON gracefully falls back to defaults.
         fs::write(&path, "{not valid json").expect("write corrupt json");
         assert_eq!(AppPreferences::load_from(&path), AppPreferences::default());
 

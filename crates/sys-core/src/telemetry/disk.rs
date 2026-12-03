@@ -1,6 +1,8 @@
 //! Physical disk performance counters (locale-independent `PdhAddEnglishCounterW`)
 //! and logical volume capacity enumeration.
 
+use std::ffi::c_void;
+use std::mem::size_of;
 use std::ptr::{null, null_mut};
 
 use rustc_hash::FxHashMap;
@@ -8,21 +10,54 @@ use serde::{Deserialize, Serialize};
 use tracing::debug;
 use windows_sys::Win32::Foundation::ERROR_SUCCESS;
 use windows_sys::Win32::Storage::FileSystem::{
-    GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDriveStringsW,
+    CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, GetDiskFreeSpaceExW, GetDriveTypeW,
+    GetLogicalDriveStringsW, OPEN_EXISTING,
 };
+use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::Performance::{
     PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE, PDH_HCOUNTER, PDH_HQUERY, PDH_MORE_DATA,
     PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterArrayW,
     PdhOpenQueryW,
 };
+use windows_sys::Win32::System::Registry::{
+    HKEY_LOCAL_MACHINE, KEY_READ, REG_SZ, RegOpenKeyExW, RegQueryValueExW,
+};
 
-use crate::win32::strings::{from_wide_ptr, to_wide_null};
+use crate::win32::handle::{OwnedHandle, OwnedRegKey};
+use crate::win32::strings::{from_wide_null, from_wide_ptr, to_wide_null};
+
+/// `IOCTL_STORAGE_QUERY_PROPERTY` control code (`CTL_CODE(IOCTL_STORAGE_BASE, 0x0500, METHOD_BUFFERED, FILE_ANY_ACCESS)`).
+const IOCTL_STORAGE_QUERY_PROPERTY: u32 = 0x002D_1400;
+/// `StorageDeviceSeekPenaltyProperty` = 7.
+const STORAGE_DEVICE_SEEK_PENALTY_PROPERTY: u32 = 7;
+/// `PropertyStandardQuery` = 0.
+const PROPERTY_STANDARD_QUERY: u32 = 0;
+
+#[repr(C)]
+struct StoragePropertyQuery {
+    property_id: u32,
+    query_type: u32,
+    additional_parameters: [u8; 1],
+}
+
+#[repr(C)]
+struct DeviceSeekPenaltyDescriptor {
+    version: u32,
+    size: u32,
+    incurs_seek_penalty: u8,
+}
 
 /// Per-physical-disk I/O telemetry sample.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PhysicalDiskTelemetry {
     /// Instance label reported by Windows (e.g. `"0 C:"`, `"1 D:"`).
     pub name: String,
+    /// Hardware model string (e.g. `"KINGSTON SNV3S1000G"`), queried once at startup.
+    #[serde(default)]
+    pub model: String,
+    /// Media classification (`"SSD"`, `"NVMe"`, `"HDD"`, or `""`).
+    #[serde(default)]
+    pub media_type: String,
     /// Active time percentage (`0.0..=100.0`).
     pub active_percent: f32,
     pub read_bytes_per_sec: u64,
@@ -60,6 +95,9 @@ pub struct DiskCollector {
     latency_counter: PDH_HCOUNTER,
     queue_counter: PDH_HCOUNTER,
     primed: bool,
+    pdh_scratch: Vec<u8>,
+    /// Static `(model, media_type)` cached once by physical disk index (`0`, `1`, ...).
+    disk_static_info: FxHashMap<u32, (String, String)>,
 }
 
 // SAFETY: `PDH_HQUERY` and `PDH_HCOUNTER` are opaque handles accessed exclusively from the
@@ -72,11 +110,12 @@ impl DiskCollector {
     /// Gracefully degrades to a no-op PDH handle if Windows performance counters are disabled.
     #[must_use]
     pub fn new() -> Self {
+        let disk_static_info = query_static_physical_disk_info();
         let mut query: PDH_HQUERY = null_mut();
         // SAFETY: Standard PDH query open.
         if unsafe { PdhOpenQueryW(null(), 0, &mut query) } != ERROR_SUCCESS {
             debug!("PdhOpenQueryW failed for DiskCollector; continuing with volume-only data");
-            return Self::empty();
+            return Self::empty(disk_static_info);
         }
 
         let active_counter = add_english_counter(query, r"\PhysicalDisk(*)\% Disk Time");
@@ -99,10 +138,12 @@ impl DiskCollector {
             latency_counter,
             queue_counter,
             primed,
+            pdh_scratch: Vec::with_capacity(16 * 1024),
+            disk_static_info,
         }
     }
 
-    fn empty() -> Self {
+    fn empty(disk_static_info: FxHashMap<u32, (String, String)>) -> Self {
         Self {
             query: null_mut(),
             active_counter: null_mut(),
@@ -111,6 +152,8 @@ impl DiskCollector {
             latency_counter: null_mut(),
             queue_counter: null_mut(),
             primed: false,
+            pdh_scratch: Vec::new(),
+            disk_static_info,
         }
     }
 
@@ -136,11 +179,11 @@ impl DiskCollector {
             return out;
         }
 
-        let active_map = read_pdh_array(self.active_counter);
-        let read_map = read_pdh_array(self.read_counter);
-        let write_map = read_pdh_array(self.write_counter);
-        let latency_map = read_pdh_array(self.latency_counter);
-        let queue_map = read_pdh_array(self.queue_counter);
+        let active_map = read_pdh_array_with_buf(self.active_counter, &mut self.pdh_scratch);
+        let read_map = read_pdh_array_with_buf(self.read_counter, &mut self.pdh_scratch);
+        let write_map = read_pdh_array_with_buf(self.write_counter, &mut self.pdh_scratch);
+        let latency_map = read_pdh_array_with_buf(self.latency_counter, &mut self.pdh_scratch);
+        let queue_map = read_pdh_array_with_buf(self.queue_counter, &mut self.pdh_scratch);
 
         let mut names: Vec<String> = active_map
             .keys()
@@ -168,8 +211,18 @@ impl DiskCollector {
                 out.total_read_bytes_per_sec = read_bps;
                 out.total_write_bytes_per_sec = write_bps;
             } else {
+                let disk_idx = name
+                    .split_whitespace()
+                    .next()
+                    .and_then(|tok| tok.parse::<u32>().ok());
+                let (model, media_type) = disk_idx
+                    .and_then(|idx| self.disk_static_info.get(&idx))
+                    .cloned()
+                    .unwrap_or_default();
                 out.disks.push(PhysicalDiskTelemetry {
                     name,
+                    model,
+                    media_type,
                     active_percent: active,
                     read_bytes_per_sec: read_bps,
                     write_bytes_per_sec: write_bps,
@@ -201,6 +254,143 @@ impl Drop for DiskCollector {
     }
 }
 
+fn query_static_physical_disk_info() -> FxHashMap<u32, (String, String)> {
+    let mut map = FxHashMap::default();
+    let enum_path = to_wide_null(r"SYSTEM\CurrentControlSet\Services\disk\Enum");
+    let mut raw_key = null_mut();
+    // SAFETY: Read-only registry open on well-known disk enum key.
+    if unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            enum_path.as_ptr(),
+            0,
+            KEY_READ,
+            &mut raw_key,
+        )
+    } != 0
+    {
+        return map;
+    }
+    let Some(enum_key) = OwnedRegKey::new(raw_key) else {
+        return map;
+    };
+
+    for idx in 0..32u32 {
+        let val_name = idx.to_string();
+        let Some(pnp_id) = query_reg_sz(enum_key.raw(), &val_name) else {
+            continue;
+        };
+        let dev_path = format!(r"SYSTEM\CurrentControlSet\Enum\{pnp_id}");
+        let model = query_reg_sz_at_hklm(&dev_path, "FriendlyName")
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| parse_model_from_pnp_id(&pnp_id));
+        let is_nvme = pnp_id.to_ascii_uppercase().contains("NVME");
+        let media_type = if is_nvme {
+            "SSD (NVMe)".to_string()
+        } else {
+            match query_disk_seek_penalty(idx) {
+                Some(false) => "SSD".to_string(),
+                Some(true) => "HDD".to_string(),
+                None => String::new(),
+            }
+        };
+        map.insert(idx, (model, media_type));
+    }
+    map
+}
+
+fn parse_model_from_pnp_id(pnp_id: &str) -> String {
+    // e.g. `SCSI\Disk&Ven_NVMe&Prod_KINGSTON_SNV3S10\...`
+    if let Some(prod_idx) = pnp_id.find("Prod_") {
+        let rest = &pnp_id[prod_idx + 5..];
+        let end = rest.find(['\\', '&']).unwrap_or(rest.len());
+        return rest[..end].replace('_', " ").trim().to_string();
+    }
+    String::new()
+}
+
+fn query_reg_sz_at_hklm(subkey: &str, value_name: &str) -> Option<String> {
+    let wide = to_wide_null(subkey);
+    let mut raw_key = null_mut();
+    // SAFETY: Standard read-only registry open.
+    if unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, wide.as_ptr(), 0, KEY_READ, &mut raw_key) } != 0 {
+        return None;
+    }
+    let key = OwnedRegKey::new(raw_key)?;
+    query_reg_sz(key.raw(), value_name)
+}
+
+fn query_reg_sz(key: windows_sys::Win32::System::Registry::HKEY, value_name: &str) -> Option<String> {
+    let val_wide = to_wide_null(value_name);
+    let mut reg_type = 0u32;
+    let mut buf = vec![0u16; 256];
+    let mut bytes = (buf.len() * 2) as u32;
+    // SAFETY: `buf` holds `bytes` writable bytes.
+    let rc = unsafe {
+        RegQueryValueExW(
+            key,
+            val_wide.as_ptr(),
+            null(),
+            &mut reg_type,
+            buf.as_mut_ptr().cast::<u8>(),
+            &mut bytes,
+        )
+    };
+    if rc == 0 && reg_type == REG_SZ {
+        let count = ((bytes as usize) / 2).min(buf.len());
+        Some(from_wide_null(&buf[..count]).trim().to_string())
+    } else {
+        None
+    }
+}
+
+fn query_disk_seek_penalty(disk_index: u32) -> Option<bool> {
+    let path = to_wide_null(format!(r"\\.\PhysicalDrive{disk_index}"));
+    // Zero desired access (`0`) allows `IOCTL_STORAGE_QUERY_PROPERTY` without admin rights.
+    // SAFETY: Valid NUL-terminated device path.
+    let raw = unsafe {
+        CreateFileW(
+            path.as_ptr(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            null(),
+            OPEN_EXISTING,
+            0,
+            null_mut(),
+        )
+    };
+    let handle = OwnedHandle::new(raw)?;
+    let query = StoragePropertyQuery {
+        property_id: STORAGE_DEVICE_SEEK_PENALTY_PROPERTY,
+        query_type: PROPERTY_STANDARD_QUERY,
+        additional_parameters: [0],
+    };
+    let mut desc = DeviceSeekPenaltyDescriptor {
+        version: 0,
+        size: 0,
+        incurs_seek_penalty: 0,
+    };
+    let mut bytes_ret = 0u32;
+    // SAFETY: Input/output structs match `STORAGE_PROPERTY_QUERY` & `DEVICE_SEEK_PENALTY_DESCRIPTOR`.
+    let ok = unsafe {
+        DeviceIoControl(
+            handle.raw(),
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            (&query as *const StoragePropertyQuery).cast::<c_void>(),
+            size_of::<StoragePropertyQuery>() as u32,
+            (&mut desc as *mut DeviceSeekPenaltyDescriptor).cast::<c_void>(),
+            size_of::<DeviceSeekPenaltyDescriptor>() as u32,
+            &mut bytes_ret,
+            null_mut(),
+        )
+    };
+    if ok != 0 && bytes_ret as usize >= size_of::<DeviceSeekPenaltyDescriptor>() {
+        Some(desc.incurs_seek_penalty != 0)
+    } else {
+        None
+    }
+}
+
 pub(crate) fn add_english_counter(query: PDH_HQUERY, path: &str) -> PDH_HCOUNTER {
     let wide = to_wide_null(path);
     let mut counter: PDH_HCOUNTER = null_mut();
@@ -218,7 +408,10 @@ pub(crate) fn add_english_counter(query: PDH_HQUERY, path: &str) -> PDH_HCOUNTER
     }
 }
 
-pub(crate) fn read_pdh_array(counter: PDH_HCOUNTER) -> FxHashMap<String, f64> {
+pub(crate) fn read_pdh_array_with_buf(
+    counter: PDH_HCOUNTER,
+    raw: &mut Vec<u8>,
+) -> FxHashMap<String, f64> {
     let mut result = FxHashMap::default();
     if counter.is_null() {
         return result;
@@ -240,8 +433,11 @@ pub(crate) fn read_pdh_array(counter: PDH_HCOUNTER) -> FxHashMap<String, f64> {
         return result;
     }
 
-    let mut raw = vec![0u8; buf_size as usize];
-    // SAFETY: `raw` has exact size `buf_size`.
+    let needed = buf_size as usize;
+    if raw.len() < needed {
+        raw.resize(needed, 0);
+    }
+    // SAFETY: `raw` has at least `buf_size` writable bytes.
     let status = unsafe {
         PdhGetFormattedCounterArrayW(
             counter,
@@ -269,7 +465,18 @@ pub(crate) fn read_pdh_array(counter: PDH_HCOUNTER) -> FxHashMap<String, f64> {
             }
         }
     }
+    // Prevent a transient huge spike from pinning excess capacity indefinitely.
+    if raw.capacity() > 1024 * 1024 && needed < 256 * 1024 {
+        raw.truncate(needed);
+        raw.shrink_to(256 * 1024);
+    }
     result
+}
+
+#[allow(dead_code)]
+pub(crate) fn read_pdh_array(counter: PDH_HCOUNTER) -> FxHashMap<String, f64> {
+    let mut buf = Vec::new();
+    read_pdh_array_with_buf(counter, &mut buf)
 }
 
 /// Enumerates mounted logical volumes (`C:\`, etc.) and their capacity / free space.

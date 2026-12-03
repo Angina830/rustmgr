@@ -19,12 +19,15 @@ use windows_sys::Win32::Graphics::Gdi::{
     BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, GetDC, GetDIBits, GetObjectW,
     ReleaseDC,
 };
+use windows_sys::Win32::Security::{
+    GetTokenInformation, LookupAccountSidW, SID_NAME_USE, TOKEN_QUERY, TOKEN_USER, TokenUser,
+};
 use windows_sys::Win32::Storage::FileSystem::{
     GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
 };
 use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows_sys::Win32::System::Threading::{
-    OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows_sys::Win32::UI::Shell::{SHFILEINFOW, SHGFI_ICON, SHGFI_SMALLICON, SHGetFileInfoW};
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetIconInfo, ICONINFO};
@@ -34,14 +37,19 @@ use crate::win32::handle::{OwnedGdiObject, OwnedHIcon, OwnedHandle};
 use crate::win32::strings::{from_wide_null, from_wide_ptr, to_wide_null};
 
 const MAX_PENDING_REQUESTS: usize = 512;
-const MAX_PATH_CACHE_ENTRIES: usize = 2048;
+const MAX_PATH_CACHE_ENTRIES: usize = 512;
+const MAX_ICON_POOL_ENTRIES: usize = 256;
 
 #[derive(Default)]
 struct CacheState {
     /// Maps `(pid, create_time)` -> resolved metadata (or negative cache entry for inaccessible processes).
     by_process: FxHashMap<ProcessKey, Arc<ProcessMetadata>>,
+    /// Maps `(pid, create_time)` -> resolved owner username (e.g. `"zakur"`, `"SYSTEM"`).
+    by_process_user: FxHashMap<ProcessKey, Option<String>>,
     /// Deduplicates metadata across processes sharing the same executable path (lowercase key).
     by_exe_path: FxHashMap<String, Arc<ProcessMetadata>>,
+    /// Deduplicates identical icon bitmaps by 64-bit FNV-1a content hash so GPUI never uploads duplicates.
+    icon_pool: FxHashMap<u64, Arc<IconImage>>,
     /// Tracks keys currently queued or in-flight to prevent duplicate work.
     in_flight: FxHashSet<ProcessKey>,
 }
@@ -102,23 +110,36 @@ impl ProcessMetadataCache {
     /// Non-blocking cache lookup. If absent, schedules asynchronous resolution on the worker thread.
     #[must_use]
     pub fn get_or_enqueue(&self, key: ProcessKey) -> Option<Arc<ProcessMetadata>> {
+        self.get_or_enqueue_with_user(key).0
+    }
+
+    /// Non-blocking cache lookup returning both executable metadata and resolved account username.
+    #[must_use]
+    pub fn get_or_enqueue_with_user(
+        &self,
+        key: ProcessKey,
+    ) -> (Option<Arc<ProcessMetadata>>, Option<String>) {
         if key.pid == 0 || key.pid == 4 {
-            return None;
+            return (None, Some("SYSTEM".to_string()));
         }
         {
             let guard = self.state.read();
             if let Some(meta) = guard.by_process.get(&key) {
-                return Some(Arc::clone(meta));
+                let user = guard.by_process_user.get(&key).cloned().flatten();
+                return (Some(Arc::clone(meta)), user);
             }
             if guard.in_flight.contains(&key) {
-                return None;
+                return (None, None);
             }
         }
 
-        let tx = self.tx.as_ref()?;
+        let Some(tx) = self.tx.as_ref() else {
+            return (None, None);
+        };
         let mut guard = self.state.write();
         if let Some(meta) = guard.by_process.get(&key) {
-            return Some(Arc::clone(meta));
+            let user = guard.by_process_user.get(&key).cloned().flatten();
+            return (Some(Arc::clone(meta)), user);
         }
         if guard.in_flight.insert(key) {
             match tx.try_send(key) {
@@ -128,7 +149,7 @@ impl ProcessMetadataCache {
                 }
             }
         }
-        None
+        (None, None)
     }
 
     /// Synchronously resolves metadata for a single PID (useful for on-demand inspector or tests).
@@ -137,14 +158,21 @@ impl ProcessMetadataCache {
         resolve_and_store(&self.state, key)
     }
 
-    /// Evicts entries belonging to exited processes so memory usage stays bounded.
+    /// Evicts entries belonging to exited processes so memory usage stays bounded without
+    /// discarding active executable metadata or causing duplicate GPU icon uploads.
     pub fn retain_active_keys(&self, active: &FxHashSet<ProcessKey>) {
         let mut guard = self.state.write();
         guard.by_process.retain(|k, _| active.contains(k));
+        guard.by_process_user.retain(|k, _| active.contains(k));
         guard.in_flight.retain(|k| active.contains(k));
         if guard.by_exe_path.len() > MAX_PATH_CACHE_ENTRIES {
-            // Simple bound: clear cold path cache; active processes keep their Arcs alive.
-            guard.by_exe_path.clear();
+            // Only evict unreferenced exe paths so live processes keep stable Arc pointers.
+            guard
+                .by_exe_path
+                .retain(|_, arc| Arc::strong_count(arc) > 1);
+        }
+        if guard.icon_pool.len() > MAX_ICON_POOL_ENTRIES {
+            guard.icon_pool.retain(|_, arc| Arc::strong_count(arc) > 1);
         }
     }
 }
@@ -168,6 +196,7 @@ impl Drop for ProcessMetadataCache {
 
 fn resolve_and_store(state: &RwLock<CacheState>, key: ProcessKey) -> Arc<ProcessMetadata> {
     let exe_path = query_process_exe_path(key.pid);
+    let username = query_process_username(key.pid);
 
     if let Some(path) = &exe_path {
         let path_key = path.to_string_lossy().to_ascii_lowercase();
@@ -177,18 +206,29 @@ fn resolve_and_store(state: &RwLock<CacheState>, key: ProcessKey) -> Arc<Process
         if let Some(existing) = existing {
             let mut guard = state.write();
             guard.by_process.insert(key, Arc::clone(&existing));
+            guard.by_process_user.insert(key, username);
             guard.in_flight.remove(&key);
             return existing;
         }
 
         let mut meta = query_version_info(path);
         meta.exe_path = Some(path.clone());
-        meta.icon = extract_small_icon_rgba(path).map(Arc::new);
-        let arc = Arc::new(meta);
+        let raw_icon = extract_small_icon_rgba(path);
 
         let mut guard = state.write();
+        if let Some(icon) = raw_icon {
+            let hash = icon.content_hash();
+            let shared = guard
+                .icon_pool
+                .entry(hash)
+                .or_insert_with(|| Arc::new(icon))
+                .clone();
+            meta.icon = Some(shared);
+        }
+        let arc = Arc::new(meta);
         guard.by_exe_path.insert(path_key, Arc::clone(&arc));
         guard.by_process.insert(key, Arc::clone(&arc));
+        guard.by_process_user.insert(key, username);
         guard.in_flight.remove(&key);
         return arc;
     }
@@ -197,8 +237,86 @@ fn resolve_and_store(state: &RwLock<CacheState>, key: ProcessKey) -> Arc<Process
     let empty = Arc::new(ProcessMetadata::default());
     let mut guard = state.write();
     guard.by_process.insert(key, Arc::clone(&empty));
+    guard.by_process_user.insert(key, username);
     guard.in_flight.remove(&key);
     empty
+}
+
+/// Queries the Windows account username (e.g. `"zakur"` or `"SYSTEM"`) owning `pid`.
+#[must_use]
+pub fn query_process_username(pid: u32) -> Option<String> {
+    if pid == 0 || pid == 4 {
+        return Some("SYSTEM".to_string());
+    }
+    // SAFETY: Limited read-only process handle.
+    let raw_proc = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    let proc_handle = OwnedHandle::new(raw_proc)?;
+
+    let mut raw_token = null_mut();
+    // SAFETY: Valid owned process handle; `raw_token` is output storage.
+    if unsafe { OpenProcessToken(proc_handle.raw(), TOKEN_QUERY, &mut raw_token) } == 0 {
+        return None;
+    }
+    let token = OwnedHandle::new(raw_token)?;
+
+    let mut needed = 0u32;
+    // SAFETY: First call queries required buffer size for `TokenUser`.
+    unsafe {
+        GetTokenInformation(token.raw(), TokenUser, null_mut(), 0, &mut needed);
+    }
+    if needed == 0 || needed > 64 * 1024 {
+        return None;
+    }
+    let mut buf = vec![0u8; needed as usize];
+    // SAFETY: `buf` has exact byte capacity `needed`.
+    if unsafe {
+        GetTokenInformation(
+            token.raw(),
+            TokenUser,
+            buf.as_mut_ptr().cast::<c_void>(),
+            needed,
+            &mut needed,
+        )
+    } == 0
+    {
+        return None;
+    }
+    if (needed as usize) < size_of::<TOKEN_USER>() {
+        return None;
+    }
+    // SAFETY: `buf` begins with a valid `TOKEN_USER` structure populated by Windows.
+    let token_user = unsafe { &*(buf.as_ptr().cast::<TOKEN_USER>()) };
+    let sid = token_user.User.Sid;
+    if sid.is_null() {
+        return None;
+    }
+
+    let mut name_buf = [0u16; 128];
+    let mut name_len = name_buf.len() as u32;
+    let mut domain_buf = [0u16; 128];
+    let mut domain_len = domain_buf.len() as u32;
+    let mut sid_use: SID_NAME_USE = 0;
+    // SAFETY: `sid` points into `buf`; output buffers have exact lengths `name_len` and `domain_len`.
+    let ok = unsafe {
+        LookupAccountSidW(
+            null(),
+            sid,
+            name_buf.as_mut_ptr(),
+            &mut name_len,
+            domain_buf.as_mut_ptr(),
+            &mut domain_len,
+            &mut sid_use,
+        )
+    };
+    if ok == 0 || name_len == 0 {
+        return None;
+    }
+    let account = from_wide_null(&name_buf[..(name_len as usize).min(name_buf.len())]);
+    if account.is_empty() {
+        None
+    } else {
+        Some(account)
+    }
 }
 
 /// Queries the full Win32 executable path of `pid` using `PROCESS_QUERY_LIMITED_INFORMATION`.

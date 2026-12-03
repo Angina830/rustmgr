@@ -1,5 +1,8 @@
-//! Top-level GPUI views (custom titlebar, Processes workspace, Performance dashboard).
+//! Top-level application views and chrome.
 
+pub mod extra_tabs;
 pub mod performance;
 pub mod processes;
+pub mod settings;
+pub mod sidebar;
 pub mod titlebar;

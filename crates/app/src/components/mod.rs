@@ -1,4 +1,3 @@
-//! Reusable GPU-accelerated UI components (vector charts, sparklines, search input).
+//! Reusable GPU-accelerated UI primitives.
 
 pub mod charts;
-pub mod search_input;

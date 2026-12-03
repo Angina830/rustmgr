@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::process::ProcessInfo;
 use crate::telemetry::{
-    CpuTelemetry, DiskTelemetry, GpuTelemetry, MemoryTelemetry, NetworkTelemetry,
+    AppHistoryEntry, CpuTelemetry, DiskTelemetry, GpuTelemetry, MemoryTelemetry, NetworkTelemetry,
     PerformanceHistory,
 };
 
@@ -35,8 +35,11 @@ pub struct SystemSnapshot {
     pub network: NetworkTelemetry,
     /// DXGI VRAM + PDH 3D/Copy/Video/Compute GPU metrics.
     pub gpu: GpuTelemetry,
-    /// Rolling 60-sample history buffers for graphs and sparklines.
+    /// Rolling 60-interval history buffers for graphs and sparklines.
     pub history: PerformanceHistory,
+    /// Session-cumulative resource usage per application for the App History tab.
+    #[serde(default)]
+    pub app_history: Vec<AppHistoryEntry>,
 }
 
 impl SystemSnapshot {
@@ -54,6 +57,7 @@ impl SystemSnapshot {
             network: NetworkTelemetry::default(),
             gpu: GpuTelemetry::default(),
             history: PerformanceHistory::default(),
+            app_history: Vec::new(),
         }
     }
 

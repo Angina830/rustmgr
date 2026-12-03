@@ -311,6 +311,7 @@ mod tests {
             session_id: 1,
             name: name.to_string(),
             cpu_percent: cpu,
+            cpu_time_100ns: 0,
             memory_private_bytes: mem,
             memory_working_set_bytes: mem,
             memory_peak_working_set_bytes: mem,
@@ -327,6 +328,7 @@ mod tests {
             status: ProcessStatus::Running,
             has_visible_window: false,
             category: ProcessCategory::Background,
+            username: None,
             metadata: None,
         }
     }

@@ -5,8 +5,10 @@ pub mod error;
 pub mod failover;
 pub mod poller;
 pub mod process;
+pub mod services;
 pub mod single_instance;
 pub mod snapshot;
+pub mod startup;
 pub mod telemetry;
 pub mod win32;
 

@@ -1,6 +1,6 @@
 //! Pure formatting helpers for telemetry metrics, rates, capacities, and process labels.
 
-use sys_core::process::{ProcessCategory, ProcessPriority, ProcessStatus};
+use sys_core::process::ProcessPriority;
 
 /// Formats a byte count into a concise binary-prefixed string (`B`, `KB`, `MB`, `GB`, `TB`).
 #[must_use]
@@ -148,6 +148,19 @@ pub fn format_uptime(total_seconds: u64) -> String {
     format!("{days}:{hours:02}:{minutes:02}:{seconds:02}")
 }
 
+/// Formats cumulative CPU time in milliseconds as `H:MM:SS` (or `0:00:01` / `450 ms`).
+#[must_use]
+pub fn format_cpu_time_ms(total_ms: u64) -> String {
+    if total_ms < 1_000 {
+        return format!("{total_ms} ms");
+    }
+    let total_secs = total_ms / 1_000;
+    let hours = total_secs / 3_600;
+    let minutes = (total_secs % 3_600) / 60;
+    let seconds = total_secs % 60;
+    format!("{hours}:{minutes:02}:{seconds:02}")
+}
+
 /// Formats a CPU clock speed in MHz into `X.XX GHz` (or `---` if unavailable).
 #[must_use]
 pub fn format_mhz(mhz: u32) -> String {
@@ -173,39 +186,6 @@ pub fn format_count(n: u64) -> String {
         out.push(b as char);
     }
     out
-}
-
-/// Short human-readable label for a [`ProcessStatus`].
-#[must_use]
-pub const fn status_label(status: ProcessStatus) -> &'static str {
-    match status {
-        ProcessStatus::Running => "Running",
-        ProcessStatus::Suspended => "Suspended",
-        ProcessStatus::EfficiencyMode => "Efficiency",
-    }
-}
-
-/// Human-readable section title for a [`ProcessCategory`].
-#[must_use]
-pub const fn category_label(category: ProcessCategory) -> &'static str {
-    match category {
-        ProcessCategory::App => "Apps",
-        ProcessCategory::Background => "Background processes",
-        ProcessCategory::Windows => "Windows processes",
-    }
-}
-
-/// Human-readable label for a [`ProcessPriority`].
-#[must_use]
-pub const fn priority_label(priority: ProcessPriority) -> &'static str {
-    match priority {
-        ProcessPriority::Idle => "Low (Idle)",
-        ProcessPriority::BelowNormal => "Below Normal",
-        ProcessPriority::Normal => "Normal",
-        ProcessPriority::AboveNormal => "Above Normal",
-        ProcessPriority::High => "High",
-        ProcessPriority::Realtime => "Realtime",
-    }
 }
 
 /// Ordered list of all selectable process priorities.

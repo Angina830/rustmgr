@@ -5,7 +5,10 @@ use std::mem::size_of;
 use std::ptr::{null, null_mut};
 
 use serde::{Deserialize, Serialize};
-use windows_sys::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
+use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS};
+use windows_sys::Win32::System::Performance::{
+    PDH_HCOUNTER, PDH_HQUERY, PdhCloseQuery, PdhCollectQueryData, PdhOpenQueryW,
+};
 use windows_sys::Win32::System::ProcessStatus::{GetPerformanceInfo, PERFORMANCE_INFORMATION};
 use windows_sys::Win32::System::Registry::{
     HKEY_LOCAL_MACHINE, KEY_READ, REG_DWORD, REG_SZ, RegOpenKeyExW, RegQueryValueExW,
@@ -16,6 +19,7 @@ use windows_sys::Win32::System::SystemInformation::{
 };
 
 use crate::error::{Result, SysError};
+use crate::telemetry::disk::{add_english_counter, read_pdh_array_with_buf};
 use crate::win32::handle::OwnedRegKey;
 use crate::win32::ntapi::{
     SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION_CLASS, SystemProcessorPerformanceInformation,
@@ -36,8 +40,12 @@ pub struct CpuStaticInfo {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CpuTelemetry {
     pub static_info: CpuStaticInfo,
-    /// Aggregate CPU utilization across all cores (`0.0..=100.0`).
+    /// Aggregate CPU utilization across all cores (`0.0..=100.0`), matching Windows Task Manager
+    /// (`% Processor Utility` when available, falling back to NTAPI active time).
     pub total_percent: f32,
+    /// Live dynamic CPU clock speed in MHz (derived from `% Processor Performance` * base MHz).
+    #[serde(default)]
+    pub current_speed_mhz: u32,
     /// Active kernel-mode utilization excluding idle time (`0.0..=100.0`).
     pub kernel_percent: f32,
     /// User-mode utilization (`0.0..=100.0`).
@@ -55,20 +63,51 @@ pub struct CpuTelemetry {
     pub handle_count: u32,
 }
 
-/// Stateful CPU collector tracking previous kernel/user/idle ticks per logical core.
+/// Stateful CPU collector tracking previous kernel/user/idle ticks per logical core,
+/// augmented with Windows Task Manager's `% Processor Utility` PDH counters.
 pub struct CpuCollector {
     static_info: CpuStaticInfo,
     prev_cores: Vec<SystemProcessorPerformanceInformation>,
+    pdh_query: PDH_HQUERY,
+    utility_counter: PDH_HCOUNTER,
+    perf_counter: PDH_HCOUNTER,
+    pdh_primed: bool,
+    pdh_scratch: Vec<u8>,
 }
+
+// SAFETY: Opaque PDH handles are exclusively owned and accessed via `&mut self`.
+unsafe impl Send for CpuCollector {}
 
 impl CpuCollector {
     /// Creates a new CPU collector and queries static processor topology & model metadata.
     #[must_use]
     pub fn new() -> Self {
         let static_info = query_cpu_static_info();
+        let mut pdh_query: PDH_HQUERY = null_mut();
+        let mut utility_counter: PDH_HCOUNTER = null_mut();
+        let mut perf_counter: PDH_HCOUNTER = null_mut();
+        let mut pdh_primed = false;
+
+        // SAFETY: Standard PDH query open for Windows 10/11 `% Processor Utility`.
+        if unsafe { PdhOpenQueryW(null(), 0, &mut pdh_query) } == ERROR_SUCCESS {
+            utility_counter =
+                add_english_counter(pdh_query, r"\Processor Information(*)\% Processor Utility");
+            perf_counter = add_english_counter(
+                pdh_query,
+                r"\Processor Information(_Total)\% Processor Performance",
+            );
+            // SAFETY: `pdh_query` is open.
+            pdh_primed = unsafe { PdhCollectQueryData(pdh_query) } == ERROR_SUCCESS;
+        }
+
         Self {
             static_info,
             prev_cores: Vec::new(),
+            pdh_query,
+            utility_counter,
+            perf_counter,
+            pdh_primed,
+            pdh_scratch: Vec::with_capacity(8 * 1024),
         }
     }
 
@@ -131,23 +170,91 @@ impl CpuCollector {
             }
         };
 
+        let mut total_percent = pct(total_kernel_active.saturating_add(total_user));
+        let mut kernel_percent = pct(total_kernel_active);
+        let mut user_percent = pct(total_user);
+        let dpc_percent = pct(total_dpc);
+        let interrupt_percent = pct(total_irq);
+        let mut current_speed_mhz = self.static_info.base_speed_mhz;
+
+        // Refine with Windows 10/11 Task Manager's `% Processor Utility` & `% Processor Performance`
+        // so Turbo Boost / P-state frequency scaling matches native Task Manager accurately.
+        if !self.pdh_query.is_null() {
+            // SAFETY: Valid open PDH query handle.
+            let ok = unsafe { PdhCollectQueryData(self.pdh_query) } == ERROR_SUCCESS;
+            if ok && self.pdh_primed {
+                let util_map = read_pdh_array_with_buf(self.utility_counter, &mut self.pdh_scratch);
+                if let Some(&total_util) = util_map.get("_Total") {
+                    let util_clamped = total_util.clamp(0.0, 100.0) as f32;
+                    let nt_active = kernel_percent + user_percent;
+                    if nt_active > 0.05 {
+                        let k_share = (kernel_percent / nt_active).clamp(0.0, 1.0);
+                        kernel_percent = util_clamped * k_share;
+                        user_percent = (util_clamped - kernel_percent).max(0.0);
+                    } else {
+                        user_percent = util_clamped;
+                        kernel_percent = 0.0;
+                    }
+                    total_percent = util_clamped;
+
+                    // Update per-core percentages from `"<group>,<core>"` instances when present.
+                    for (inst, &val) in &util_map {
+                        if let Some((grp_s, core_s)) = inst.split_once(',')
+                            && let (Ok(grp), Ok(core)) = (grp_s.parse::<usize>(), core_s.parse::<usize>())
+                        {
+                            let idx = grp.saturating_mul(64).saturating_add(core);
+                            if let Some(slot) = per_core_percent.get_mut(idx) {
+                                *slot = val.clamp(0.0, 100.0) as f32;
+                            }
+                        }
+                    }
+                }
+
+                let perf_map = read_pdh_array_with_buf(self.perf_counter, &mut self.pdh_scratch);
+                if let Some(&perf_pct) = perf_map.get("_Total")
+                    && perf_pct > 5.0
+                    && self.static_info.base_speed_mhz > 0
+                {
+                    let scaled = (f64::from(self.static_info.base_speed_mhz) * (perf_pct / 100.0))
+                        .round()
+                        .clamp(100.0, 15_000.0) as u32;
+                    current_speed_mhz = scaled;
+                }
+            } else if ok {
+                self.pdh_primed = true;
+            }
+        }
+
         let (process_count, thread_count, handle_count) = query_system_counts();
         // SAFETY: `GetTickCount64` has no preconditions.
         let uptime_seconds = unsafe { GetTickCount64() } / 1000;
 
         Ok(CpuTelemetry {
             static_info: self.static_info.clone(),
-            total_percent: pct(total_kernel_active.saturating_add(total_user)),
-            kernel_percent: pct(total_kernel_active),
-            user_percent: pct(total_user),
-            dpc_percent: pct(total_dpc),
-            interrupt_percent: pct(total_irq),
+            total_percent,
+            current_speed_mhz,
+            kernel_percent,
+            user_percent,
+            dpc_percent,
+            interrupt_percent,
             per_core_percent,
             uptime_seconds,
             process_count,
             thread_count,
             handle_count,
         })
+    }
+}
+
+impl Drop for CpuCollector {
+    fn drop(&mut self) {
+        if !self.pdh_query.is_null() {
+            // SAFETY: Closes owned PDH query handle once.
+            unsafe {
+                PdhCloseQuery(self.pdh_query);
+            }
+            self.pdh_query = null_mut();
+        }
     }
 }
 

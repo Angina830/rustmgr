@@ -11,7 +11,10 @@ pub mod ring_buffer;
 pub use cpu::{CpuCollector, CpuStaticInfo, CpuTelemetry};
 pub use disk::{DiskCollector, DiskTelemetry, LogicalVolumeInfo, PhysicalDiskTelemetry};
 pub use gpu::{GpuAdapterTelemetry, GpuCollector, GpuTelemetry};
-pub use live::{LiveSystemCollector, PerformanceHistory};
+pub use live::{
+    AppHistoryEntry, DiskDeviceHistory, LiveSystemCollector, NetworkDeviceHistory,
+    PerformanceHistory,
+};
 pub use memory::{MemoryTelemetry, collect_memory_telemetry};
 pub use network::{NetworkCollector, NetworkInterfaceTelemetry, NetworkTelemetry};
 pub use ring_buffer::{DEFAULT_HISTORY_CAPACITY, RingBuffer};

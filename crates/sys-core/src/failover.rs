@@ -8,6 +8,7 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::ptr::{null, null_mut};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -15,6 +16,45 @@ use tracing::error;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, VK_LSHIFT, VK_RSHIFT, VK_SHIFT,
 };
+use windows_sys::Win32::UI::Shell::ShellExecuteW;
+use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+use crate::error::{Result, SysError};
+use crate::win32::strings::to_wide_null;
+
+/// Launches native Windows Task Manager (`%SystemRoot%\System32\taskmgr.exe`) via `ShellExecuteW`
+/// so UAC elevation is handled cleanly even when `rustmgr` is running non-elevated.
+pub fn launch_native_taskmgr() -> Result<()> {
+    let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+    let taskmgr_path = PathBuf::from(sys_root).join("System32").join("taskmgr.exe");
+    let target = if taskmgr_path.exists() {
+        taskmgr_path.to_string_lossy().into_owned()
+    } else {
+        "taskmgr.exe".to_string()
+    };
+
+    let verb = to_wide_null("open");
+    let file = to_wide_null(&target);
+    // SAFETY: NUL-terminated UTF-16 pointers.
+    let res = unsafe {
+        ShellExecuteW(
+            null_mut(),
+            verb.as_ptr(),
+            file.as_ptr(),
+            null(),
+            null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    let code = res as isize;
+    if code <= 32 {
+        return Err(SysError::Win32 {
+            code: code.max(0) as u32,
+            context: format!("ShellExecuteW('{target}')"),
+        });
+    }
+    Ok(())
+}
 
 /// Returns `true` if either Shift key is currently held down.
 ///

@@ -1,33 +1,49 @@
-//! Root GPUI application entity wiring `sys-core` telemetry, process actions,
-//! single-instance activation IPC, theme switching, and all views together.
+//! Root GPUI application view wiring `sys-core` telemetry, process/service/startup
+//! management, single-instance activation IPC, `gpui-component` theming/dialogs/notifications,
+//! continuous smooth chart scrolling, motion animations (sidebar, inspector, group expand,
+//! smooth wheel scrolling, tab transitions), resizable columns, and native Windows caption controls.
 
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    App, Context, Entity, FocusHandle, Focusable, IntoElement, KeyBinding, MouseButton, Pixels,
-    Point, Render, SharedString, Subscription, UniformListScrollHandle, Window, actions, div,
-    prelude::*, px,
+    Animation, AnimationExt as _, App, Context, Entity, FocusHandle, Focusable, IntoElement,
+    KeyBinding, MouseButton, MouseMoveEvent, Render, ScrollDelta, ScrollWheelEvent, SharedString,
+    Subscription, UniformListScrollHandle, Window, actions, div, point, prelude::*, px,
 };
-use rustc_hash::FxHashSet;
+use gpui_component::animation::cubic_bezier;
+use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::input::{InputEvent, InputState};
+use gpui_component::notification::{Notification, NotificationType};
+use gpui_component::{Icon, Root, Sizable as _, WindowExt as _, h_flex, v_flex};
+use rustc_hash::{FxHashMap, FxHashSet};
+use sys_core::failover::launch_native_taskmgr;
 use sys_core::poller::{PollerConfig, TelemetryPoller};
 use sys_core::process::{
-    ProcessInfo, ProcessKey, ProcessPriority, ProcessSearcher, ProcessSortColumn, ProcessStatus,
-    SortDirection, get_affinity, get_priority, kill_process, kill_process_tree, open_file_location,
-    resume_process, set_affinity, set_efficiency_mode, set_priority, suspend_process,
+    ProcessInfo, ProcessKey, ProcessPriority, ProcessSearcher, ProcessSortColumn, SortDirection,
+    get_affinity, get_priority, is_windows_explorer, kill_process, kill_process_tree,
+    open_file_location, restart_explorer, resume_process, run_new_task, set_affinity,
+    set_current_process_windows_topmost, set_efficiency_mode, set_priority, suspend_process,
+};
+use sys_core::services::{
+    ServiceInfo, enumerate_services, restart_service, start_service, stop_service,
 };
 use sys_core::single_instance::{IpcCommand, SingleInstanceGuard};
 use sys_core::snapshot::SystemSnapshot;
+use sys_core::startup::{
+    StartupEntry, StartupSource, enumerate_startup_entries, set_startup_enabled,
+};
 
-use crate::components::search_input::{SearchChanged, SearchInput, bind_search_input_keys};
-use crate::format::{format_count, format_percent_int, priority_label};
+use crate::assets::{AppIcon, TabularStyled as _, tabular_font_features};
+use crate::format::{format_count, format_percent_int, format_uptime};
+use crate::i18n::{Language, priority_label_i18n, tr};
 use crate::icons::IconCache;
 use crate::process_model::{
-    ProcessProjectionInput, ProcessViewMode, ProjectedProcessList, UiSortColumn,
-    project_process_rows,
+    PinnedTarget, ProcessProjectionInput, ProcessViewMode, ProjectedProcessList, UiSortColumn,
+    find_target_row_index, project_process_rows,
 };
-use crate::theme::{AppPreferences, ThemePalette, ThemeStyle};
+use crate::theme::{AppPreferences, ColorMode, ProcessColumnWidths, ThemePalette, ThemeStyle};
 use crate::views;
 
 actions!(
@@ -40,14 +56,23 @@ actions!(
         KillSelectedProcess,
         TabProcesses,
         TabPerformance,
+        TabAppHistory,
+        TabStartup,
+        TabUsers,
+        TabDetails,
+        TabServices,
+        TabSettings,
+        ToggleSidebar,
         CycleThemeStyle,
         ToggleColorMode,
+        RunNewTaskAction,
+        ToggleAlwaysOnTop,
+        OpenNativeTaskMgr,
     ]
 );
 
 /// Registers all global application keybindings.
 pub fn bind_app_keys(cx: &mut App) {
-    bind_search_input_keys(cx);
     let ctx = Some("RustMgr");
     cx.bind_keys([
         KeyBinding::new("ctrl-f", FocusSearch, ctx),
@@ -57,28 +82,65 @@ pub fn bind_app_keys(cx: &mut App) {
         KeyBinding::new("delete", KillSelectedProcess, ctx),
         KeyBinding::new("ctrl-1", TabProcesses, ctx),
         KeyBinding::new("ctrl-2", TabPerformance, ctx),
+        KeyBinding::new("ctrl-3", TabAppHistory, ctx),
+        KeyBinding::new("ctrl-4", TabStartup, ctx),
+        KeyBinding::new("ctrl-5", TabUsers, ctx),
+        KeyBinding::new("ctrl-6", TabDetails, ctx),
+        KeyBinding::new("ctrl-7", TabServices, ctx),
+        KeyBinding::new("ctrl-,", TabSettings, ctx),
+        KeyBinding::new("ctrl-b", ToggleSidebar, ctx),
         KeyBinding::new("ctrl-shift-t", CycleThemeStyle, ctx),
         KeyBinding::new("ctrl-shift-d", ToggleColorMode, ctx),
+        KeyBinding::new("ctrl-n", RunNewTaskAction, ctx),
+        KeyBinding::new("ctrl-t", ToggleAlwaysOnTop, ctx),
+        KeyBinding::new("ctrl-shift-m", OpenNativeTaskMgr, ctx),
     ]);
 }
 
-/// Primary sidebar navigation section (strictly Phases 0–2 implemented in `sys-core`).
+/// Primary sidebar navigation section.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum ActiveTab {
     #[default]
     Processes,
     Performance,
+    AppHistory,
+    Startup,
+    Users,
+    Details,
+    Services,
+    Settings,
 }
 
-/// Selected subsystem inside the Performance dashboard.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+/// Selected subsystem or individual device inside the Performance dashboard.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub enum PerfResource {
     #[default]
     Cpu,
     Memory,
-    Disk,
-    Network,
-    Gpu,
+    Disk(String),
+    Network(u64),
+    Gpu(usize),
+}
+
+impl PerfResource {
+    /// Stable numeric key for GPUI element & animation IDs.
+    #[must_use]
+    pub fn anim_key(&self) -> u64 {
+        match self {
+            Self::Cpu => 1,
+            Self::Memory => 2,
+            Self::Disk(name) => {
+                let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+                for &b in name.as_bytes() {
+                    h ^= u64::from(b);
+                    h = h.wrapping_mul(0x0100_0000_01b3);
+                }
+                0x1000_0000_0000_0000 | (h & 0x0FFF_FFFF_FFFF_FFFF)
+            }
+            Self::Network(luid) => 0x2000_0000_0000_0000 | (*luid & 0x0FFF_FFFF_FFFF_FFFF),
+            Self::Gpu(idx) => 0x3000_0000_0000_0000 | (*idx as u64),
+        }
+    }
 }
 
 /// Display mode for the CPU graph in the Performance view.
@@ -89,37 +151,143 @@ pub enum CpuChartView {
     PerCore,
 }
 
-/// Active right-click context menu over a process row.
-#[derive(Debug, Clone)]
-pub struct ContextMenuState {
-    pub pid: u32,
-    pub process_name: String,
-    pub exe_path: Option<PathBuf>,
-    pub status: ProcessStatus,
-    pub current_priority: Option<ProcessPriority>,
-    pub position: Point<Pixels>,
-    pub show_priority_list: bool,
+/// Interactively resizable column identifier in the Processes table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ResizableColumn {
+    Name,
+    Pid,
+    Status,
+    Cpu,
+    Memory,
+    Disk,
+    Gpu,
+    Threads,
 }
 
-/// Interactive CPU affinity editor dialog state.
+/// Active Settings group filter tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum SettingsCategory {
+    #[default]
+    All,
+    Appearance,
+    Processes,
+    Telemetry,
+    System,
+    Shortcuts,
+}
+
+/// Sortable column in the App History tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum AppHistorySort {
+    Name,
+    #[default]
+    CpuTime,
+    DiskRead,
+    DiskWrite,
+    PeakMemory,
+}
+
+/// Sortable column in the Details tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum DetailsSort {
+    Name,
+    Pid,
+    Status,
+    User,
+    #[default]
+    Cpu,
+    PrivateMem,
+    WorkingSet,
+    Threads,
+    Handles,
+    Priority,
+}
+
+/// State filter for the Services tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ServiceFilter {
+    #[default]
+    All,
+    Running,
+    Stopped,
+}
+
+/// Shared mutable entity state for the native `Dialog` CPU Affinity editor.
 #[derive(Debug, Clone)]
-pub struct AffinityModalState {
+pub struct AffinityEditorState {
     pub pid: u32,
     pub process_name: String,
     pub system_mask: usize,
     pub selected_mask: usize,
 }
 
-/// Transient feedback toast rendered in the bottom-right corner.
-#[derive(Debug, Clone)]
-pub struct StatusBanner {
-    pub message: SharedString,
-    pub is_error: bool,
-    pub expires_at: Instant,
+/// Shared mutable entity state for the `Run new task` dialog.
+#[derive(Debug, Clone, Default)]
+pub struct RunTaskDialogState {
+    pub elevated: bool,
+}
+
+/// Lightweight cubic ease-out scalar tween used for sidebar, inspector, group expand, and smooth scroll.
+#[derive(Debug, Clone, Copy)]
+struct ScalarAnim {
+    from: f32,
+    to: f32,
+    started_at: Instant,
+    duration_ms: f32,
+}
+
+impl ScalarAnim {
+    fn stationary(value: f32) -> Self {
+        Self {
+            from: value,
+            to: value,
+            started_at: Instant::now() - Duration::from_secs(1),
+            duration_ms: 1.0,
+        }
+    }
+
+    fn between(from: f32, to: f32, duration_ms: f32) -> Self {
+        Self {
+            from,
+            to,
+            started_at: Instant::now(),
+            duration_ms: duration_ms.max(1.0),
+        }
+    }
+
+    fn animate_to(&mut self, target: f32, duration_ms: f32) {
+        let cur = self.value();
+        if (cur - target).abs() < 0.001 && (self.to - target).abs() < 0.001 {
+            self.from = target;
+            self.to = target;
+            return;
+        }
+        self.from = cur;
+        self.to = target;
+        self.started_at = Instant::now();
+        self.duration_ms = duration_ms.max(1.0);
+    }
+
+    fn value(&self) -> f32 {
+        let elapsed_ms = self.started_at.elapsed().as_secs_f32() * 1000.0;
+        let t = (elapsed_ms / self.duration_ms).clamp(0.0, 1.0);
+        // Cubic ease-out
+        let eased = 1.0 - (1.0 - t).powi(3);
+        self.from + (self.to - self.from) * eased
+    }
+
+    fn is_active(&self) -> bool {
+        (self.to - self.from).abs() > 0.001
+            && self.started_at.elapsed().as_secs_f32() * 1000.0 < self.duration_ms
+    }
 }
 
 /// Preset update speed choices matching Windows Task Manager.
 pub const UPDATE_SPEEDS_MS: [(u64, &str); 3] = [(500, "0.5s"), (1000, "1.0s"), (2000, "2.0s")];
+
+const SIDEBAR_EXPANDED_WIDTH: f32 = 228.0;
+const SIDEBAR_COLLAPSED_WIDTH: f32 = 52.0;
+const MOTION_DURATION_MS: f32 = 180.0;
 
 /// Root GPUI view entity for `rustmgr`.
 pub struct RustMgrApp {
@@ -127,6 +295,8 @@ pub struct RustMgrApp {
     pub(crate) poller: TelemetryPoller,
     pub(crate) _single_instance: Option<SingleInstanceGuard>,
     pub(crate) snapshot: Arc<SystemSnapshot>,
+    pub(crate) last_tick_at: Instant,
+    pub(crate) tick_interval_ms: f32,
     pub(crate) prefs: AppPreferences,
     pub(crate) palette: ThemePalette,
     pub(crate) active_tab: ActiveTab,
@@ -135,27 +305,51 @@ pub struct RustMgrApp {
     pub(crate) view_mode: ProcessViewMode,
     pub(crate) sort_column: UiSortColumn,
     pub(crate) sort_direction: SortDirection,
-    pub(crate) search_input: Entity<SearchInput>,
+    pub(crate) search_input: Entity<InputState>,
     pub(crate) search_query: SharedString,
     pub(crate) searcher: ProcessSearcher,
     pub(crate) expanded_groups: FxHashSet<String>,
+    group_anims: FxHashMap<String, ScalarAnim>,
     pub(crate) collapsed_tree_nodes: FxHashSet<ProcessKey>,
     pub(crate) projected: ProjectedProcessList,
     pub(crate) projected_dirty: bool,
     pub(crate) selected_process: Option<ProcessKey>,
+    pub(crate) selected_group_key: Option<String>,
+    pub(crate) selected_priority: Option<(u32, ProcessPriority)>,
+    pinned_anchor: Option<(PinnedTarget, usize)>,
+    pub(crate) closing_inspector_snapshot: Option<ProcessInfo>,
+    sidebar_width_anim: ScalarAnim,
+    inspector_anim: ScalarAnim,
+    scroll_smooth_anim: ScalarAnim,
+    scroll_smooth_active: bool,
+    pub(crate) resizing_column: Option<(ResizableColumn, f32, f32)>,
     pub(crate) scroll_handle: UniformListScrollHandle,
-    pub(crate) scrollbar_drag_y: Option<Pixels>,
     pub(crate) icon_cache: IconCache,
-    pub(crate) context_menu: Option<ContextMenuState>,
-    pub(crate) affinity_modal: Option<AffinityModalState>,
-    pub(crate) banner: Option<StatusBanner>,
     pub(crate) is_paused: bool,
-    pub(crate) show_details_strip: bool,
+
+    // Extra sidebar tabs & Settings state
+    pub(crate) settings_category: SettingsCategory,
+    pub(crate) extra_search_input: Entity<InputState>,
+    pub(crate) extra_search_query: SharedString,
+    pub(crate) app_history_sort: (AppHistorySort, SortDirection),
+    pub(crate) app_history_scroll_handle: UniformListScrollHandle,
+    pub(crate) startup_entries: Option<Vec<StartupEntry>>,
+    pub(crate) selected_startup_key: Option<(StartupSource, String)>,
+    pub(crate) startup_scroll_handle: UniformListScrollHandle,
+    pub(crate) expanded_users: FxHashSet<String>,
+    pub(crate) users_scroll_handle: UniformListScrollHandle,
+    pub(crate) details_sort: (DetailsSort, SortDirection),
+    pub(crate) details_scroll_handle: UniformListScrollHandle,
+    pub(crate) services_list: Option<Vec<ServiceInfo>>,
+    pub(crate) services_filter: ServiceFilter,
+    pub(crate) selected_service_name: Option<String>,
+    pub(crate) services_scroll_handle: UniformListScrollHandle,
+
     pub(crate) _subscriptions: Vec<Subscription>,
 }
 
 impl RustMgrApp {
-    /// Initializes the live `TelemetryPoller`, theme, search input, and IPC activation hook.
+    /// Initializes the live `TelemetryPoller`, theme, inputs, motion animators, and IPC hook.
     pub fn new(
         prefs: AppPreferences,
         initial_tab: ActiveTab,
@@ -164,11 +358,17 @@ impl RustMgrApp {
         cx: &mut Context<Self>,
     ) -> Self {
         let palette = ThemePalette::for_theme(prefs.theme);
+        palette.apply_to_gpui_theme(cx);
         window.set_background_appearance(palette.window_background);
 
+        if prefs.always_on_top {
+            let _ = set_current_process_windows_topmost(true);
+        }
+
+        let poll_ms = prefs.poll_interval_ms.clamp(250, 5000);
         let (wake_tx, wake_rx) = flume::bounded::<()>(1);
         let poller = TelemetryPoller::start_live(PollerConfig {
-            interval: Duration::from_millis(prefs.poll_interval_ms.clamp(250, 5000)),
+            interval: Duration::from_millis(poll_ms),
             start_paused: false,
             on_snapshot: Some(Arc::new(move || {
                 let _ = wake_tx.try_send(());
@@ -178,17 +378,23 @@ impl RustMgrApp {
 
         let initial_snapshot = poller.snapshot();
 
-        // Event-driven wakeup task: updates UI immediately whenever background poller publishes.
         cx.spawn(async move |this, cx| {
             while wake_rx.recv_async().await.is_ok() {
                 let updated = this.update(cx, |app, cx| {
-                    app.snapshot = app.poller.snapshot();
-                    app.projected_dirty = true;
-                    if let Some(banner) = &app.banner
-                        && Instant::now() >= banner.expires_at
-                    {
-                        app.banner = None;
+                    let now = Instant::now();
+                    let measured_ms = now.duration_since(app.last_tick_at).as_secs_f32() * 1000.0;
+                    let target_ms = app.prefs.poll_interval_ms as f32;
+                    if measured_ms >= target_ms * 0.5 && measured_ms <= target_ms * 1.8 {
+                        app.tick_interval_ms =
+                            (app.tick_interval_ms * 0.7 + measured_ms * 0.3)
+                                .clamp(target_ms * 0.75, target_ms * 1.35);
+                    } else {
+                        app.tick_interval_ms = target_ms;
                     }
+                    app.snapshot = app.poller.snapshot();
+                    app.last_tick_at = now;
+                    app.prune_stale_state();
+                    app.projected_dirty = true;
                     cx.notify();
                 });
                 if updated.is_err() {
@@ -198,8 +404,6 @@ impl RustMgrApp {
         })
         .detach();
 
-        // Bridge single-instance Named Pipe IPC commands so launching a second `rustmgr.exe`
-        // immediately brings this window to the foreground.
         if let Some(guard) = &single_instance {
             let ipc_rx = guard.commands().clone();
             let (ipc_async_tx, ipc_async_rx) = flume::unbounded::<IpcCommand>();
@@ -223,7 +427,9 @@ impl RustMgrApp {
                         if let IpcCommand::Activate { args } = &cmd {
                             let _ = this.update(cx, |app, cx| {
                                 if args.iter().any(|a| a.contains("performance")) {
-                                    app.active_tab = ActiveTab::Performance;
+                                    app.set_active_tab(ActiveTab::Performance, cx);
+                                } else if args.iter().any(|a| a.contains("settings")) {
+                                    app.set_active_tab(ActiveTab::Settings, cx);
                                 }
                                 cx.notify();
                             });
@@ -237,23 +443,52 @@ impl RustMgrApp {
             .detach();
         }
 
-        let search_palette = palette.clone();
+        let s = tr(prefs.language);
         let search_input = cx.new(|cx| {
-            SearchInput::new("Search name, PID, description, path…", search_palette, cx)
+            InputState::new(window, cx)
+                .placeholder(s.search_placeholder)
+                .clean_on_escape()
+        });
+        let extra_search_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(s.search_placeholder)
+                .clean_on_escape()
         });
 
-        let search_sub = cx.subscribe(&search_input, |this, _input, event: &SearchChanged, cx| {
-            this.search_query = event.0.clone();
-            this.projected_dirty = true;
-            this.scroll_handle.scroll_to_item(0, gpui::ScrollStrategy::Top);
-            cx.notify();
-        });
+        let search_sub =
+            cx.subscribe(&search_input, |this, input, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.search_query = input.read(cx).value();
+                    this.pinned_anchor = None;
+                    this.scroll_smooth_active = false;
+                    this.projected_dirty = true;
+                    this.scroll_handle
+                        .scroll_to_item(0, gpui::ScrollStrategy::Top);
+                    cx.notify();
+                }
+            });
 
-        Self {
+        let extra_search_sub =
+            cx.subscribe(&extra_search_input, |this, input, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.extra_search_query = input.read(cx).value();
+                    cx.notify();
+                }
+            });
+
+        let initial_sidebar_w = if prefs.sidebar_collapsed {
+            SIDEBAR_COLLAPSED_WIDTH
+        } else {
+            SIDEBAR_EXPANDED_WIDTH
+        };
+
+        let mut app = Self {
             focus_handle: cx.focus_handle(),
             poller,
             _single_instance: single_instance,
             snapshot: initial_snapshot,
+            last_tick_at: Instant::now(),
+            tick_interval_ms: poll_ms as f32,
             prefs,
             palette,
             active_tab: initial_tab,
@@ -266,27 +501,116 @@ impl RustMgrApp {
             search_query: SharedString::default(),
             searcher: ProcessSearcher::new(),
             expanded_groups: FxHashSet::default(),
+            group_anims: FxHashMap::default(),
             collapsed_tree_nodes: FxHashSet::default(),
             projected: ProjectedProcessList::default(),
             projected_dirty: true,
             selected_process: None,
+            selected_group_key: None,
+            selected_priority: None,
+            pinned_anchor: None,
+            closing_inspector_snapshot: None,
+            sidebar_width_anim: ScalarAnim::stationary(initial_sidebar_w),
+            inspector_anim: ScalarAnim::stationary(0.0),
+            scroll_smooth_anim: ScalarAnim::stationary(0.0),
+            scroll_smooth_active: false,
+            resizing_column: None,
             scroll_handle: UniformListScrollHandle::new(),
-            scrollbar_drag_y: None,
             icon_cache: IconCache::new(),
-            context_menu: None,
-            affinity_modal: None,
-            banner: None,
             is_paused: false,
-            show_details_strip: true,
-            _subscriptions: vec![search_sub],
+            settings_category: SettingsCategory::All,
+            extra_search_input,
+            extra_search_query: SharedString::default(),
+            app_history_sort: (AppHistorySort::CpuTime, SortDirection::Descending),
+            app_history_scroll_handle: UniformListScrollHandle::new(),
+            startup_entries: None,
+            selected_startup_key: None,
+            startup_scroll_handle: UniformListScrollHandle::new(),
+            expanded_users: FxHashSet::default(),
+            users_scroll_handle: UniformListScrollHandle::new(),
+            details_sort: (DetailsSort::Cpu, SortDirection::Descending),
+            details_scroll_handle: UniformListScrollHandle::new(),
+            services_list: None,
+            services_filter: ServiceFilter::All,
+            selected_service_name: None,
+            services_scroll_handle: UniformListScrollHandle::new(),
+            _subscriptions: vec![search_sub, extra_search_sub],
+        };
+
+        if initial_tab == ActiveTab::Startup {
+            app.refresh_startup_entries(cx);
+        } else if initial_tab == ActiveTab::Services {
+            app.refresh_services_list(cx);
+        }
+
+        app
+    }
+
+    /// Prunes exited process keys from sets so long-running sessions never grow unbounded.
+    fn prune_stale_state(&mut self) {
+        if self.collapsed_tree_nodes.len() > 64 {
+            let live: FxHashSet<ProcessKey> =
+                self.snapshot.processes.iter().map(ProcessInfo::key).collect();
+            self.collapsed_tree_nodes.retain(|k| live.contains(k));
+        }
+        // If selected process exited, keep closing snapshot briefly and animate inspector shut.
+        if let Some(sel_key) = self.selected_process {
+            let still_alive = self.snapshot.processes.iter().any(|p| p.key() == sel_key);
+            if !still_alive {
+                self.selected_process = None;
+                self.selected_priority = None;
+                self.pinned_anchor = None;
+                self.inspector_anim.animate_to(0.0, MOTION_DURATION_MS);
+            }
         }
     }
 
-    /// Recomputes cached process rows only when underlying data, sorting, search, or expansion changed.
+    /// Computes linear horizontal scroll progress `0.0..=1.0` across the active telemetry
+    /// poll interval for C1-smooth oscilloscope scrolling (zero ease-out stall or tick jump).
+    #[must_use]
+    pub(crate) fn chart_transition_t(&self) -> f32 {
+        if self.is_paused {
+            return 1.0;
+        }
+        let elapsed_ms = self.last_tick_at.elapsed().as_secs_f32() * 1000.0;
+        (elapsed_ms / self.tick_interval_ms.max(100.0)).clamp(0.0, 1.0)
+    }
+
+    /// Returns the smoothly animated left sidebar width in logical pixels (`52.0..=212.0`).
+    #[must_use]
+    pub(crate) fn animated_sidebar_width(&self) -> f32 {
+        self.sidebar_width_anim.value()
+    }
+
+    /// Returns the smoothly animated right Process Inspector openness fraction (`0.0..=1.0`).
+    #[must_use]
+    pub(crate) fn animated_inspector_fraction(&self) -> f32 {
+        self.inspector_anim.value()
+    }
+
+    /// Recomputes cached process rows only when underlying data, sorting, search, or animations changed.
     pub(crate) fn ensure_projected(&mut self) {
-        if !self.projected_dirty {
+        if !self.projected_dirty && self.group_anims.is_empty() {
             return;
         }
+
+        // Advance active group expand/collapse animations and prune finished entries.
+        let mut group_progress: FxHashMap<String, f32> = FxHashMap::default();
+        self.group_anims.retain(|key, anim| {
+            let v = anim.value();
+            let active = anim.is_active();
+            if active {
+                group_progress.insert(key.clone(), v);
+            }
+            active
+        });
+
+        let pinned_ref = if self.prefs.keep_selected_in_place {
+            self.pinned_anchor.as_ref().map(|(t, idx)| (t, *idx))
+        } else {
+            None
+        };
+
         self.projected = project_process_rows(
             ProcessProjectionInput {
                 processes: &self.snapshot.processes,
@@ -296,10 +620,23 @@ impl RustMgrApp {
                 sort_direction: self.sort_direction,
                 search_query: self.search_query.as_ref(),
                 expanded_groups: &self.expanded_groups,
+                group_anim_progress: &group_progress,
                 collapsed_tree_nodes: &self.collapsed_tree_nodes,
+                group_by_type: self.prefs.group_by_type,
+                exclude_idle_process: true,
+                pinned_anchor: pinned_ref,
             },
             &mut self.searcher,
         );
+
+        // Keep pinned anchor synchronized with actual resulting index if constrained by section bounds.
+        if let Some((target, _)) = &self.pinned_anchor
+            && let Some(actual_idx) =
+                find_target_row_index(&self.projected.rows, &self.snapshot.processes, target)
+        {
+            self.pinned_anchor = Some((target.clone(), actual_idx));
+        }
+
         self.projected_dirty = false;
     }
 
@@ -308,6 +645,168 @@ impl RustMgrApp {
     pub(crate) fn selected_process_info(&self) -> Option<&ProcessInfo> {
         let key = self.selected_process?;
         self.snapshot.processes.iter().find(|p| p.key() == key)
+    }
+
+    /// Selects a process row or grouped executable header, updating pinned anchor and inspector motion.
+    pub(crate) fn select_process_row(
+        &mut self,
+        key: Option<ProcessKey>,
+        pid: Option<u32>,
+        group_key: Option<String>,
+        row_idx: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        if key.is_none() && self.selected_process.is_some() {
+            self.closing_inspector_snapshot = self.selected_process_info().cloned();
+        }
+        self.selected_process = key;
+        self.selected_group_key = group_key.clone();
+        self.selected_priority = None;
+
+        if let Some(info) = self.selected_process_info().cloned() {
+            self.closing_inspector_snapshot = Some(info);
+        }
+
+        let target = group_key
+            .map(PinnedTarget::Group)
+            .or_else(|| key.map(PinnedTarget::Process));
+        if self.prefs.keep_selected_in_place {
+            if let Some(t) = target {
+                let idx = row_idx
+                    .or_else(|| {
+                        find_target_row_index(&self.projected.rows, &self.snapshot.processes, &t)
+                    })
+                    .unwrap_or(0);
+                self.pinned_anchor = Some((t, idx));
+            } else {
+                self.pinned_anchor = None;
+            }
+        } else {
+            self.pinned_anchor = None;
+        }
+
+        let want_inspector = self.prefs.show_process_inspector && self.selected_process.is_some();
+        self.inspector_anim
+            .animate_to(if want_inspector { 1.0 } else { 0.0 }, MOTION_DURATION_MS);
+        cx.notify();
+
+        if let Some(pid) = pid {
+            cx.spawn(async move |this, cx| {
+                let prio = cx
+                    .background_executor()
+                    .spawn(async move { get_priority(pid).ok() })
+                    .await;
+                if let Some(prio) = prio {
+                    let _ = this.update(cx, |app, cx| {
+                        if app.selected_process.is_some_and(|k| k.pid == pid) {
+                            app.selected_priority = Some((pid, prio));
+                            cx.notify();
+                        }
+                    });
+                }
+            })
+            .detach();
+        }
+    }
+
+    /// Smoothly eases discrete mouse-wheel scrolling on the Processes table without double-scrolling.
+    pub(crate) fn handle_smooth_process_wheel(
+        &mut self,
+        ev: &ScrollWheelEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Trackpad pixel scrolls are already silky smooth; ease discrete mouse-wheel line steps.
+        if !matches!(ev.delta, ScrollDelta::Lines(_)) {
+            self.scroll_smooth_active = false;
+            return;
+        }
+        let delta_y = f32::from(ev.delta.pixel_delta(window.line_height()).y);
+        if delta_y.abs() < 0.5 {
+            return;
+        }
+
+        let base = self.scroll_handle.0.borrow().base_handle.clone();
+        let offset = base.offset();
+        let max_y = f32::from(base.max_offset().height).max(0.0);
+        if max_y <= 0.5 {
+            return;
+        }
+
+        let (start_y, target_y) = if self.scroll_smooth_active {
+            let cur = self.scroll_smooth_anim.value();
+            (cur, (self.scroll_smooth_anim.to + delta_y).clamp(-max_y, 0.0))
+        } else {
+            let pre_jump = (f32::from(offset.y) - delta_y).clamp(-max_y, 0.0);
+            (pre_jump, (pre_jump + delta_y).clamp(-max_y, 0.0))
+        };
+
+        base.set_offset(point(offset.x, px(start_y)));
+        self.scroll_smooth_anim = ScalarAnim::between(start_y, target_y, 130.0);
+        self.scroll_smooth_active = true;
+        window.request_animation_frame();
+        cx.notify();
+    }
+
+    /// Starts an interactive column width drag operation.
+    pub(crate) fn begin_column_resize(
+        &mut self,
+        col: ResizableColumn,
+        start_x: f32,
+        start_width: f32,
+        cx: &mut Context<Self>,
+    ) {
+        self.resizing_column = Some((col, start_x, start_width));
+        cx.notify();
+    }
+
+    /// Resets a single column back to its default width.
+    pub(crate) fn reset_single_column_width(
+        &mut self,
+        col: ResizableColumn,
+        cx: &mut Context<Self>,
+    ) {
+        let def = ProcessColumnWidths::default();
+        match col {
+            ResizableColumn::Name => self.prefs.column_widths.name = def.name,
+            ResizableColumn::Pid => self.prefs.column_widths.pid = def.pid,
+            ResizableColumn::Status => self.prefs.column_widths.status = def.status,
+            ResizableColumn::Cpu => self.prefs.column_widths.cpu = def.cpu,
+            ResizableColumn::Memory => self.prefs.column_widths.memory = def.memory,
+            ResizableColumn::Disk => self.prefs.column_widths.disk = def.disk,
+            ResizableColumn::Gpu => self.prefs.column_widths.gpu = def.gpu,
+            ResizableColumn::Threads => self.prefs.column_widths.threads = def.threads,
+        }
+        self.prefs.save();
+        cx.notify();
+    }
+
+    /// Resets all process table columns back to their default widths.
+    pub(crate) fn reset_all_column_widths(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.prefs.column_widths = ProcessColumnWidths::default();
+        self.prefs.save();
+        self.notify_info(tr(self.prefs.language).notif_columns_reset, window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn set_active_tab(&mut self, tab: ActiveTab, cx: &mut Context<Self>) {
+        if self.prefs.less_details {
+            self.prefs.less_details = false;
+            self.prefs.save();
+        }
+        if self.active_tab != tab {
+            self.active_tab = tab;
+            if tab == ActiveTab::Startup && self.startup_entries.is_none() {
+                self.refresh_startup_entries(cx);
+            } else if tab == ActiveTab::Services && self.services_list.is_none() {
+                self.refresh_services_list(cx);
+            }
+            cx.notify();
+        }
     }
 
     pub(crate) fn set_theme_style(
@@ -323,42 +822,213 @@ impl RustMgrApp {
         self.apply_theme(window, cx);
     }
 
-    pub(crate) fn toggle_color_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.prefs.theme.mode = self.prefs.theme.mode.toggle();
+    pub(crate) fn set_color_mode(
+        &mut self,
+        mode: ColorMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.prefs.theme.mode == mode {
+            return;
+        }
+        self.prefs.theme.mode = mode;
         self.apply_theme(window, cx);
     }
 
-    fn apply_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.palette = ThemePalette::for_theme(self.prefs.theme);
-        window.set_background_appearance(self.palette.window_background);
-        let next_palette = self.palette.clone();
-        self.search_input
-            .update(cx, |input, cx| input.set_palette(next_palette, cx));
+    pub(crate) fn toggle_color_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let next = self.prefs.theme.mode.toggle();
+        self.set_color_mode(next, window, cx);
+    }
+
+    pub(crate) fn set_language(
+        &mut self,
+        lang: Language,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.prefs.language == lang {
+            return;
+        }
+        self.prefs.language = lang;
         self.prefs.save();
+        let placeholder = tr(lang).search_placeholder;
+        self.search_input
+            .update(cx, |inp, cx| inp.set_placeholder(placeholder, window, cx));
+        self.extra_search_input
+            .update(cx, |inp, cx| inp.set_placeholder(placeholder, window, cx));
+        window.refresh();
+        cx.notify();
+    }
+
+    fn apply_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let prev_bg = self.palette.window_background;
+        self.palette = ThemePalette::for_theme(self.prefs.theme);
+        self.palette.apply_to_gpui_theme(cx);
+        if self.palette.window_background != prev_bg {
+            window.set_background_appearance(self.palette.window_background);
+        }
+        self.prefs.save();
+        window.refresh();
+        cx.notify();
+    }
+
+    pub(crate) fn set_paused(&mut self, paused: bool, cx: &mut Context<Self>) {
+        if self.is_paused == paused {
+            return;
+        }
+        self.is_paused = paused;
+        self.poller.set_paused(self.is_paused);
+        if !paused {
+            self.last_tick_at = Instant::now();
+        }
         cx.notify();
     }
 
     pub(crate) fn toggle_pause(&mut self, cx: &mut Context<Self>) {
-        self.is_paused = !self.is_paused;
-        self.poller.set_paused(self.is_paused);
+        self.set_paused(!self.is_paused, cx);
+    }
+
+    pub(crate) fn set_poll_interval(
+        &mut self,
+        ms: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.prefs.poll_interval_ms == ms {
+            return;
+        }
+        self.prefs.poll_interval_ms = ms;
+        self.tick_interval_ms = ms as f32;
+        self.poller.set_interval(Duration::from_millis(ms));
+        self.prefs.save();
+        self.notify_info(
+            format!("{:.1}s", ms as f64 / 1000.0),
+            window,
+            cx,
+        );
         cx.notify();
     }
 
-    pub(crate) fn cycle_update_speed(&mut self, cx: &mut Context<Self>) {
-        let current = self.prefs.poll_interval_ms;
-        let next = match current {
-            0..=600 => 1000,
-            601..=1500 => 2000,
-            _ => 500,
-        };
-        self.prefs.poll_interval_ms = next;
-        self.poller.set_interval(Duration::from_millis(next));
+    pub(crate) fn cycle_poll_interval(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let idx = UPDATE_SPEEDS_MS
+            .iter()
+            .position(|&(ms, _)| ms == self.prefs.poll_interval_ms)
+            .unwrap_or(1);
+        let next_ms = UPDATE_SPEEDS_MS[(idx + 1) % UPDATE_SPEEDS_MS.len()].0;
+        self.set_poll_interval(next_ms, window, cx);
+    }
+
+    pub(crate) fn toggle_sidebar_collapsed(&mut self, cx: &mut Context<Self>) {
+        let next = !self.prefs.sidebar_collapsed;
+        self.set_sidebar_collapsed(next, cx);
+    }
+
+    pub(crate) fn set_sidebar_collapsed(&mut self, collapsed: bool, cx: &mut Context<Self>) {
+        if self.prefs.sidebar_collapsed == collapsed {
+            return;
+        }
+        self.prefs.sidebar_collapsed = collapsed;
         self.prefs.save();
-        self.show_toast(
-            format!("Update interval set to {:.1}s", next as f64 / 1000.0),
-            false,
-            cx,
-        );
+        let target_w = if collapsed {
+            SIDEBAR_COLLAPSED_WIDTH
+        } else {
+            SIDEBAR_EXPANDED_WIDTH
+        };
+        self.sidebar_width_anim
+            .animate_to(target_w, MOTION_DURATION_MS);
+        cx.notify();
+    }
+
+    pub(crate) fn set_show_inspector(&mut self, show: bool, cx: &mut Context<Self>) {
+        if self.prefs.show_process_inspector == show {
+            return;
+        }
+        self.prefs.show_process_inspector = show;
+        self.prefs.save();
+        if !show && let Some(info) = self.selected_process_info().cloned() {
+            self.closing_inspector_snapshot = Some(info);
+        }
+        let target = if show && self.selected_process.is_some() {
+            1.0
+        } else {
+            0.0
+        };
+        self.inspector_anim.animate_to(target, MOTION_DURATION_MS);
+        cx.notify();
+    }
+
+    pub(crate) fn set_keep_selected_in_place(&mut self, keep: bool, cx: &mut Context<Self>) {
+        if self.prefs.keep_selected_in_place == keep {
+            return;
+        }
+        self.prefs.keep_selected_in_place = keep;
+        self.prefs.save();
+        if keep {
+            let target = self
+                .selected_group_key
+                .clone()
+                .map(PinnedTarget::Group)
+                .or_else(|| self.selected_process.map(PinnedTarget::Process));
+            if let Some(t) = target
+                && let Some(idx) =
+                    find_target_row_index(&self.projected.rows, &self.snapshot.processes, &t)
+            {
+                self.pinned_anchor = Some((t, idx));
+            }
+        } else {
+            self.pinned_anchor = None;
+        }
+        self.projected_dirty = true;
+        cx.notify();
+    }
+
+    pub(crate) fn set_group_by_type(&mut self, group_by_type: bool, cx: &mut Context<Self>) {
+        if self.prefs.group_by_type == group_by_type {
+            return;
+        }
+        self.prefs.group_by_type = group_by_type;
+        self.prefs.save();
+        self.pinned_anchor = None;
+        self.projected_dirty = true;
+        cx.notify();
+    }
+
+    pub(crate) fn set_less_details(&mut self, less: bool, cx: &mut Context<Self>) {
+        if self.prefs.less_details == less {
+            return;
+        }
+        self.prefs.less_details = less;
+        if less {
+            self.active_tab = ActiveTab::Processes;
+        }
+        self.prefs.save();
+        cx.notify();
+    }
+
+    pub(crate) fn set_always_on_top(
+        &mut self,
+        topmost: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.prefs.always_on_top == topmost {
+            return;
+        }
+        match set_current_process_windows_topmost(topmost) {
+            Ok(()) => {
+                self.prefs.always_on_top = topmost;
+                self.prefs.save();
+                cx.notify();
+            }
+            Err(err) => {
+                self.notify_error(err.to_string(), window, cx);
+            }
+        }
+    }
+
+    pub(crate) fn toggle_always_on_top(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let next = !self.prefs.always_on_top;
+        self.set_always_on_top(next, window, cx);
     }
 
     pub(crate) fn set_sort(&mut self, col: UiSortColumn, cx: &mut Context<Self>) {
@@ -376,27 +1046,92 @@ impl RustMgrApp {
                 _ => SortDirection::Descending,
             };
         }
+        self.pinned_anchor = None;
         self.projected_dirty = true;
         cx.notify();
     }
 
-    pub(crate) fn set_view_mode(&mut self, mode: ProcessViewMode, cx: &mut Context<Self>) {
+    pub(crate) fn set_app_history_sort(&mut self, col: AppHistorySort, cx: &mut Context<Self>) {
+        let (cur_col, cur_dir) = self.app_history_sort;
+        if cur_col == col {
+            self.app_history_sort = (
+                col,
+                match cur_dir {
+                    SortDirection::Ascending => SortDirection::Descending,
+                    SortDirection::Descending => SortDirection::Ascending,
+                },
+            );
+        } else {
+            let dir = match col {
+                AppHistorySort::Name => SortDirection::Ascending,
+                _ => SortDirection::Descending,
+            };
+            self.app_history_sort = (col, dir);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn set_details_sort(&mut self, col: DetailsSort, cx: &mut Context<Self>) {
+        let (cur_col, cur_dir) = self.details_sort;
+        if cur_col == col {
+            self.details_sort = (
+                col,
+                match cur_dir {
+                    SortDirection::Ascending => SortDirection::Descending,
+                    SortDirection::Descending => SortDirection::Ascending,
+                },
+            );
+        } else {
+            let dir = match col {
+                DetailsSort::Name | DetailsSort::Pid | DetailsSort::Status | DetailsSort::User => {
+                    SortDirection::Ascending
+                }
+                _ => SortDirection::Descending,
+            };
+            self.details_sort = (col, dir);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn set_view_mode(
+        &mut self,
+        mode: ProcessViewMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let cleared_search = !self.search_query.is_empty();
         if cleared_search {
-            self.search_input.update(cx, |input, cx| input.clear(cx));
+            self.search_input
+                .update(cx, |input, cx| input.set_value("", window, cx));
+            self.search_query = SharedString::default();
         }
         if self.view_mode != mode || cleared_search {
             self.view_mode = mode;
+            self.pinned_anchor = None;
+            self.scroll_smooth_active = false;
             self.projected_dirty = true;
-            self.scroll_handle.scroll_to_item(0, gpui::ScrollStrategy::Top);
+            self.scroll_handle
+                .scroll_to_item(0, gpui::ScrollStrategy::Top);
             cx.notify();
         }
     }
 
     pub(crate) fn toggle_group_expanded(&mut self, group_key: String, cx: &mut Context<Self>) {
-        if !self.expanded_groups.remove(&group_key) {
-            self.expanded_groups.insert(group_key);
-        }
+        let now_expanded = if self.expanded_groups.remove(&group_key) {
+            false
+        } else {
+            self.expanded_groups.insert(group_key.clone());
+            true
+        };
+        let target = if now_expanded { 1.0 } else { 0.0 };
+        let start = self
+            .group_anims
+            .get(&group_key)
+            .map(ScalarAnim::value)
+            .unwrap_or(if now_expanded { 0.0 } else { 1.0 });
+        self.group_anims
+            .insert(group_key, ScalarAnim::between(start, target, MOTION_DURATION_MS));
+        self.pinned_anchor = None;
         self.projected_dirty = true;
         cx.notify();
     }
@@ -405,106 +1140,267 @@ impl RustMgrApp {
         if !self.collapsed_tree_nodes.remove(&key) {
             self.collapsed_tree_nodes.insert(key);
         }
+        self.pinned_anchor = None;
         self.projected_dirty = true;
         cx.notify();
     }
 
-    pub(crate) fn open_context_menu(
-        &mut self,
-        proc: &ProcessInfo,
-        position: Point<Pixels>,
-        cx: &mut Context<Self>,
-    ) {
-        let pid = proc.pid;
-        self.selected_process = Some(proc.key());
-        self.context_menu = Some(ContextMenuState {
-            pid,
-            process_name: proc.name.clone(),
-            exe_path: proc
-                .metadata
-                .as_deref()
-                .and_then(|m| m.exe_path.clone()),
-            status: proc.status,
-            current_priority: None,
-            position,
-            show_priority_list: false,
-        });
-        cx.notify();
+    // --- Startup & Services background loaders ---
 
-        // Query live Win32 priority class off the UI thread.
+    pub(crate) fn refresh_startup_entries(&mut self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
-            let prio = cx
+            let entries = cx
                 .background_executor()
-                .spawn(async move { get_priority(pid).ok() })
+                .spawn(async move { enumerate_startup_entries() })
                 .await;
             let _ = this.update(cx, |app, cx| {
-                if let Some(menu) = &mut app.context_menu
-                    && menu.pid == pid
-                {
-                    menu.current_priority = prio;
-                    cx.notify();
-                }
+                app.startup_entries = Some(entries);
+                cx.notify();
             });
         })
         .detach();
     }
 
-    pub(crate) fn show_toast(
+    pub(crate) fn action_toggle_startup(
         &mut self,
-        message: impl Into<SharedString>,
-        is_error: bool,
+        entry: StartupEntry,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let expires_at = Instant::now() + Duration::from_secs(4);
-        self.banner = Some(StatusBanner {
-            message: message.into(),
-            is_error,
-            expires_at,
-        });
-        cx.notify();
-
+        let target = !entry.enabled;
+        let name = entry.name.clone();
+        let window_handle = window.window_handle();
         cx.spawn(async move |this, cx| {
-            gpui::Timer::after(Duration::from_millis(4100)).await;
-            let _ = this.update(cx, |app, cx| {
-                if let Some(b) = &app.banner
-                    && Instant::now() >= b.expires_at
-                {
-                    app.banner = None;
-                    cx.notify();
-                }
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    set_startup_enabled(&entry, target)?;
+                    Ok::<Vec<StartupEntry>, sys_core::SysError>(enumerate_startup_entries())
+                })
+                .await;
+            let _ = cx.update_window(window_handle, |_, window, cx| {
+                let _ = this.update(cx, |app, cx| match outcome {
+                    Ok(entries) => {
+                        app.startup_entries = Some(entries);
+                        let st = if target {
+                            tr(app.prefs.language).startup_enabled
+                        } else {
+                            tr(app.prefs.language).startup_disabled
+                        };
+                        app.notify_info(format!("{name}: {st}"), window, cx);
+                        cx.notify();
+                    }
+                    Err(e) => {
+                        app.notify_error(format!("{name}: {e}"), window, cx);
+                    }
+                });
             });
         })
         .detach();
     }
 
-    /// Runs a blocking Win32 process control call on the background executor and reports the result.
-    pub(crate) fn run_process_action<F>(
+    pub(crate) fn refresh_services_list(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { enumerate_services() })
+                .await;
+            if let Ok(list) = result {
+                let _ = this.update(cx, |app, cx| {
+                    app.services_list = Some(list);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn run_service_action<F>(
         &mut self,
         label: String,
         action: F,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) where
         F: FnOnce() -> Result<String, String> + Send + 'static,
     {
-        self.context_menu = None;
-        cx.notify();
-
+        let window_handle = window.window_handle();
         cx.spawn(async move |this, cx| {
-            let outcome = cx.background_executor().spawn(async move { action() }).await;
-            let _ = this.update(cx, |app, cx| match outcome {
-                Ok(ok_msg) => {
-                    app.poller.refresh_now();
-                    app.show_toast(ok_msg, false, cx);
-                }
-                Err(err_msg) => {
-                    app.show_toast(format!("{label}: {err_msg}"), true, cx);
-                }
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    let msg = action()?;
+                    let refreshed = enumerate_services().ok();
+                    Ok::<(String, Option<Vec<ServiceInfo>>), String>((msg, refreshed))
+                })
+                .await;
+            let _ = cx.update_window(window_handle, |_, window, cx| {
+                let _ = this.update(cx, |app, cx| match outcome {
+                    Ok((msg, list)) => {
+                        if let Some(svcs) = list {
+                            app.services_list = Some(svcs);
+                        }
+                        app.poller.refresh_now();
+                        app.notify_info(msg, window, cx);
+                        cx.notify();
+                    }
+                    Err(e) => {
+                        app.notify_error(format!("{label}: {e}"), window, cx);
+                    }
+                });
             });
         })
         .detach();
     }
 
-    pub(crate) fn action_kill(&mut self, pid: u32, name: String, cx: &mut Context<Self>) {
+    pub(crate) fn action_start_service(
+        &mut self,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let nm = name.clone();
+        self.run_service_action(
+            format!("Start {name}"),
+            move || {
+                start_service(&nm)
+                    .map(|()| format!("{nm}: started"))
+                    .map_err(|e| e.to_string())
+            },
+            window,
+            cx,
+        );
+    }
+
+    pub(crate) fn action_stop_service(
+        &mut self,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let nm = name.clone();
+        self.run_service_action(
+            format!("Stop {name}"),
+            move || {
+                stop_service(&nm)
+                    .map(|()| format!("{nm}: stopped"))
+                    .map_err(|e| e.to_string())
+            },
+            window,
+            cx,
+        );
+    }
+
+    pub(crate) fn action_restart_service(
+        &mut self,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let nm = name.clone();
+        self.run_service_action(
+            format!("Restart {name}"),
+            move || {
+                restart_service(&nm)
+                    .map(|()| format!("{nm}: restarted"))
+                    .map_err(|e| e.to_string())
+            },
+            window,
+            cx,
+        );
+    }
+
+    pub(crate) fn jump_to_details_pid(
+        &mut self,
+        pid: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_tab = ActiveTab::Details;
+        let pid_str = pid.to_string();
+        self.extra_search_input
+            .update(cx, |inp, cx| inp.set_value(pid_str.clone(), window, cx));
+        self.extra_search_query = pid_str.into();
+        if let Some(proc) = self.snapshot.processes.iter().find(|p| p.pid == pid) {
+            self.select_process_row(Some(proc.key()), Some(pid), None, None, cx);
+        }
+        cx.notify();
+    }
+
+    // --- Notifications & Process Actions ---
+
+    pub(crate) fn notify_info(
+        &self,
+        message: impl Into<SharedString>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        window.push_notification(
+            Notification::new()
+                .message(message)
+                .with_type(NotificationType::Success),
+            cx,
+        );
+        window.refresh();
+    }
+
+    pub(crate) fn notify_error(
+        &self,
+        message: impl Into<SharedString>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        window.push_notification(
+            Notification::new()
+                .message(message)
+                .with_type(NotificationType::Error),
+            cx,
+        );
+        window.refresh();
+    }
+
+    /// Runs a blocking Win32 action on the background executor and reports via Notification.
+    pub(crate) fn run_process_action<F>(
+        &mut self,
+        label: String,
+        action: F,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) where
+        F: FnOnce() -> Result<String, String> + Send + 'static,
+    {
+        let window_handle = window.window_handle();
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move { action() })
+                .await;
+            let _ = cx.update_window(window_handle, |_, window, cx| {
+                let _ = this.update(cx, |app, cx| match outcome {
+                    Ok(ok_msg) => {
+                        app.poller.refresh_now();
+                        app.notify_info(ok_msg, window, cx);
+                    }
+                    Err(err_msg) => {
+                        app.notify_error(format!("{label}: {err_msg}"), window, cx);
+                    }
+                });
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn action_kill(
+        &mut self,
+        pid: u32,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if is_windows_explorer(&name) {
+            self.action_restart_explorer(pid, window, cx);
+            return;
+        }
         self.run_process_action(
             format!("End {name}"),
             move || {
@@ -512,11 +1408,41 @@ impl RustMgrApp {
                     .map(|()| format!("Terminated {name} (PID {pid})"))
                     .map_err(|e| e.to_string())
             },
+            window,
             cx,
         );
     }
 
-    pub(crate) fn action_kill_tree(&mut self, pid: u32, name: String, cx: &mut Context<Self>) {
+    pub(crate) fn action_restart_explorer(
+        &mut self,
+        pid: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let msg = tr(self.prefs.language).notif_explorer_restarted;
+        self.run_process_action(
+            "Restart Explorer".to_string(),
+            move || {
+                restart_explorer(pid)
+                    .map(|()| msg.to_string())
+                    .map_err(|e| e.to_string())
+            },
+            window,
+            cx,
+        );
+    }
+
+    pub(crate) fn action_kill_tree(
+        &mut self,
+        pid: u32,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if is_windows_explorer(&name) {
+            self.action_restart_explorer(pid, window, cx);
+            return;
+        }
         self.run_process_action(
             format!("End tree {name}"),
             move || {
@@ -537,6 +1463,7 @@ impl RustMgrApp {
                     })
                     .map_err(|e| e.to_string())
             },
+            window,
             cx,
         );
     }
@@ -546,6 +1473,7 @@ impl RustMgrApp {
         pid: u32,
         name: String,
         is_suspended: bool,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if is_suspended {
@@ -556,6 +1484,7 @@ impl RustMgrApp {
                         .map(|()| format!("Resumed {name} (PID {pid})"))
                         .map_err(|e| e.to_string())
                 },
+                window,
                 cx,
             );
         } else {
@@ -566,6 +1495,7 @@ impl RustMgrApp {
                         .map(|()| format!("Suspended {name} (PID {pid})"))
                         .map_err(|e| e.to_string())
                 },
+                window,
                 cx,
             );
         }
@@ -576,11 +1506,12 @@ impl RustMgrApp {
         pid: u32,
         name: String,
         currently_eco: bool,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let target = !currently_eco;
         self.run_process_action(
-            format!("Efficiency mode ({name})"),
+            format!("EcoQoS ({name})"),
             move || {
                 set_efficiency_mode(pid, target)
                     .map(|()| {
@@ -592,6 +1523,7 @@ impl RustMgrApp {
                     })
                     .map_err(|e| e.to_string())
             },
+            window,
             cx,
         );
     }
@@ -601,16 +1533,18 @@ impl RustMgrApp {
         pid: u32,
         name: String,
         priority: ProcessPriority,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let lbl = priority_label(priority);
+        let lbl = priority_label_i18n(priority, self.prefs.language);
         self.run_process_action(
-            format!("Set priority ({name})"),
+            format!("Priority ({name})"),
             move || {
                 set_priority(pid, priority)
-                    .map(|()| format!("Set {name} (PID {pid}) priority to {lbl}"))
+                    .map(|()| format!("{name} (PID {pid}) → {lbl}"))
                     .map_err(|e| e.to_string())
             },
+            window,
             cx,
         );
     }
@@ -619,62 +1553,145 @@ impl RustMgrApp {
         &mut self,
         path: Option<PathBuf>,
         name: String,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(path) = path else {
-            self.show_toast(format!("Executable path unavailable for {name}"), true, cx);
+            self.notify_error(
+                format!("{}: {name}", tr(self.prefs.language).notif_path_unavailable),
+                window,
+                cx,
+            );
             return;
         };
         self.run_process_action(
             format!("Open location ({name})"),
             move || {
                 open_file_location(&path)
-                    .map(|()| format!("Opened Explorer at {}", path.display()))
+                    .map(|()| format!("{}", path.display()))
                     .map_err(|e| e.to_string())
             },
+            window,
             cx,
         );
     }
 
-    pub(crate) fn open_affinity_modal(
+    pub(crate) fn open_run_task_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let placeholder = tr(self.prefs.language).dlg_run_placeholder;
+        let cmd_input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
+        let state_entity = cx.new(|_| RunTaskDialogState::default());
+        let app_entity = cx.entity();
+        let palette = self.palette.clone();
+        let lang = self.prefs.language;
+        views::processes::show_run_task_dialog(
+            app_entity,
+            cmd_input.clone(),
+            state_entity,
+            palette,
+            lang,
+            window,
+            cx,
+        );
+        cmd_input.update(cx, |inp, cx| inp.focus(window, cx));
+        window.refresh();
+    }
+
+    pub(crate) fn action_run_new_task(
+        &mut self,
+        command_line: String,
+        elevated: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let prefix = tr(self.prefs.language).notif_task_launched;
+        let display_cmd = command_line.trim().to_string();
+        self.run_process_action(
+            display_cmd.clone(),
+            move || {
+                run_new_task(&command_line, elevated)
+                    .map(|()| format!("{prefix}: {display_cmd}"))
+                    .map_err(|e| e.to_string())
+            },
+            window,
+            cx,
+        );
+    }
+
+    pub(crate) fn action_launch_native_taskmgr(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ok_msg = tr(self.prefs.language).notif_native_taskmgr_opened;
+        self.run_process_action(
+            "taskmgr.exe".to_string(),
+            move || {
+                launch_native_taskmgr()
+                    .map(|()| ok_msg.to_string())
+                    .map_err(|e| e.to_string())
+            },
+            window,
+            cx,
+        );
+    }
+
+    pub(crate) fn open_affinity_dialog(
         &mut self,
         pid: u32,
         process_name: String,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.context_menu = None;
-        cx.notify();
-
-        cx.spawn(async move |this, cx| {
+        let window_handle = window.window_handle();
+        let app_entity = cx.entity();
+        let palette = self.palette.clone();
+        let lang = self.prefs.language;
+        cx.spawn(async move |_, cx| {
             let res = cx
                 .background_executor()
                 .spawn(async move { get_affinity(pid) })
                 .await;
-            let _ = this.update(cx, |app, cx| match res {
+            let _ = cx.update_window(window_handle, |_, window, cx| match res {
                 Ok(aff) => {
-                    app.affinity_modal = Some(AffinityModalState {
+                    let editor = cx.new(|_| AffinityEditorState {
                         pid,
                         process_name,
                         system_mask: aff.system_mask,
                         selected_mask: aff.process_mask,
                     });
-                    cx.notify();
+                    views::processes::show_affinity_dialog(
+                        app_entity.clone(),
+                        editor,
+                        palette,
+                        lang,
+                        window,
+                        cx,
+                    );
+                    app_entity.update(cx, |_, cx| cx.notify());
+                    window.refresh();
                 }
                 Err(e) => {
-                    app.show_toast(format!("Cannot read affinity for {process_name}: {e}"), true, cx);
+                    app_entity.update(cx, |this, cx| {
+                        this.notify_error(
+                            format!("Cannot read affinity for {process_name}: {e}"),
+                            window,
+                            cx,
+                        );
+                    });
                 }
             });
         })
         .detach();
     }
 
-    pub(crate) fn apply_affinity_modal(&mut self, cx: &mut Context<Self>) {
-        let Some(modal) = self.affinity_modal.take() else {
-            return;
-        };
-        let pid = modal.pid;
-        let name = modal.process_name;
-        let mask = modal.selected_mask;
+    pub(crate) fn apply_affinity(
+        &mut self,
+        pid: u32,
+        name: String,
+        mask: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.run_process_action(
             format!("Set affinity ({name})"),
             move || {
@@ -687,6 +1704,7 @@ impl RustMgrApp {
                     })
                     .map_err(|e| e.to_string())
             },
+            window,
             cx,
         );
     }
@@ -694,9 +1712,24 @@ impl RustMgrApp {
     // --- Keyboard Action Handlers ---
 
     fn on_focus_search(&mut self, _: &FocusSearch, window: &mut Window, cx: &mut Context<Self>) {
-        self.active_tab = ActiveTab::Processes;
-        let handle = self.search_input.read(cx).focus_handle(cx);
-        window.focus(&handle);
+        if self.active_tab == ActiveTab::Processes {
+            self.search_input
+                .update(cx, |input, cx| input.focus(window, cx));
+        } else if matches!(
+            self.active_tab,
+            ActiveTab::AppHistory
+                | ActiveTab::Startup
+                | ActiveTab::Users
+                | ActiveTab::Details
+                | ActiveTab::Services
+        ) {
+            self.extra_search_input
+                .update(cx, |input, cx| input.focus(window, cx));
+        } else {
+            self.active_tab = ActiveTab::Processes;
+            self.search_input
+                .update(cx, |input, cx| input.focus(window, cx));
+        }
         cx.notify();
     }
 
@@ -706,27 +1739,37 @@ impl RustMgrApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.affinity_modal.is_some() {
-            self.affinity_modal = None;
-            cx.notify();
-            return;
-        }
-        if self.context_menu.is_some() {
-            self.context_menu = None;
-            cx.notify();
+        if window.has_active_dialog(cx) {
+            window.close_dialog(cx);
             return;
         }
         if !self.search_query.is_empty() {
-            self.search_input.update(cx, |input, cx| input.clear(cx));
+            self.search_input
+                .update(cx, |input, cx| input.set_value("", window, cx));
+            self.search_query = SharedString::default();
+            self.projected_dirty = true;
+            cx.notify();
+            return;
+        }
+        if !self.extra_search_query.is_empty() {
+            self.extra_search_input
+                .update(cx, |input, cx| input.set_value("", window, cx));
+            self.extra_search_query = SharedString::default();
+            cx.notify();
             return;
         }
         window.focus(&self.focus_handle);
         cx.notify();
     }
 
-    fn on_refresh_now(&mut self, _: &RefreshNow, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_refresh_now(&mut self, _: &RefreshNow, window: &mut Window, cx: &mut Context<Self>) {
         self.poller.refresh_now();
-        self.show_toast("Refreshed telemetry snapshot", false, cx);
+        if self.active_tab == ActiveTab::Startup {
+            self.refresh_startup_entries(cx);
+        } else if self.active_tab == ActiveTab::Services {
+            self.refresh_services_list(cx);
+        }
+        self.notify_info(tr(self.prefs.language).notif_refreshed, window, cx);
     }
 
     fn on_toggle_pause(&mut self, _: &TogglePause, _: &mut Window, cx: &mut Context<Self>) {
@@ -739,35 +1782,59 @@ impl RustMgrApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Only terminate via Delete when actively viewing the Processes list with no overlays
-        // and not typing inside the search bar.
-        if self.active_tab != ActiveTab::Processes
-            || self.affinity_modal.is_some()
-            || self.context_menu.is_some()
-            || self.search_input.read(cx).focus_handle(cx).is_focused(window)
+        if !matches!(
+            self.active_tab,
+            ActiveTab::Processes | ActiveTab::Details | ActiveTab::Users
+        ) || window.has_active_dialog(cx)
+            || window.has_focused_input(cx)
         {
             return;
         }
         if let Some(proc) = self.selected_process_info().cloned() {
-            self.action_kill(proc.pid, proc.name, cx);
+            self.action_kill(proc.pid, proc.name, window, cx);
         }
     }
 
     fn on_tab_processes(&mut self, _: &TabProcesses, _: &mut Window, cx: &mut Context<Self>) {
-        self.active_tab = ActiveTab::Processes;
-        cx.notify();
+        self.set_active_tab(ActiveTab::Processes, cx);
     }
 
     fn on_tab_performance(&mut self, _: &TabPerformance, _: &mut Window, cx: &mut Context<Self>) {
-        self.active_tab = ActiveTab::Performance;
-        cx.notify();
+        self.set_active_tab(ActiveTab::Performance, cx);
+    }
+
+    fn on_tab_app_history(&mut self, _: &TabAppHistory, _: &mut Window, cx: &mut Context<Self>) {
+        self.set_active_tab(ActiveTab::AppHistory, cx);
+    }
+
+    fn on_tab_startup(&mut self, _: &TabStartup, _: &mut Window, cx: &mut Context<Self>) {
+        self.set_active_tab(ActiveTab::Startup, cx);
+    }
+
+    fn on_tab_users(&mut self, _: &TabUsers, _: &mut Window, cx: &mut Context<Self>) {
+        self.set_active_tab(ActiveTab::Users, cx);
+    }
+
+    fn on_tab_details(&mut self, _: &TabDetails, _: &mut Window, cx: &mut Context<Self>) {
+        self.set_active_tab(ActiveTab::Details, cx);
+    }
+
+    fn on_tab_services(&mut self, _: &TabServices, _: &mut Window, cx: &mut Context<Self>) {
+        self.set_active_tab(ActiveTab::Services, cx);
+    }
+
+    fn on_tab_settings(&mut self, _: &TabSettings, _: &mut Window, cx: &mut Context<Self>) {
+        self.set_active_tab(ActiveTab::Settings, cx);
+    }
+
+    fn on_toggle_sidebar(&mut self, _: &ToggleSidebar, _: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_sidebar_collapsed(cx);
     }
 
     fn on_cycle_theme(&mut self, _: &CycleThemeStyle, window: &mut Window, cx: &mut Context<Self>) {
         let next = match self.prefs.theme.style {
-            ThemeStyle::LiquidGlass => ThemeStyle::Antigravity,
             ThemeStyle::Antigravity => ThemeStyle::TaskManager,
-            ThemeStyle::TaskManager => ThemeStyle::LiquidGlass,
+            ThemeStyle::TaskManager => ThemeStyle::Antigravity,
         };
         self.set_theme_style(next, window, cx);
     }
@@ -776,396 +1843,210 @@ impl RustMgrApp {
         self.toggle_color_mode(window, cx);
     }
 
-    /// Renders the left navigation rail (Processes / Performance + live mini gauges).
-    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = &self.palette;
-        let cpu_pct = format_percent_int(self.snapshot.cpu.total_percent);
-        let mem_pct = format_percent_int(self.snapshot.memory.usage_percent);
-        let gpu_pct = format_percent_int(self.snapshot.gpu.overall_percent);
-        let proc_count = self.snapshot.processes.len();
-
-        let nav_item = |id: &'static str,
-                        tab: ActiveTab,
-                        icon: &'static str,
-                        label: &'static str,
-                        badge: String| {
-            let active = self.active_tab == tab;
-            let p_ref = p;
-            div()
-                .id(id)
-                .relative()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .h(px(36.0))
-                .px_3()
-                .rounded(p_ref.radius_control)
-                .cursor_pointer()
-                .bg(if active {
-                    p_ref.accent_soft
-                } else {
-                    gpui::transparent_black()
-                })
-                .border_1()
-                .border_color(if active {
-                    p_ref.accent_border
-                } else {
-                    gpui::transparent_black()
-                })
-                .hover(|s| {
-                    if active {
-                        s
-                    } else {
-                        s.bg(p_ref.row_hover_bg)
-                    }
-                })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.active_tab = tab;
-                    this.context_menu = None;
-                    cx.notify();
-                }))
-                .when(active && p_ref.use_left_nav_pill, |el| {
-                    el.child(
-                        div()
-                            .absolute()
-                            .left(px(2.0))
-                            .top(px(8.0))
-                            .bottom(px(8.0))
-                            .w(px(3.0))
-                            .rounded_full()
-                            .bg(p_ref.accent),
-                    )
-                })
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap_2p5()
-                        .child(
-                            div()
-                                .text_size(px(13.0))
-                                .text_color(if active {
-                                    p_ref.accent
-                                } else {
-                                    p_ref.text_secondary
-                                })
-                                .child(icon),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(13.0))
-                                .font_weight(if active {
-                                    gpui::FontWeight::SEMIBOLD
-                                } else {
-                                    gpui::FontWeight::MEDIUM
-                                })
-                                .text_color(if active {
-                                    p_ref.text_primary
-                                } else {
-                                    p_ref.text_secondary
-                                })
-                                .child(label),
-                        ),
-                )
-                .child(
-                    div()
-                        .px_1p5()
-                        .py(px(1.0))
-                        .rounded(p_ref.radius_badge)
-                        .bg(if active {
-                            p_ref.accent.alpha(0.22)
-                        } else {
-                            p_ref.elevated_bg
-                        })
-                        .font_family(p_ref.font_mono)
-                        .text_size(px(10.5))
-                        .text_color(if active {
-                            p_ref.accent
-                        } else {
-                            p_ref.text_muted
-                        })
-                        .child(badge),
-                )
-        };
-
-        let mini_meter = |label: &'static str, value_str: String, pct: f32, color: gpui::Hsla| {
-            let fill_frac = (pct.clamp(0.0, 100.0) / 100.0).max(0.01);
-            div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .justify_between()
-                        .items_center()
-                        .text_size(px(11.0))
-                        .child(div().text_color(p.text_muted).child(label))
-                        .child(
-                            div()
-                                .font_family(p.font_mono)
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(p.text_primary)
-                                .child(value_str),
-                        ),
-                )
-                .child(
-                    div()
-                        .h(px(4.0))
-                        .w_full()
-                        .rounded_full()
-                        .bg(p.divider)
-                        .overflow_hidden()
-                        .child(
-                            div()
-                                .h_full()
-                                .w(gpui::relative(fill_frac))
-                                .rounded_full()
-                                .bg(color),
-                        ),
-                )
-        };
-
-        div()
-            .flex()
-            .flex_col()
-            .justify_between()
-            .w(px(196.0))
-            .flex_shrink_0()
-            .h_full()
-            .p_2p5()
-            .bg(p.sidebar_bg)
-            .border_r_1()
-            .border_color(p.border_subtle)
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1p5()
-                    .child(
-                        div()
-                            .px_2p5()
-                            .pb_1()
-                            .text_size(px(10.0))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(p.text_muted)
-                            .when(p.use_mono_headers, |el| el.font_family(p.font_mono))
-                            .child("WORKSPACE"),
-                    )
-                    .child(nav_item(
-                        "nav-processes",
-                        ActiveTab::Processes,
-                        "≡",
-                        "Processes",
-                        proc_count.to_string(),
-                    ))
-                    .child(nav_item(
-                        "nav-performance",
-                        ActiveTab::Performance,
-                        "∿",
-                        "Performance",
-                        cpu_pct.clone(),
-                    )),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2p5()
-                    .p_3()
-                    .rounded(p.radius_card)
-                    .bg(p.card_surface())
-                    .border_1()
-                    .border_color(p.border_specular)
-                    .shadow(p.card_shadow.clone())
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .justify_between()
-                            .items_center()
-                            .text_size(px(10.0))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(p.text_muted)
-                            .when(p.use_mono_headers, |el| el.font_family(p.font_mono))
-                            .child("LIVE VITALS")
-                            .child(
-                                div()
-                                    .size(px(7.0))
-                                    .rounded_full()
-                                    .bg(if self.is_paused { p.warning } else { p.success }),
-                            ),
-                    )
-                    .child(mini_meter(
-                        "CPU",
-                        cpu_pct,
-                        self.snapshot.cpu.total_percent,
-                        p.chart_cpu,
-                    ))
-                    .child(mini_meter(
-                        "Memory",
-                        mem_pct,
-                        self.snapshot.memory.usage_percent,
-                        p.chart_memory,
-                    ))
-                    .child(mini_meter(
-                        "GPU",
-                        gpu_pct,
-                        self.snapshot.gpu.overall_percent,
-                        p.chart_gpu,
-                    ))
-                    .child(
-                        div()
-                            .pt_1p5()
-                            .border_t_1()
-                            .border_color(p.divider)
-                            .flex()
-                            .flex_row()
-                            .justify_between()
-                            .text_size(px(10.5))
-                            .text_color(p.text_muted)
-                            .child(format!("{} style", self.prefs.theme.style.short_label()))
-                            .child(self.prefs.theme.mode.label()),
-                    ),
-            )
+    fn on_run_new_task(
+        &mut self,
+        _: &RunNewTaskAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_run_task_dialog(window, cx);
     }
 
-    /// Renders the thin bottom statusbar with snapshot profiling & counts.
-    fn render_statusbar(&self) -> impl IntoElement {
-        let p = &self.palette;
-        let snap = &self.snapshot;
-        let poll_ms = snap.collection_duration.as_secs_f64() * 1000.0;
-        let status_dot = if self.is_paused { p.warning } else { p.success };
+    fn on_toggle_always_on_top(
+        &mut self,
+        _: &ToggleAlwaysOnTop,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_always_on_top(window, cx);
+    }
 
-        div()
-            .flex()
-            .flex_row()
+    fn on_open_native_taskmgr(
+        &mut self,
+        _: &OpenNativeTaskMgr,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.action_launch_native_taskmgr(window, cx);
+    }
+
+    /// Renders a clean, well-proportioned 34px operational footer with Less/More details toggle,
+    /// live telemetry pills, clickable speed selector, and labeled Pause/Refresh controls.
+    fn render_footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = &self.palette;
+        let s = tr(self.prefs.language);
+        let snap = &self.snapshot;
+        let tnum = tabular_font_features();
+        let less = self.prefs.less_details;
+        let speed_label = UPDATE_SPEEDS_MS
+            .iter()
+            .find(|&&(ms, _)| ms == self.prefs.poll_interval_ms)
+            .map(|&(_, label)| label)
+            .unwrap_or("1.0s");
+        let proc_count = snap.processes.iter().filter(|pr| pr.pid != 0).count();
+
+        h_flex()
+            .w_full()
+            .h(px(34.0))
+            .flex_shrink_0()
+            .overflow_hidden()
             .items_center()
             .justify_between()
-            .h(px(26.0))
             .px_3()
+            .gap_3()
             .bg(p.titlebar_bg)
             .border_t_1()
             .border_color(p.border_subtle)
-            .text_size(px(11.0))
+            .text_size(px(11.5))
             .text_color(p.text_muted)
+            // Left: Less/More details + live counts & load readouts
             .child(
-                div()
-                    .flex()
-                    .flex_row()
+                h_flex()
                     .items_center()
                     .gap_3()
+                    .min_w_0()
+                    .overflow_hidden()
                     .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_1p5()
-                            .child(div().size(px(6.5)).rounded_full().bg(status_dot))
-                            .child(if self.is_paused {
-                                "Paused (Ctrl+P to resume)"
+                        Button::new("footer-less-more-btn")
+                            .ghost()
+                            .xsmall()
+                            .icon(Icon::new(if less {
+                                AppIcon::Maximize2
                             } else {
-                                "Live NTAPI telemetry"
-                            }),
+                                AppIcon::Minimize2
+                            }))
+                            .label(if less { s.more_details } else { s.less_details })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.set_less_details(!less, cx);
+                            })),
+                    )
+                    .when(!less, |el| {
+                        el.child(div().w(px(1.0)).h(px(14.0)).bg(p.divider))
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_3()
+                                    .font_features(tnum.clone())
+                                    .child(format!(
+                                        "{} {}",
+                                        format_count(proc_count as u64),
+                                        s.processes_word
+                                    ))
+                                    .child(format!(
+                                        "{} {}",
+                                        format_count(u64::from(snap.cpu.thread_count)),
+                                        s.threads_word
+                                    ))
+                                    .child(format!(
+                                        "{} {}",
+                                        format_count(u64::from(snap.cpu.handle_count)),
+                                        s.handles_word
+                                    )),
+                            )
+                            .child(div().w(px(1.0)).h(px(14.0)).bg(p.divider))
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_2p5()
+                                    .font_features(tnum.clone())
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .size(px(6.0))
+                                                    .rounded_full()
+                                                    .bg(p.chart_cpu),
+                                            )
+                                            .child(format!(
+                                                "{} {}",
+                                                s.cpu_short,
+                                                format_percent_int(snap.cpu.total_percent)
+                                            )),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .size(px(6.0))
+                                                    .rounded_full()
+                                                    .bg(p.chart_memory),
+                                            )
+                                            .child(format!(
+                                                "{} {}",
+                                                s.ram_short,
+                                                format_percent_int(snap.memory.usage_percent)
+                                            )),
+                                    )
+                                    .child(format!(
+                                        "{} {}",
+                                        s.uptime_word,
+                                        format_uptime(snap.cpu.uptime_seconds)
+                                    )),
+                            )
+                    }),
+            )
+            // Right: intuitive pill controls for Speed, Pause/Resume, and Refresh
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_1p5()
+                    .flex_shrink_0()
+                    .child(
+                        Button::new("footer-speed-btn")
+                            .ghost()
+                            .xsmall()
+                            .icon(Icon::new(AppIcon::Clock))
+                            .label(speed_label)
+                            .tooltip(s.update_speed_tip)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.cycle_poll_interval(window, cx);
+                            })),
                     )
                     .child(
-                        div()
-                            .font_family(p.font_mono)
-                            .child(format!("Processes: {}", format_count(snap.processes.len() as u64))),
+                        Button::new("footer-pause")
+                            .xsmall()
+                            .map(|b| if self.is_paused { b.warning() } else { b.ghost() })
+                            .icon(Icon::new(if self.is_paused {
+                                AppIcon::Play
+                            } else {
+                                AppIcon::Pause
+                            }))
+                            .label(if self.is_paused { s.resume } else { s.pause })
+                            .tooltip(if self.is_paused {
+                                s.resume_tip
+                            } else {
+                                s.pause_tip
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_pause(cx);
+                            })),
                     )
                     .child(
-                        div()
-                            .font_family(p.font_mono)
-                            .child(format!("Threads: {}", format_count(snap.cpu.thread_count as u64))),
-                    )
-                    .child(
-                        div()
-                            .font_family(p.font_mono)
-                            .child(format!("Handles: {}", format_count(snap.cpu.handle_count as u64))),
+                        Button::new("footer-refresh")
+                            .ghost()
+                            .xsmall()
+                            .icon(Icon::new(AppIcon::RefreshCw))
+                            .label(s.refresh)
+                            .tooltip(s.refresh_tip)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.poller.refresh_now();
+                                if this.active_tab == ActiveTab::Startup {
+                                    this.refresh_startup_entries(cx);
+                                } else if this.active_tab == ActiveTab::Services {
+                                    this.refresh_services_list(cx);
+                                }
+                                this.notify_info(
+                                    tr(this.prefs.language).notif_refreshed,
+                                    window,
+                                    cx,
+                                );
+                            })),
                     ),
             )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_3()
-                    .font_family(p.font_mono)
-                    .child(format!("Tick #{}", snap.sequence))
-                    .child(format!("Poll: {poll_ms:.1} ms"))
-                    .child(format!(
-                        "{} · {}",
-                        self.prefs.theme.style.short_label(),
-                        self.prefs.theme.mode.label()
-                    )),
-            )
-    }
-
-    fn render_banner(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
-        let banner = self.banner.as_ref()?;
-        let p = &self.palette;
-        let accent = if banner.is_error { p.danger } else { p.success };
-        let bg = if banner.is_error {
-            p.danger_soft
-        } else {
-            p.success_soft
-        };
-
-        Some(
-            div()
-                .id("toast-banner")
-                .occlude()
-                .absolute()
-                .right_4()
-                .bottom(px(36.0))
-                .max_w(px(460.0))
-                .px_3()
-                .py_2()
-                .rounded(p.radius_control)
-                .bg(p.menu_bg)
-                .border_1()
-                .border_color(accent.alpha(0.65))
-                .shadow(p.menu_shadow.clone())
-                .overflow_hidden()
-                .cursor_pointer()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.banner = None;
-                    cx.notify();
-                }))
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_start()
-                        .min_w_0()
-                        .gap_2()
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .mt(px(1.0))
-                                .px_1p5()
-                                .py(px(1.0))
-                                .rounded(p.radius_badge)
-                                .bg(bg)
-                                .text_size(px(10.5))
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(accent)
-                                .child(if banner.is_error { "ERROR" } else { "OK" }),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_size(px(12.0))
-                                .text_color(p.text_primary)
-                                .child(banner.message.clone()),
-                        ),
-                ),
-        )
     }
 }
 
@@ -1177,61 +2058,176 @@ impl Focusable for RustMgrApp {
 
 impl Render for RustMgrApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.ensure_projected();
-        let p = self.palette.clone();
+        // Step 1: Advance smooth mouse-wheel scrolling if active.
+        if self.scroll_smooth_active {
+            let y = self.scroll_smooth_anim.value();
+            let base = self.scroll_handle.0.borrow().base_handle.clone();
+            let cur = base.offset();
+            base.set_offset(point(cur.x, px(y)));
+            if self.scroll_smooth_anim.is_active() {
+                window.request_animation_frame();
+            } else {
+                self.scroll_smooth_active = false;
+            }
+        }
 
-        let main_content = match self.active_tab {
-            ActiveTab::Processes => views::processes::render_processes_view(self, window, cx).into_any_element(),
-            ActiveTab::Performance => views::performance::render_performance_view(self, cx).into_any_element(),
+        // Step 2: Recompute process projection (including active group expand/collapse animations).
+        self.ensure_projected();
+
+        // Step 3: Clear closing inspector snapshot once close animation settles.
+        if self.inspector_anim.to < 0.01 && !self.inspector_anim.is_active() {
+            self.closing_inspector_snapshot = None;
+        }
+
+        // Step 4: Request 60fps animation frames ONLY when an animation or live Performance
+        // oscilloscope scroll is actively running (zero idle GPU/CPU drain!).
+        let need_anim_frame = self.sidebar_width_anim.is_active()
+            || self.inspector_anim.is_active()
+            || !self.group_anims.is_empty()
+            || self.scroll_smooth_active
+            || (self.active_tab == ActiveTab::Performance
+                && !self.is_paused
+                && self.chart_transition_t() < 1.0);
+        if need_anim_frame {
+            window.request_animation_frame();
+        }
+
+        let p = self.palette.clone();
+        let tab = self.active_tab;
+        let less_details = self.prefs.less_details;
+
+        let main_content = if less_details {
+            views::processes::render_processes_view(self, window, cx).into_any_element()
+        } else {
+            match tab {
+                ActiveTab::Processes => {
+                    views::processes::render_processes_view(self, window, cx).into_any_element()
+                }
+                ActiveTab::Performance => {
+                    views::performance::render_performance_view(self, cx).into_any_element()
+                }
+                ActiveTab::AppHistory => {
+                    views::extra_tabs::render_app_history_view(self, cx).into_any_element()
+                }
+                ActiveTab::Startup => {
+                    views::extra_tabs::render_startup_view(self, cx).into_any_element()
+                }
+                ActiveTab::Users => {
+                    views::extra_tabs::render_users_view(self, cx).into_any_element()
+                }
+                ActiveTab::Details => {
+                    views::extra_tabs::render_details_view(self, cx).into_any_element()
+                }
+                ActiveTab::Services => {
+                    views::extra_tabs::render_services_view(self, cx).into_any_element()
+                }
+                ActiveTab::Settings => {
+                    views::settings::render_settings_view(self, cx).into_any_element()
+                }
+            }
         };
 
-        let context_overlay = views::processes::render_context_menu(self, window, cx);
-        let affinity_overlay = views::processes::render_affinity_modal(self, cx);
-        let toast_overlay = self.render_banner(cx);
-
-        div()
-            .id("rustmgr-root")
+        // IMPORTANT:
+        // 1. `.overflow_hidden()` on `rustmgr-shell` prevents any stray clipped glyph from ever
+        //    protruding below the bottom window edge.
+        // 2. The outer container MUST NOT carry `.track_focus(...)` so `TitleBar`'s native Windows
+        //    `WindowControlArea::{Min, Max, Close, Drag}` hitboxes always work reliably.
+        v_flex()
+            .id("rustmgr-shell")
             .relative()
-            .flex()
-            .flex_col()
             .size_full()
+            .overflow_hidden()
             .bg(p.canvas_bg)
             .text_color(p.text_primary)
             .font_family(p.font_ui)
-            .key_context("RustMgr")
-            .track_focus(&self.focus_handle)
-            .on_action(cx.listener(Self::on_focus_search))
-            .on_action(cx.listener(Self::on_dismiss_or_clear))
-            .on_action(cx.listener(Self::on_refresh_now))
-            .on_action(cx.listener(Self::on_toggle_pause))
-            .on_action(cx.listener(Self::on_kill_selected))
-            .on_action(cx.listener(Self::on_tab_processes))
-            .on_action(cx.listener(Self::on_tab_performance))
-            .on_action(cx.listener(Self::on_cycle_theme))
-            .on_action(cx.listener(Self::on_toggle_mode))
             .child(views::titlebar::render_titlebar(self, window, cx))
             .child(
-                div()
-                    .flex()
-                    .flex_row()
+                v_flex()
+                    .id("rustmgr-workspace")
                     .flex_1()
                     .min_h_0()
+                    .w_full()
                     .overflow_hidden()
-                    .child(self.render_sidebar(cx))
+                    .key_context("RustMgr")
+                    .track_focus(&self.focus_handle)
+                    .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                        if let Some((col, start_x, start_w)) = this.resizing_column {
+                            let new_w = start_w + (f32::from(ev.position.x) - start_x);
+                            match col {
+                                ResizableColumn::Name => this.prefs.column_widths.name = new_w,
+                                ResizableColumn::Pid => this.prefs.column_widths.pid = new_w,
+                                ResizableColumn::Status => this.prefs.column_widths.status = new_w,
+                                ResizableColumn::Cpu => this.prefs.column_widths.cpu = new_w,
+                                ResizableColumn::Memory => this.prefs.column_widths.memory = new_w,
+                                ResizableColumn::Disk => this.prefs.column_widths.disk = new_w,
+                                ResizableColumn::Gpu => this.prefs.column_widths.gpu = new_w,
+                                ResizableColumn::Threads => {
+                                    this.prefs.column_widths.threads = new_w
+                                }
+                            }
+                            this.prefs.column_widths.clamp_all();
+                            cx.notify();
+                        }
+                    }))
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            if this.resizing_column.take().is_some() {
+                                this.prefs.save();
+                                cx.notify();
+                            }
+                        }),
+                    )
+                    .on_action(cx.listener(Self::on_focus_search))
+                    .on_action(cx.listener(Self::on_dismiss_or_clear))
+                    .on_action(cx.listener(Self::on_refresh_now))
+                    .on_action(cx.listener(Self::on_toggle_pause))
+                    .on_action(cx.listener(Self::on_kill_selected))
+                    .on_action(cx.listener(Self::on_tab_processes))
+                    .on_action(cx.listener(Self::on_tab_performance))
+                    .on_action(cx.listener(Self::on_tab_app_history))
+                    .on_action(cx.listener(Self::on_tab_startup))
+                    .on_action(cx.listener(Self::on_tab_users))
+                    .on_action(cx.listener(Self::on_tab_details))
+                    .on_action(cx.listener(Self::on_tab_services))
+                    .on_action(cx.listener(Self::on_tab_settings))
+                    .on_action(cx.listener(Self::on_toggle_sidebar))
+                    .on_action(cx.listener(Self::on_cycle_theme))
+                    .on_action(cx.listener(Self::on_toggle_mode))
+                    .on_action(cx.listener(Self::on_run_new_task))
+                    .on_action(cx.listener(Self::on_toggle_always_on_top))
+                    .on_action(cx.listener(Self::on_open_native_taskmgr))
                     .child(
-                        div()
-                            .flex()
-                            .flex_col()
+                        h_flex()
                             .flex_1()
-                            .min_w_0()
                             .min_h_0()
+                            .w_full()
                             .overflow_hidden()
-                            .child(main_content),
-                    ),
+                            .when(!less_details, |el| {
+                                el.child(views::sidebar::render_sidebar(self, cx))
+                            })
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h_full()
+                                    .overflow_hidden()
+                                    .child(main_content)
+                                    .with_animation(
+                                        ("tab-transition", tab as usize),
+                                        Animation::new(Duration::from_millis(180))
+                                            .with_easing(cubic_bezier(0.22, 1.0, 0.36, 1.0)),
+                                        |el, delta| {
+                                            el.opacity(0.65 + 0.35 * delta)
+                                                .mt(px((1.0 - delta) * 6.0))
+                                        },
+                                    ),
+                            ),
+                    )
+                    .child(self.render_footer(cx)),
             )
-            .child(self.render_statusbar())
-            .children(context_overlay)
-            .children(affinity_overlay)
-            .children(toast_overlay)
+            .children(Root::render_dialog_layer(window, cx))
+            .children(Root::render_sheet_layer(window, cx))
+            .children(Root::render_notification_layer(window, cx))
     }
 }

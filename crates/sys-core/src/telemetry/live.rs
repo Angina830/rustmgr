@@ -1,12 +1,15 @@
 //! Rolling performance history and live [`SnapshotProducer`] combining all telemetry collectors.
 
+use std::path::PathBuf;
 use std::time::{Instant, SystemTime};
 
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 
 use crate::error::Result;
 use crate::poller::{PollerConfig, SnapshotProducer, TelemetryPoller};
-use crate::process::ProcessCollector;
+use crate::process::collector::reconcile_process_cpu_with_system;
+use crate::process::{ProcessCollector, ProcessInfo, ProcessKey};
 use crate::snapshot::SystemSnapshot;
 use crate::telemetry::cpu::CpuCollector;
 use crate::telemetry::disk::DiskCollector;
@@ -15,7 +18,65 @@ use crate::telemetry::memory::collect_memory_telemetry;
 use crate::telemetry::network::NetworkCollector;
 use crate::telemetry::ring_buffer::{DEFAULT_HISTORY_CAPACITY, RingBuffer};
 
-/// Rolling 60-sample performance histories for graphs & sparklines.
+/// Maximum number of distinct executables tracked in session App History.
+const MAX_APP_HISTORY_ENTRIES: usize = 512;
+
+/// Rolling per-physical-disk telemetry history.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DiskDeviceHistory {
+    pub active_percent: RingBuffer<f32>,
+    pub read_bytes_per_sec: RingBuffer<u64>,
+    pub write_bytes_per_sec: RingBuffer<u64>,
+}
+
+impl DiskDeviceHistory {
+    #[must_use]
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            active_percent: RingBuffer::new(capacity),
+            read_bytes_per_sec: RingBuffer::new(capacity),
+            write_bytes_per_sec: RingBuffer::new(capacity),
+        }
+    }
+}
+
+/// Rolling per-network-interface telemetry history.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct NetworkDeviceHistory {
+    pub recv_bytes_per_sec: RingBuffer<u64>,
+    pub sent_bytes_per_sec: RingBuffer<u64>,
+}
+
+impl NetworkDeviceHistory {
+    #[must_use]
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            recv_bytes_per_sec: RingBuffer::new(capacity),
+            sent_bytes_per_sec: RingBuffer::new(capacity),
+        }
+    }
+}
+
+/// Cumulative resource usage record per application/executable for the App History view.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AppHistoryEntry {
+    pub app_key: String,
+    pub display_name: String,
+    pub image_name: String,
+    pub exe_path: Option<PathBuf>,
+    /// Cumulative CPU time across all instances (in milliseconds).
+    pub total_cpu_ms: u64,
+    /// Cumulative bytes read from storage/I/O.
+    pub total_read_bytes: u64,
+    /// Cumulative bytes written to storage/I/O.
+    pub total_write_bytes: u64,
+    /// Peak combined private memory observed across active instances.
+    pub peak_memory_bytes: u64,
+    /// Number of currently running instances (`0` if app exited during session).
+    pub active_instances: u32,
+}
+
+/// Rolling 60-interval performance histories for graphs & sparklines (system-wide + per-device).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PerformanceHistory {
     pub cpu_total: RingBuffer<f32>,
@@ -26,6 +87,15 @@ pub struct PerformanceHistory {
     pub network_recv_bytes_per_sec: RingBuffer<u64>,
     pub network_sent_bytes_per_sec: RingBuffer<u64>,
     pub gpu_percent: RingBuffer<f32>,
+    /// Per-physical-disk rolling histories keyed by `PhysicalDiskTelemetry::name`.
+    #[serde(default)]
+    pub disks: FxHashMap<String, DiskDeviceHistory>,
+    /// Per-network-adapter rolling histories keyed by `NetworkInterfaceTelemetry::interface_luid`.
+    #[serde(default)]
+    pub networks: FxHashMap<u64, NetworkDeviceHistory>,
+    /// Per-GPU-adapter rolling utilization histories keyed by `(luid_high, luid_low)`.
+    #[serde(default)]
+    pub gpus: FxHashMap<(i32, u32), RingBuffer<f32>>,
 }
 
 impl PerformanceHistory {
@@ -43,7 +113,113 @@ impl PerformanceHistory {
             network_recv_bytes_per_sec: RingBuffer::new(capacity),
             network_sent_bytes_per_sec: RingBuffer::new(capacity),
             gpu_percent: RingBuffer::new(capacity),
+            disks: FxHashMap::default(),
+            networks: FxHashMap::default(),
+            gpus: FxHashMap::default(),
         }
+    }
+}
+
+#[derive(Default)]
+struct AppHistoryTracker {
+    entries: FxHashMap<String, AppHistoryEntry>,
+    prev_proc_totals: FxHashMap<ProcessKey, (u64, u64, u64)>,
+}
+
+impl AppHistoryTracker {
+    fn update(&mut self, processes: &[ProcessInfo]) -> Vec<AppHistoryEntry> {
+        for entry in self.entries.values_mut() {
+            entry.active_instances = 0;
+        }
+
+        let mut active_mem_by_app: FxHashMap<String, u64> = FxHashMap::default();
+        let mut next_proc_totals: FxHashMap<ProcessKey, (u64, u64, u64)> =
+            FxHashMap::with_capacity_and_hasher(processes.len(), Default::default());
+
+        for proc in processes {
+            if proc.pid == 0 || proc.pid == 4 {
+                continue;
+            }
+            let key = proc.key();
+            let app_key = proc
+                .metadata
+                .as_deref()
+                .and_then(|m| m.exe_path.as_deref())
+                .map(|p| p.to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_else(|| proc.name.to_ascii_lowercase());
+
+            let cur_cpu_ms = proc.cpu_time_100ns / 10_000;
+            let cur_read = proc.total_read_bytes;
+            let cur_write = proc.total_write_bytes;
+
+            let (d_cpu_ms, d_read, d_write) = if let Some(&(p_cpu, p_read, p_write)) =
+                self.prev_proc_totals.get(&key)
+            {
+                (
+                    cur_cpu_ms.saturating_sub(p_cpu),
+                    cur_read.saturating_sub(p_read),
+                    cur_write.saturating_sub(p_write),
+                )
+            } else {
+                // First time seeing this running process: seed its already-accumulated totals.
+                (cur_cpu_ms, cur_read, cur_write)
+            };
+            next_proc_totals.insert(key, (cur_cpu_ms, cur_read, cur_write));
+
+            let mem_sum = active_mem_by_app.entry(app_key.clone()).or_insert(0);
+            *mem_sum = mem_sum.saturating_add(proc.memory_private_bytes);
+
+            let entry = self
+                .entries
+                .entry(app_key.clone())
+                .or_insert_with(|| AppHistoryEntry {
+                    app_key: app_key.clone(),
+                    display_name: proc.display_name().to_string(),
+                    image_name: proc.name.clone(),
+                    exe_path: proc
+                        .metadata
+                        .as_deref()
+                        .and_then(|m| m.exe_path.clone()),
+                    ..AppHistoryEntry::default()
+                });
+            if entry.display_name.eq_ignore_ascii_case(&entry.image_name) {
+                let disp = proc.display_name();
+                if !disp.eq_ignore_ascii_case(&proc.name) {
+                    entry.display_name = disp.to_string();
+                }
+            }
+            if entry.exe_path.is_none() {
+                entry.exe_path = proc
+                    .metadata
+                    .as_deref()
+                    .and_then(|m| m.exe_path.clone());
+            }
+            entry.total_cpu_ms = entry.total_cpu_ms.saturating_add(d_cpu_ms);
+            entry.total_read_bytes = entry.total_read_bytes.saturating_add(d_read);
+            entry.total_write_bytes = entry.total_write_bytes.saturating_add(d_write);
+            entry.active_instances = entry.active_instances.saturating_add(1);
+        }
+
+        for (app_key, mem_sum) in active_mem_by_app {
+            if let Some(entry) = self.entries.get_mut(&app_key) {
+                entry.peak_memory_bytes = entry.peak_memory_bytes.max(mem_sum);
+            }
+        }
+
+        self.prev_proc_totals = next_proc_totals;
+
+        // Enforce strict upper bound so exited processes cannot grow memory unboundedly.
+        if self.entries.len() > MAX_APP_HISTORY_ENTRIES {
+            self.entries.retain(|_, e| e.active_instances > 0);
+        }
+
+        let mut list: Vec<AppHistoryEntry> = self.entries.values().cloned().collect();
+        list.sort_by(|a, b| {
+            b.total_cpu_ms
+                .cmp(&a.total_cpu_ms)
+                .then_with(|| a.display_name.cmp(&b.display_name))
+        });
+        list
     }
 }
 
@@ -55,13 +231,14 @@ pub struct LiveSystemCollector {
     network: NetworkCollector,
     gpu: GpuCollector,
     history: PerformanceHistory,
+    app_history: AppHistoryTracker,
 }
 
 impl LiveSystemCollector {
-    /// Initializes all live Windows collectors with the default 60-second ring-buffer capacity.
+    /// Initializes all live Windows collectors with the default 60-interval (+1 lead sample) capacity.
     #[must_use]
     pub fn new() -> Self {
-        Self::with_history_capacity(DEFAULT_HISTORY_CAPACITY)
+        Self::with_history_capacity(DEFAULT_HISTORY_CAPACITY + 1)
     }
 
     /// Initializes all live Windows collectors with a custom history ring-buffer capacity.
@@ -76,6 +253,7 @@ impl LiveSystemCollector {
             network: NetworkCollector::new(),
             gpu: GpuCollector::new(),
             history: PerformanceHistory::with_capacity(history_capacity, cores),
+            app_history: AppHistoryTracker::default(),
         }
     }
 }
@@ -89,17 +267,20 @@ impl Default for LiveSystemCollector {
 impl SnapshotProducer for LiveSystemCollector {
     fn collect_next(&mut self, next_sequence: u64) -> Result<SystemSnapshot> {
         let start = Instant::now();
-        let processes = self.processes.collect()?;
+        let mut processes = self.processes.collect()?;
         let cpu = self.cpu.collect()?;
+        reconcile_process_cpu_with_system(&mut processes, cpu.total_percent);
         let memory = collect_memory_telemetry()?;
         let disk = self.disk.collect();
         let network = self.network.collect().unwrap_or_default();
         let gpu = self.gpu.collect();
+        let app_history = self.app_history.update(&processes);
 
-        // Update rolling history ring buffers.
+        let cap = self.history.cpu_total.capacity();
+
+        // Update system-wide rolling history ring buffers.
         self.history.cpu_total.push(cpu.total_percent);
         if self.history.cpu_per_core.len() != cpu.per_core_percent.len() {
-            let cap = self.history.cpu_total.capacity();
             self.history.cpu_per_core = (0..cpu.per_core_percent.len())
                 .map(|_| RingBuffer::new(cap))
                 .collect();
@@ -128,6 +309,49 @@ impl SnapshotProducer for LiveSystemCollector {
             .push(network.total_sent_bytes_per_sec);
         self.history.gpu_percent.push(gpu.overall_percent);
 
+        // Update per-disk rolling history & prune removed drives.
+        let mut active_disks: FxHashSet<String> = FxHashSet::default();
+        for d in &disk.disks {
+            active_disks.insert(d.name.clone());
+            let entry = self
+                .history
+                .disks
+                .entry(d.name.clone())
+                .or_insert_with(|| DiskDeviceHistory::with_capacity(cap));
+            entry.active_percent.push(d.active_percent);
+            entry.read_bytes_per_sec.push(d.read_bytes_per_sec);
+            entry.write_bytes_per_sec.push(d.write_bytes_per_sec);
+        }
+        self.history.disks.retain(|k, _| active_disks.contains(k));
+
+        // Update per-network-interface rolling history & prune removed adapters.
+        let mut active_nets: FxHashSet<u64> = FxHashSet::default();
+        for ad in &network.interfaces {
+            active_nets.insert(ad.interface_luid);
+            let entry = self
+                .history
+                .networks
+                .entry(ad.interface_luid)
+                .or_insert_with(|| NetworkDeviceHistory::with_capacity(cap));
+            entry.recv_bytes_per_sec.push(ad.recv_bytes_per_sec);
+            entry.sent_bytes_per_sec.push(ad.sent_bytes_per_sec);
+        }
+        self.history.networks.retain(|k, _| active_nets.contains(k));
+
+        // Update per-GPU rolling history & prune removed GPUs.
+        let mut active_gpus: FxHashSet<(i32, u32)> = FxHashSet::default();
+        for g in &gpu.adapters {
+            let luid = (g.luid_high, g.luid_low);
+            active_gpus.insert(luid);
+            let entry = self
+                .history
+                .gpus
+                .entry(luid)
+                .or_insert_with(|| RingBuffer::new(cap));
+            entry.push(g.overall_percent);
+        }
+        self.history.gpus.retain(|k, _| active_gpus.contains(k));
+
         Ok(SystemSnapshot {
             sequence: next_sequence,
             captured_at: SystemTime::now(),
@@ -139,6 +363,7 @@ impl SnapshotProducer for LiveSystemCollector {
             network,
             gpu,
             history: self.history.clone(),
+            app_history,
         })
     }
 }

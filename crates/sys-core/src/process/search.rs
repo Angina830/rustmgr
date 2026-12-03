@@ -156,6 +156,7 @@ mod tests {
             session_id: 1,
             name: name.to_string(),
             cpu_percent: 0.0,
+            cpu_time_100ns: 0,
             memory_private_bytes: 0,
             memory_working_set_bytes: 0,
             memory_peak_working_set_bytes: 0,
@@ -172,6 +173,7 @@ mod tests {
             status: ProcessStatus::Running,
             has_visible_window: false,
             category: ProcessCategory::Background,
+            username: None,
             metadata: Some(Arc::new(ProcessMetadata {
                 exe_path: path.map(PathBuf::from),
                 file_description: desc.map(str::to_string),

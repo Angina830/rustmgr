@@ -88,6 +88,29 @@ pub struct IconImage {
     pub rgba: Vec<u8>,
 }
 
+impl IconImage {
+    /// Deterministic 64-bit FNV-1a content hash used to deduplicate identical icons
+    /// across executables and GPU texture atlases.
+    #[must_use]
+    pub fn content_hash(&self) -> u64 {
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        for b in self
+            .width
+            .to_le_bytes()
+            .into_iter()
+            .chain(self.height.to_le_bytes())
+        {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+        for &b in &self.rgba {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+        hash
+    }
+}
+
 /// Cached, asynchronously resolved executable metadata shared across instances of the same image.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ProcessMetadata {
@@ -111,6 +134,9 @@ pub struct ProcessInfo {
     pub name: String,
     /// Normalized CPU usage across all logical cores (`0.0..=100.0`).
     pub cpu_percent: f32,
+    /// Cumulative kernel + user CPU time in 100-nanosecond units.
+    #[serde(default)]
+    pub cpu_time_100ns: u64,
     /// Private working set / private committed bytes.
     pub memory_private_bytes: u64,
     /// Resident working set bytes.
@@ -131,6 +157,9 @@ pub struct ProcessInfo {
     pub status: ProcessStatus,
     pub has_visible_window: bool,
     pub category: ProcessCategory,
+    /// Process owner account name (e.g. `"zakur"` or `"SYSTEM"`), resolved asynchronously.
+    #[serde(default)]
+    pub username: Option<String>,
     pub metadata: Option<Arc<ProcessMetadata>>,
 }
 
