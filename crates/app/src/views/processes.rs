@@ -422,6 +422,7 @@ fn render_toolbar(
                 .gap_2()
                 .flex_1()
                 .min_w_0()
+                .overflow_hidden()
                 .child(
                     TabBar::new("proc-view-mode")
                         .segmented()
@@ -2347,7 +2348,11 @@ pub fn show_run_task_dialog(
                 if cmd.trim().is_empty() {
                     return false;
                 }
-                let run_elevated = st_ok.read(cx).elevated;
+                let (claimed, run_elevated) =
+                    st_ok.update(cx, |st, _| (st.try_claim_submit(), st.elevated));
+                if !claimed {
+                    return false;
+                }
                 app_ok.update(cx, |this, cx| {
                     this.action_run_new_task(cmd, run_elevated, window, cx);
                 });

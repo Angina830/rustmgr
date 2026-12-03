@@ -226,6 +226,20 @@ pub struct AffinityEditorState {
 #[derive(Debug, Clone, Default)]
 pub struct RunTaskDialogState {
     pub elevated: bool,
+    pub submitted: bool,
+}
+
+impl RunTaskDialogState {
+    /// Atomically claims submission once so pressing Enter inside the `Input`
+    /// cannot launch the command twice when both `InputEvent::PressEnter` and
+    /// `Dialog`'s `Confirm` action fire for the same keypress.
+    pub fn try_claim_submit(&mut self) -> bool {
+        if self.submitted {
+            return false;
+        }
+        self.submitted = true;
+        true
+    }
 }
 
 /// Lightweight cubic ease-out scalar tween used for sidebar, inspector, group expand, and smooth scroll.
@@ -242,7 +256,9 @@ impl ScalarAnim {
         Self {
             from: value,
             to: value,
-            started_at: Instant::now() - Duration::from_secs(1),
+            // Avoid unchecked `Instant::now() - Duration::from_secs(1)`, which panics if system
+            // monotonic uptime is < 1s; `from == to` already keeps `is_active() == false`.
+            started_at: Instant::now(),
             duration_ms: 1.0,
         }
     }
@@ -468,10 +484,8 @@ impl RustMgrApp {
                 if matches!(event, InputEvent::Change) {
                     this.search_query = input.read(cx).value();
                     this.pinned_anchor = None;
-                    this.scroll_smooth_active = false;
                     this.projected_dirty = true;
-                    this.scroll_handle
-                        .scroll_to_item(0, gpui::ScrollStrategy::Top);
+                    this.reset_process_scroll_to_top();
                     cx.notify();
                 }
             });
@@ -811,6 +825,18 @@ impl RustMgrApp {
         cx.notify();
     }
 
+    /// Cancels any active smooth-wheel tween and resets the Processes table scroll position to top.
+    fn reset_process_scroll_to_top(&mut self) {
+        self.scroll_smooth_active = false;
+        self.last_process_scroll_y = 0.0;
+        self.last_tween_written_y = 0.0;
+        let base = self.scroll_handle.0.borrow().base_handle.clone();
+        let offset = base.offset();
+        base.set_offset(point(offset.x, px(0.0)));
+        self.scroll_handle
+            .scroll_to_item(0, gpui::ScrollStrategy::Top);
+    }
+
     /// Starts an interactive column width drag operation.
     pub(crate) fn begin_column_resize(
         &mut self,
@@ -862,6 +888,7 @@ impl RustMgrApp {
             self.prefs.save();
         }
         if self.active_tab != tab {
+            self.scroll_smooth_active = false;
             if !self.extra_search_query.is_empty() {
                 self.extra_search_query = SharedString::default();
                 self.extra_search_clear_pending = true;
@@ -1064,6 +1091,7 @@ impl RustMgrApp {
         if self.prefs.less_details == less {
             return;
         }
+        self.scroll_smooth_active = false;
         self.prefs.less_details = less;
         if less {
             self.active_tab = ActiveTab::Processes;
@@ -1175,10 +1203,8 @@ impl RustMgrApp {
         if self.view_mode != mode || cleared_search {
             self.view_mode = mode;
             self.pinned_anchor = None;
-            self.scroll_smooth_active = false;
             self.projected_dirty = true;
-            self.scroll_handle
-                .scroll_to_item(0, gpui::ScrollStrategy::Top);
+            self.reset_process_scroll_to_top();
             cx.notify();
         }
     }
@@ -1682,7 +1708,8 @@ impl RustMgrApp {
         let palette = self.palette.clone();
         let lang = self.prefs.language;
 
-        // Pressing Enter inside the Run New Task input submits immediately (matching Task Manager).
+        // Pressing Enter inside the Run New Task input submits immediately (matching Task Manager),
+        // guarded by `try_claim_submit()` so `Dialog`'s own `Confirm` action cannot double-launch.
         let state_for_enter = state_entity.clone();
         self.run_task_sub = Some(cx.subscribe_in(
             &cmd_input,
@@ -1691,9 +1718,12 @@ impl RustMgrApp {
                 if matches!(event, InputEvent::PressEnter { .. }) {
                     let cmd = input.read(cx).value().to_string();
                     if !cmd.trim().is_empty() {
-                        let elevated = state_for_enter.read(cx).elevated;
-                        window.close_dialog(cx);
-                        this.action_run_new_task(cmd, elevated, window, cx);
+                        let (claimed, elevated) =
+                            state_for_enter.update(cx, |st, _| (st.try_claim_submit(), st.elevated));
+                        if claimed {
+                            window.close_dialog(cx);
+                            this.action_run_new_task(cmd, elevated, window, cx);
+                        }
                     }
                 }
             },
@@ -2486,5 +2516,14 @@ mod tests {
         let a = ScalarAnim::between(0.0, -100.0, 130.0);
         let v = a.value();
         assert!((-100.0..=0.0).contains(&v));
+    }
+
+    #[test]
+    fn run_task_dialog_state_claims_submit_exactly_once() {
+        let mut st = RunTaskDialogState::default();
+        assert!(!st.submitted);
+        assert!(st.try_claim_submit());
+        assert!(st.submitted);
+        assert!(!st.try_claim_submit());
     }
 }
