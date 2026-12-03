@@ -37,6 +37,16 @@ const WAIT_REASON_SUSPENDED: u32 = 5;
 /// to avoid ~400 `OpenProcess` + `CloseHandle` kernel round-trips every single second.
 const ECO_REFRESH_STRIDE: u64 = 4;
 
+/// Determines whether `pid` should re-query EcoQoS on `tick`.
+///
+/// Shifts `pid` right by 2 bits because Windows kernel PIDs are handle-table indices
+/// always divisible by 4 (`pid % 4 == 0`); without the shift, `(pid + tick) % 4` would
+/// collapse to `tick % 4` and refresh 100% of processes in a single burst every 4th tick.
+#[inline]
+const fn should_refresh_eco(pid: u32, tick: u64) -> bool {
+    ((pid as u64 >> 2).wrapping_add(tick)).is_multiple_of(ECO_REFRESH_STRIDE)
+}
+
 #[derive(Debug, Clone, Copy)]
 struct PrevProcessSample {
     cpu_time_100ns: u64,
@@ -209,11 +219,7 @@ impl ProcessCollector {
                 ProcessStatus::Suspended
             } else if pid > 4 {
                 let is_eco = match self.eco_cache.get(&key) {
-                    Some(&cached)
-                        if (u64::from(pid).wrapping_add(tick)) % ECO_REFRESH_STRIDE != 0 =>
-                    {
-                        cached
-                    }
+                    Some(&cached) if !should_refresh_eco(pid, tick) => cached,
                     _ => is_efficiency_mode_enabled(pid),
                 };
                 next_eco.insert(key, is_eco);
@@ -648,6 +654,29 @@ mod tests {
                 proc.cpu_percent,
                 proc.name
             );
+        }
+    }
+
+    #[test]
+    fn eco_refresh_staggers_evenly_across_windows_pid_alignment() {
+        // Windows kernel PIDs are always multiples of 4 (4, 8, 12, ...).
+        let pids: Vec<u32> = (1..=400).map(|i| i * 4).collect();
+        for tick in 0..ECO_REFRESH_STRIDE {
+            let refreshed = pids
+                .iter()
+                .filter(|&&pid| should_refresh_eco(pid, tick))
+                .count();
+            assert_eq!(
+                refreshed, 100,
+                "tick {tick} must refresh exactly 1/4 of multiple-of-4 Windows PIDs"
+            );
+        }
+        // Every PID refreshes exactly once per ECO_REFRESH_STRIDE ticks.
+        for &pid in &pids {
+            let hits = (0..ECO_REFRESH_STRIDE)
+                .filter(|&tick| should_refresh_eco(pid, tick))
+                .count();
+            assert_eq!(hits, 1, "pid {pid} must refresh once per stride cycle");
         }
     }
 }

@@ -74,7 +74,13 @@ impl IconCache {
         }
 
         let key = icon.content_hash();
-        if let Some(cached) = self.entries.get(&key) {
+        if let Some(cached) = self.entries.get_mut(&key) {
+            let old_ptr = Arc::as_ptr(&cached.source) as usize;
+            if self.by_ptr.get(&old_ptr).copied() == Some(key) {
+                self.by_ptr.remove(&old_ptr);
+            }
+            cached.source = Arc::clone(icon);
+            self.by_ptr.insert(ptr, key);
             return Some(Arc::clone(&cached.render));
         }
 

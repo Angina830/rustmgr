@@ -275,7 +275,7 @@ pub fn render_settings_view(
                             s.settings_group_by_type_desc,
                             p,
                             Switch::new("settings-group-by-type")
-                                .checked(app.prefs.group_by_type)
+                                .checked(app.effective_group_by_type())
                                 .on_click(move |&checked, _, cx| {
                                     entity_group.update(cx, |this, cx| {
                                         this.set_group_by_type(checked, cx);

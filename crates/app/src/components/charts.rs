@@ -8,6 +8,7 @@ use gpui::{
     App, Bounds, ContentMask, Hsla, IntoElement, MouseMoveEvent, PathBuilder, Pixels, Point,
     Window, canvas, div, fill, linear_color_stop, linear_gradient, point, prelude::*, px, size,
 };
+use smallvec::SmallVec;
 
 /// Optional value formatter enabling interactive hover crosshair inspection on main charts.
 pub type ChartValueFormatter = Arc<dyn Fn(f32) -> String + Send + Sync>;
@@ -78,9 +79,10 @@ pub fn project_series_scrolling(
     max_value: f32,
     scroll_lag: f32,
     bounds: Bounds<Pixels>,
-) -> Vec<Point<Pixels>> {
+) -> SmallVec<[Point<Pixels>; 64]> {
+    let mut pts = SmallVec::new();
     if samples.is_empty() {
-        return Vec::new();
+        return pts;
     }
     let slots = visible_slots.max(2);
     let max_val = if max_value.is_finite() && max_value > 0.0 {
@@ -104,7 +106,7 @@ pub fn project_series_scrolling(
     let max_lag = (n.saturating_sub(1) as f32).min(2.0);
     let shift = scroll_lag.clamp(0.0, max_lag);
 
-    let mut pts = Vec::with_capacity(n);
+    pts.reserve(n);
     for (i, &raw) in slice.iter().enumerate() {
         let v = if raw.is_finite() {
             raw.clamp(0.0, max_val)
@@ -155,6 +157,10 @@ fn segment_clamped_tangents(pts: &[Point<Pixels>], i: usize) -> (f32, f32) {
 
 /// Appends monotonicity-clamped Catmull-Rom cubic Bézier segments through `pts`
 /// so curves remain silky-smooth and never overshoot outside `[min_y, max_y]`.
+///
+/// For polyline sparklines (`smooth == false`), interior horizontally-collinear vertices
+/// (e.g. flat 0% idle disks or constant RAM curves) are skipped so Lyon tessellates a
+/// 2-vertex segment instead of 60 redundant segments with pixel-identical output.
 fn append_smooth_segments(
     builder: &mut PathBuilder,
     pts: &[Point<Pixels>],
@@ -166,9 +172,18 @@ fn append_smooth_segments(
         return;
     }
     if !smooth || pts.len() == 2 {
-        for &pt in &pts[1..] {
-            builder.line_to(pt);
+        let last = pts.len() - 1;
+        let mut last_emitted_y = f32::from(pts[0].y);
+        for i in 1..last {
+            let y = f32::from(pts[i].y);
+            let next_y = f32::from(pts[i + 1].y);
+            if (y - last_emitted_y).abs() < 0.25 && (next_y - y).abs() < 0.25 {
+                continue;
+            }
+            builder.line_to(pts[i]);
+            last_emitted_y = y;
         }
+        builder.line_to(pts[last]);
         return;
     }
 

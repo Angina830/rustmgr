@@ -101,6 +101,28 @@ fn perf_metric_grid_cols(detail_width: f32) -> u16 {
     if detail_width >= 500.0 { 3 } else { 2 }
 }
 
+/// Whether Disk / Network detail headers (title + two rate legend items) should stack vertically
+/// so Russian & English read/write or receive/send rates never overlap the resource heading.
+#[must_use]
+fn perf_detail_header_stacks(detail_width: f32) -> bool {
+    detail_width < 560.0
+}
+
+/// Responsive column count for `Performance -> CPU -> Logical Processors` tiles so `CPU 15 100%`
+/// never crowds on narrow panes (e.g. 900px window with expanded sidebar -> `detail_w ~368px`).
+#[must_use]
+fn per_core_grid_cols(core_count: usize, detail_width: f32) -> u16 {
+    let desired: u16 = if core_count <= 4 {
+        2
+    } else if core_count <= 16 {
+        4
+    } else {
+        6
+    };
+    let max_fit = ((detail_width / 120.0).floor() as u16).max(2);
+    desired.min(max_fit)
+}
+
 /// Renders the Performance master-detail dashboard.
 pub fn render_performance_view(
     app: &RustMgrApp,
@@ -712,13 +734,7 @@ fn render_cpu_detail(
                 .child(chart_axis_footer(&window_lbl, "0%", p))
                 .into_any_element(),
             CpuChartView::PerCore => {
-                let cols = if cpu.per_core_percent.len() <= 4 {
-                    2
-                } else if cpu.per_core_percent.len() <= 16 {
-                    4
-                } else {
-                    6
-                };
+                let cols = per_core_grid_cols(cpu.per_core_percent.len(), detail_w);
                 div()
                     .grid()
                     .grid_cols(cols)
@@ -865,45 +881,56 @@ fn render_memory_detail(
     );
     let pct_fmt: ChartValueFormatter = Arc::new(format_percent);
 
+    let mem_title = h_flex()
+        .items_baseline()
+        .gap_3()
+        .child(
+            div()
+                .whitespace_nowrap()
+                .text_size(px(20.0))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(p.text_primary)
+                .child(s.perf_memory),
+        )
+        .child(
+            div()
+                .whitespace_nowrap()
+                .font_features(tabular_font_features())
+                .text_size(px(20.0))
+                .font_weight(gpui::FontWeight::BOLD)
+                .text_color(p.chart_memory)
+                .child(format_percent(mem.usage_percent)),
+        );
+    let mem_ratio = div()
+        .flex_shrink_0()
+        .whitespace_nowrap()
+        .font_features(tabular_font_features())
+        .text_size(px(13.0))
+        .text_color(p.text_secondary)
+        .child(format!(
+            "{} / {}",
+            format_bytes(mem.in_use_bytes),
+            format_bytes(mem.total_physical_bytes)
+        ));
+    let mem_header = if detail_w >= 380.0 {
+        h_flex()
+            .items_baseline()
+            .justify_between()
+            .gap_3()
+            .child(mem_title)
+            .child(mem_ratio)
+            .into_any_element()
+    } else {
+        v_flex()
+            .gap_1()
+            .child(mem_title)
+            .child(mem_ratio)
+            .into_any_element()
+    };
+
     v_flex()
         .gap_5()
-        .child(
-            h_flex()
-                .items_baseline()
-                .justify_between()
-                .gap_3()
-                .child(
-                    h_flex()
-                        .items_baseline()
-                        .gap_3()
-                        .child(
-                            div()
-                                .text_size(px(20.0))
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(p.text_primary)
-                                .child(s.perf_memory),
-                        )
-                        .child(
-                            div()
-                                .font_features(tabular_font_features())
-                                .text_size(px(20.0))
-                                .font_weight(gpui::FontWeight::BOLD)
-                                .text_color(p.chart_memory)
-                                .child(format_percent(mem.usage_percent)),
-                        ),
-                )
-                .child(
-                    div()
-                        .font_features(tabular_font_features())
-                        .text_size(px(13.0))
-                        .text_color(p.text_secondary)
-                        .child(format!(
-                            "{} / {}",
-                            format_bytes(mem.in_use_bytes),
-                            format_bytes(mem.total_physical_bytes)
-                        )),
-                ),
-        )
+        .child(mem_header)
         .child(
             v_flex()
                 .gap_1p5()
@@ -1172,66 +1199,79 @@ fn render_disk_detail(
             .collect()
     };
 
-    v_flex()
-        .gap_5()
+    let disk_title = v_flex()
+        .flex_1()
+        .gap(px(2.0))
+        .min_w_0()
         .child(
             h_flex()
-                .items_start()
-                .justify_between()
+                .items_baseline()
                 .gap_3()
                 .child(
-                    v_flex()
-                        .gap(px(2.0))
-                        .min_w_0()
-                        .child(
-                            h_flex()
-                                .items_baseline()
-                                .gap_3()
-                                .child(
-                                    div()
-                                        .text_size(px(20.0))
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(p.text_primary)
-                                        .child(title),
-                                )
-                                .child(
-                                    div()
-                                        .font_features(tabular_font_features())
-                                        .text_size(px(20.0))
-                                        .font_weight(gpui::FontWeight::BOLD)
-                                        .text_color(p.chart_disk)
-                                        .child(format_percent(active_pct)),
-                                ),
-                        )
-                        .when(!subtitle.is_empty(), |el| {
-                            el.child(
-                                div()
-                                    .w_full()
-                                    .min_w_0()
-                                    .overflow_hidden()
-                                    .text_size(px(12.5))
-                                    .text_color(p.text_muted)
-                                    .child(ellipsis_text(subtitle)),
-                            )
-                        }),
+                    div()
+                        .whitespace_nowrap()
+                        .text_size(px(20.0))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(p.text_primary)
+                        .child(title),
                 )
                 .child(
-                    h_flex()
-                        .gap_4()
+                    div()
+                        .whitespace_nowrap()
                         .font_features(tabular_font_features())
-                        .text_size(px(12.5))
-                        .child(legend_dot(
-                            p.chart_disk,
-                            format!("{} {}", s.perf_read, format_rate(read_bps)),
-                            p,
-                        ))
-                        .child(legend_dot(
-                            p.chart_disk_secondary,
-                            format!("{} {}", s.perf_write, format_rate(write_bps)),
-                            p,
-                        )),
+                        .text_size(px(20.0))
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(p.chart_disk)
+                        .child(format_percent(active_pct)),
                 ),
         )
+        .when(!subtitle.is_empty(), |el| {
+            el.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .text_size(px(12.5))
+                    .text_color(p.text_muted)
+                    .child(ellipsis_text(subtitle)),
+            )
+        });
+    let disk_legend = h_flex()
+        .flex_shrink_0()
+        .flex_wrap()
+        .gap_x_4()
+        .gap_y_1()
+        .font_features(tabular_font_features())
+        .text_size(px(12.5))
+        .child(legend_dot(
+            p.chart_disk,
+            format!("{} {}", s.perf_read, format_rate(read_bps)),
+            p,
+        ))
+        .child(legend_dot(
+            p.chart_disk_secondary,
+            format!("{} {}", s.perf_write, format_rate(write_bps)),
+            p,
+        ));
+    let disk_header = if perf_detail_header_stacks(detail_w) {
+        v_flex()
+            .gap_2()
+            .child(disk_title)
+            .child(disk_legend)
+            .into_any_element()
+    } else {
+        h_flex()
+            .items_start()
+            .justify_between()
+            .gap_3()
+            .child(disk_title)
+            .child(disk_legend)
+            .into_any_element()
+    };
+
+    v_flex()
+        .gap_5()
+        .child(disk_header)
         .child(
             div()
                 .grid()
@@ -1474,64 +1514,80 @@ fn render_network_detail(
     );
     let net_fmt: ChartValueFormatter = Arc::new(|v| format_network_bps(v.max(0.0) as u64));
 
-    v_flex()
-        .gap_5()
+    let net_title = v_flex()
+        .flex_1()
+        .gap(px(2.0))
+        .min_w_0()
         .child(
             h_flex()
-                .items_start()
-                .justify_between()
-                .gap_3()
+                .items_center()
+                .gap_2p5()
+                .min_w_0()
                 .child(
-                    v_flex()
-                        .gap(px(2.0))
-                        .min_w_0()
-                        .child(
-                            h_flex()
-                                .items_center()
-                                .gap_2p5()
-                                .child(
-                                    div()
-                                        .size(px(8.0))
-                                        .rounded_full()
-                                        .bg(if is_up { p.success } else { p.text_muted }),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(20.0))
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(p.text_primary)
-                                        .child(title),
-                                ),
-                        )
-                        .when(!description.is_empty(), |el| {
-                            el.child(
-                                div()
-                                    .w_full()
-                                    .min_w_0()
-                                    .overflow_hidden()
-                                    .text_size(px(12.5))
-                                    .text_color(p.text_muted)
-                                    .child(ellipsis_text(description)),
-                            )
-                        }),
+                    div()
+                        .flex_shrink_0()
+                        .size(px(8.0))
+                        .rounded_full()
+                        .bg(if is_up { p.success } else { p.text_muted }),
                 )
                 .child(
-                    h_flex()
-                        .gap_4()
-                        .font_features(tabular_font_features())
-                        .text_size(px(12.5))
-                        .child(legend_dot(
-                            p.chart_network_rx,
-                            format!("{} {}", s.perf_receive, format_network_bps(recv_bps)),
-                            p,
-                        ))
-                        .child(legend_dot(
-                            p.chart_network_tx,
-                            format!("{} {}", s.perf_send, format_network_bps(sent_bps)),
-                            p,
-                        )),
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .text_size(px(20.0))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(p.text_primary)
+                        .child(ellipsis_text(title)),
                 ),
         )
+        .when(!description.is_empty(), |el| {
+            el.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .text_size(px(12.5))
+                    .text_color(p.text_muted)
+                    .child(ellipsis_text(description)),
+            )
+        });
+    let net_legend = h_flex()
+        .flex_shrink_0()
+        .flex_wrap()
+        .gap_x_4()
+        .gap_y_1()
+        .font_features(tabular_font_features())
+        .text_size(px(12.5))
+        .child(legend_dot(
+            p.chart_network_rx,
+            format!("{} {}", s.perf_receive, format_network_bps(recv_bps)),
+            p,
+        ))
+        .child(legend_dot(
+            p.chart_network_tx,
+            format!("{} {}", s.perf_send, format_network_bps(sent_bps)),
+            p,
+        ));
+    let net_header = if perf_detail_header_stacks(detail_w) {
+        v_flex()
+            .gap_2()
+            .child(net_title)
+            .child(net_legend)
+            .into_any_element()
+    } else {
+        h_flex()
+            .items_start()
+            .justify_between()
+            .gap_3()
+            .child(net_title)
+            .child(net_legend)
+            .into_any_element()
+    };
+
+    v_flex()
+        .gap_5()
+        .child(net_header)
         .child(
             v_flex()
                 .gap_1p5()
@@ -1878,7 +1934,9 @@ fn legend_dot(color: Hsla, text: String, p: &ThemePalette) -> impl IntoElement {
     h_flex()
         .items_center()
         .gap_1p5()
-        .child(div().size(px(8.0)).rounded_full().bg(color))
+        .flex_shrink_0()
+        .whitespace_nowrap()
+        .child(div().flex_shrink_0().size(px(8.0)).rounded_full().bg(color))
         .child(div().text_color(p.text_secondary).child(text))
 }
 
@@ -1990,5 +2048,18 @@ mod tests {
         assert_eq!(gpu_engine_grid_cols(904.0), 5);
         assert_eq!(gpu_vram_grid_cols(904.0), 2);
         assert_eq!(perf_metric_grid_cols(904.0), 3);
+
+        // Disk/Network headers stack below 560px to prevent legend-on-title overlap
+        assert!(perf_detail_header_stacks(368.0));
+        assert!(perf_detail_header_stacks(544.0));
+        assert!(!perf_detail_header_stacks(560.0));
+        assert!(!perf_detail_header_stacks(904.0));
+
+        // Logical processors tile grid adapts to narrow panes without crowding `CPU 15 100%`
+        assert_eq!(per_core_grid_cols(12, 904.0), 4);
+        assert_eq!(per_core_grid_cols(12, 368.0), 3);
+        assert_eq!(per_core_grid_cols(24, 368.0), 3);
+        assert_eq!(per_core_grid_cols(24, 904.0), 6);
+        assert_eq!(per_core_grid_cols(4, 904.0), 2);
     }
 }

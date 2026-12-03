@@ -334,44 +334,47 @@ impl Element for EllipsisText {
         // on UTF-8 char boundaries (O(log N) shapings instead of O(N)).
         if shaped.width > avail_w + px(0.5) && trunc_text.ends_with(ELLIPSIS) {
             let prefix_end = trunc_text.len() - ELLIPSIS.len();
-            let mut boundaries: SmallVec<[usize; 64]> =
-                trunc_text[..prefix_end].char_indices().map(|(i, _)| i).collect();
-            boundaries.push(prefix_end);
+            if prefix_end > 0 {
+                // `prefix_end` itself was already shaped above and exceeded `avail_w`,
+                // so only strictly shorter char-boundary prefixes need to be searched.
+                let boundaries: SmallVec<[usize; 64]> =
+                    trunc_text[..prefix_end].char_indices().map(|(i, _)| i).collect();
 
-            let mut lo = 0usize;
-            let mut hi = boundaries.len().saturating_sub(1);
-            let mut best: Option<ShapedLine> = None;
+                let mut lo = 0usize;
+                let mut hi = boundaries.len().saturating_sub(1);
+                let mut best: Option<ShapedLine> = None;
 
-            while lo <= hi {
-                let mid = lo + (hi - lo) / 2;
-                let cut = boundaries[mid];
-                let candidate = SharedString::from(format!("{}{ELLIPSIS}", &trunc_text[..cut]));
-                let mut candidate_runs = st.base_runs.clone();
-                truncate_runs_to_prefix(
-                    &candidate,
-                    cut,
-                    ELLIPSIS.len(),
-                    &mut candidate_runs,
-                    &fallback_run,
-                );
-                let cand_shaped = window.text_system().shape_line(
-                    candidate,
-                    st.font_size,
-                    &candidate_runs,
-                    None,
-                );
-                if cand_shaped.width <= avail_w + px(0.5) {
-                    best = Some(cand_shaped);
-                    lo = mid + 1;
-                } else if mid == 0 {
-                    best = Some(cand_shaped);
-                    break;
-                } else {
-                    hi = mid - 1;
+                while lo <= hi {
+                    let mid = lo + (hi - lo) / 2;
+                    let cut = boundaries[mid];
+                    let candidate = SharedString::from(format!("{}{ELLIPSIS}", &trunc_text[..cut]));
+                    let mut candidate_runs = st.base_runs.clone();
+                    truncate_runs_to_prefix(
+                        &candidate,
+                        cut,
+                        ELLIPSIS.len(),
+                        &mut candidate_runs,
+                        &fallback_run,
+                    );
+                    let cand_shaped = window.text_system().shape_line(
+                        candidate,
+                        st.font_size,
+                        &candidate_runs,
+                        None,
+                    );
+                    if cand_shaped.width <= avail_w + px(0.5) {
+                        best = Some(cand_shaped);
+                        lo = mid + 1;
+                    } else if mid == 0 {
+                        best = Some(cand_shaped);
+                        break;
+                    } else {
+                        hi = mid - 1;
+                    }
                 }
-            }
-            if let Some(b) = best {
-                shaped = b;
+                if let Some(b) = best {
+                    shaped = b;
+                }
             }
         }
 

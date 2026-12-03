@@ -305,10 +305,30 @@ pub const UPDATE_SPEEDS_MS: [(u64, &str); 3] = [(500, "0.5s"), (1000, "1.0s"), (
 const SIDEBAR_EXPANDED_WIDTH: f32 = 228.0;
 const SIDEBAR_COLLAPSED_WIDTH: f32 = 52.0;
 const MOTION_DURATION_MS: f32 = 180.0;
-/// Frame pacing for continuous Performance oscilloscope scrolling (~30 FPS).
-/// A 60-second chart advances ~12 px/sec (~0.4 px/frame at 30 FPS), staying sub-pixel smooth
-/// while avoiding 165 Hz full-window re-renders and Lyon path tessellation on high-refresh monitors.
-const PERF_CHART_FRAME_INTERVAL: Duration = Duration::from_millis(33);
+/// Frame pacing for full-width Performance oscilloscope scrolling (~20 FPS).
+/// A 60-second chart across ~880px advances ~14.7 px/sec (~0.73 px/frame at 20 FPS),
+/// staying strictly sub-pixel smooth while slashing GPU/CPU path tessellation overhead.
+const PERF_CHART_FRAME_INTERVAL: Duration = Duration::from_millis(50);
+/// Frame pacing for `Performance -> CPU -> Logical Processors` multi-core grids (~10 FPS).
+/// Compact ~180px core tiles advance only ~3 px/sec (~0.30 px/frame at 10 FPS — >3 frames
+/// per pixel), cutting 12–32 core tile tessellation CPU by ~3x with identical smoothness.
+const PERF_PER_CORE_FRAME_INTERVAL: Duration = Duration::from_millis(100);
+
+#[must_use]
+fn perf_chart_frame_interval(resource: &PerfResource, cpu_view: CpuChartView) -> Duration {
+    if matches!(resource, PerfResource::Cpu) && cpu_view == CpuChartView::PerCore {
+        PERF_PER_CORE_FRAME_INTERVAL
+    } else {
+        PERF_CHART_FRAME_INTERVAL
+    }
+}
+
+/// Whether the operational footer has enough horizontal width to show the uptime clock
+/// without clipping mid-timestamp at the 900px minimum window size.
+#[must_use]
+fn footer_shows_uptime(viewport_width: f32) -> bool {
+    viewport_width >= 980.0
+}
 
 /// Cached `f32` ring-buffer slices for a single physical disk.
 #[derive(Clone, Default)]
@@ -753,7 +773,7 @@ impl RustMgrApp {
         let dt_secs = now
             .duration_since(self.chart_last_frame_at)
             .as_secs_f64()
-            .clamp(0.0, 0.10);
+            .clamp(0.0, 0.15);
         self.chart_last_frame_at = now;
 
         let seq = self.snapshot.sequence as f64;
@@ -1251,14 +1271,7 @@ impl RustMgrApp {
 
     pub(crate) fn toggle_toolbar_group_by_type(&mut self, cx: &mut Context<Self>) {
         let next = !self.effective_group_by_type();
-        if self.sort_column == UiSortColumn::Core(ProcessSortColumn::Name) {
-            self.set_group_by_type(next, cx);
-        } else {
-            self.group_by_type_override = Some(next);
-            self.pinned_anchor = None;
-            self.projected_dirty = true;
-            cx.notify();
-        }
+        self.set_group_by_type(next, cx);
     }
 
     pub(crate) fn set_less_details(&mut self, less: bool, cx: &mut Context<Self>) {
@@ -1308,7 +1321,6 @@ impl RustMgrApp {
             };
         } else {
             self.sort_column = col;
-            self.group_by_type_override = None;
             self.sort_direction = match col {
                 UiSortColumn::Core(ProcessSortColumn::Name | ProcessSortColumn::Pid) => {
                     SortDirection::Ascending
@@ -2201,12 +2213,13 @@ impl RustMgrApp {
 
     /// Renders a clean, well-proportioned 34px operational footer with Less/More details toggle,
     /// live telemetry pills, clickable speed selector, and labeled Pause/Refresh controls.
-    fn render_footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_footer(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = &self.palette;
         let s = tr(self.prefs.language);
         let snap = &self.snapshot;
         let tnum = tabular_font_features();
         let less = self.prefs.less_details;
+        let show_uptime = footer_shows_uptime(f32::from(window.viewport_size().width));
         let speed_label = UPDATE_SPEEDS_MS
             .iter()
             .find(|&&(ms, _)| ms == self.prefs.poll_interval_ms)
@@ -2310,11 +2323,15 @@ impl RustMgrApp {
                                                 format_percent_int(snap.memory.usage_percent)
                                             )),
                                     )
-                                    .child(format!(
-                                        "{} {}",
-                                        s.uptime_word,
-                                        format_uptime(snap.cpu.uptime_seconds)
-                                    )),
+                                    .when(show_uptime, |el| {
+                                        el.child(
+                                            div().whitespace_nowrap().child(format!(
+                                                "{} {}",
+                                                s.uptime_word,
+                                                format_uptime(snap.cpu.uptime_seconds)
+                                            )),
+                                        )
+                                    }),
                             )
                     }),
             )
@@ -2452,10 +2469,9 @@ impl Render for RustMgrApp {
             && self.snapshot.sequence > 1;
         if need_perf_scroll && !self.perf_chart_frame_scheduled {
             self.perf_chart_frame_scheduled = true;
+            let interval = perf_chart_frame_interval(&self.perf_resource, self.cpu_chart_view);
             cx.spawn(async move |this, cx| {
-                cx.background_executor()
-                    .timer(PERF_CHART_FRAME_INTERVAL)
-                    .await;
+                cx.background_executor().timer(interval).await;
                 let _ = this.update(cx, |app, cx| {
                     app.perf_chart_frame_scheduled = false;
                     if app.active_tab == ActiveTab::Performance
@@ -2611,7 +2627,7 @@ impl Render for RustMgrApp {
                                     ),
                             ),
                     )
-                    .when(!less_details, |el| el.child(self.render_footer(cx))),
+                    .when(!less_details, |el| el.child(self.render_footer(window, cx))),
             )
             .children(Root::render_dialog_layer(window, cx))
             .children(Root::render_sheet_layer(window, cx))
@@ -2743,6 +2759,28 @@ mod tests {
 
         // Explicit toolbar/settings override always wins.
         assert!(effective_group_by_type_for_sort(true, Some(true), cpu));
+        assert!(effective_group_by_type_for_sort(true, Some(true), mem));
         assert!(!effective_group_by_type_for_sort(true, Some(false), name));
+    }
+
+    #[test]
+    fn perf_frame_interval_and_footer_uptime_adapt_to_view_and_width() {
+        assert_eq!(
+            perf_chart_frame_interval(&PerfResource::Cpu, CpuChartView::Overall),
+            PERF_CHART_FRAME_INTERVAL
+        );
+        assert_eq!(
+            perf_chart_frame_interval(&PerfResource::Cpu, CpuChartView::PerCore),
+            PERF_PER_CORE_FRAME_INTERVAL
+        );
+        assert_eq!(
+            perf_chart_frame_interval(&PerfResource::Gpu(0), CpuChartView::PerCore),
+            PERF_CHART_FRAME_INTERVAL
+        );
+
+        assert!(!footer_shows_uptime(900.0));
+        assert!(!footer_shows_uptime(979.0));
+        assert!(footer_shows_uptime(980.0));
+        assert!(footer_shows_uptime(1260.0));
     }
 }
