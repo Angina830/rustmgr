@@ -7,10 +7,20 @@ use gpui::{Context, Hsla, IntoElement, div, prelude::*, px, relative};
 use crate::app::{CpuChartView, PerfResource, RustMgrApp};
 use crate::components::charts::{ChartConfig, area_chart, auto_scale_max, sparkline};
 use crate::format::{
-    format_bytes, format_count, format_link_speed, format_mhz, format_network_bps, format_percent,
-    format_percent_int, format_rate, format_uptime,
+    format_bytes, format_count, format_link_speed, format_mhz, format_network_bps,
+    format_nonneg_1dp, format_percent, format_percent_int, format_rate, format_uptime,
 };
 use crate::theme::{ThemePalette, ThemeStyle};
+
+/// Computes the real rolling chart duration label from buffer capacity and active polling interval.
+fn history_window_label(capacity: usize, poll_interval_ms: u64) -> String {
+    let secs = ((capacity as u64).saturating_mul(poll_interval_ms.max(50)) / 1000).max(1);
+    if secs == 1 {
+        "1 second".to_string()
+    } else {
+        format!("{secs} seconds")
+    }
+}
 
 /// Renders the full Performance master-detail dashboard.
 pub fn render_performance_view(
@@ -29,7 +39,7 @@ pub fn render_performance_view(
         .child(render_resource_rail(app, p, cx))
         .child(
             div()
-                .id("perf-detail-scroll")
+                .id(("perf-detail-scroll", app.perf_resource as usize))
                 .flex()
                 .flex_col()
                 .flex_1()
@@ -102,7 +112,16 @@ fn render_resource_rail(
         .iter()
         .map(|&v| v as f32)
         .collect();
-    let net_max = auto_scale_max(&net_recv_f32, None, 64.0 * 1024.0);
+    let net_sent_f32: Vec<f32> = hist
+        .network_sent_bytes_per_sec
+        .iter()
+        .map(|&v| v as f32)
+        .collect();
+    let net_max = auto_scale_max(&net_recv_f32, Some(&net_sent_f32), 64.0 * 1024.0);
+    let net_total_bps = snap
+        .network
+        .total_recv_bytes_per_sec
+        .saturating_add(snap.network.total_sent_bytes_per_sec);
 
     let card = |id: &'static str,
                 resource: PerfResource,
@@ -110,10 +129,39 @@ fn render_resource_rail(
                 primary_val: String,
                 subtitle: String,
                 series: Vec<f32>,
+                secondary: Option<(Vec<f32>, Hsla)>,
                 cap: usize,
                 max_val: f32,
                 color: Hsla| {
         let active = app.perf_resource == resource;
+        let chart_el = match secondary {
+            Some((sec, sec_color)) => area_chart(ChartConfig {
+                primary: series,
+                secondary: Some(sec),
+                capacity: cap,
+                max_value: max_val,
+                primary_color: color,
+                secondary_color: sec_color,
+                grid_color: color.alpha(0.32),
+                border_color: color.alpha(0.32),
+                bg_color: p.input_bg,
+                stroke_width: 1.5,
+                show_grid: false,
+                dashed_grid: false,
+                radius: px(5.0),
+            })
+            .into_any_element(),
+            None => sparkline(
+                series,
+                cap,
+                max_val,
+                color,
+                p.input_bg,
+                color.alpha(0.32),
+                px(5.0),
+            )
+            .into_any_element(),
+        };
         div()
             .id(id)
             .relative()
@@ -158,17 +206,7 @@ fn render_resource_rail(
                         .bg(color),
                 )
             })
-            .child(
-                div().w(px(74.0)).h(px(46.0)).flex_shrink_0().child(sparkline(
-                    series,
-                    cap,
-                    max_val,
-                    color,
-                    p.input_bg,
-                    color.alpha(0.32),
-                    px(5.0),
-                )),
-            )
+            .child(div().w(px(74.0)).h(px(46.0)).flex_shrink_0().child(chart_el))
             .child(
                 div()
                     .flex()
@@ -213,7 +251,7 @@ fn render_resource_rail(
         .id("perf-resource-rail")
         .flex()
         .flex_col()
-        .w(px(278.0))
+        .w(px(268.0))
         .flex_shrink_0()
         .h_full()
         .overflow_y_scroll()
@@ -225,6 +263,7 @@ fn render_resource_rail(
             format_percent_int(snap.cpu.total_percent),
             cpu_sub,
             hist.cpu_total.to_vec(),
+            None,
             hist.cpu_total.capacity(),
             100.0,
             p.chart_cpu,
@@ -236,6 +275,7 @@ fn render_resource_rail(
             format_percent_int(snap.memory.usage_percent),
             mem_sub,
             hist.memory_percent.to_vec(),
+            None,
             hist.memory_percent.capacity(),
             100.0,
             p.chart_memory,
@@ -247,6 +287,7 @@ fn render_resource_rail(
             format_percent_int(snap.disk.total_active_percent),
             disk_sub,
             hist.disk_active_percent.to_vec(),
+            None,
             hist.disk_active_percent.capacity(),
             100.0,
             p.chart_disk,
@@ -255,9 +296,10 @@ fn render_resource_rail(
             "rail-network",
             PerfResource::Network,
             "Network",
-            format_network_bps(snap.network.total_recv_bytes_per_sec),
+            format_network_bps(net_total_bps),
             net_sub,
             net_recv_f32,
+            Some((net_sent_f32, p.chart_network_tx)),
             hist.network_recv_bytes_per_sec.capacity(),
             net_max,
             p.chart_network_rx,
@@ -269,6 +311,7 @@ fn render_resource_rail(
             format_percent_int(snap.gpu.overall_percent),
             gpu_sub,
             hist.gpu_percent.to_vec(),
+            None,
             hist.gpu_percent.capacity(),
             100.0,
             p.chart_gpu,
@@ -320,6 +363,8 @@ fn render_cpu_detail(
             .child(label)
     };
 
+    let window_lbl = history_window_label(hist.cpu_total.capacity(), app.prefs.poll_interval_ms);
+
     div()
         .flex()
         .flex_col()
@@ -329,6 +374,7 @@ fn render_cpu_detail(
             div()
                 .flex()
                 .flex_row()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
                 .gap_3()
@@ -370,6 +416,7 @@ fn render_cpu_detail(
                     div()
                         .flex()
                         .flex_row()
+                        .flex_shrink_0()
                         .gap_1p5()
                         .child(toggle_btn("cpu-overall", CpuChartView::Overall, "Overall"))
                         .child(toggle_btn(
@@ -400,7 +447,7 @@ fn render_cpu_detail(
                     dashed_grid,
                     radius: p.radius_control,
                 })))
-                .child(chart_axis_footer("60 seconds", "0%", p))
+                .child(chart_axis_footer(&window_lbl, "0%", p))
                 .into_any_element(),
             CpuChartView::PerCore => {
                 let cap = hist.cpu_total.capacity();
@@ -418,7 +465,8 @@ fn render_cpu_detail(
                         div()
                             .flex()
                             .flex_col()
-                            .w(px(156.0))
+                            .flex_1()
+                            .min_w(px(148.0))
                             .p_2()
                             .gap_1p5()
                             .rounded(p.radius_control)
@@ -533,8 +581,10 @@ fn render_memory_detail(app: &RustMgrApp, p: &ThemePalette) -> impl IntoElement 
     let total = mem.total_physical_bytes.max(1) as f32;
     let in_use_frac = (mem.in_use_bytes as f32 / total).clamp(0.0, 1.0);
     let cached_clamped = mem.cached_bytes.min(mem.available_bytes);
+    let free_bytes = mem.available_bytes.saturating_sub(cached_clamped);
     let cached_frac = (cached_clamped as f32 / total).clamp(0.0, 1.0 - in_use_frac);
     let free_frac = (1.0 - in_use_frac - cached_frac).max(0.0);
+    let window_lbl = history_window_label(hist.memory_percent.capacity(), app.prefs.poll_interval_ms);
 
     div()
         .flex()
@@ -544,8 +594,10 @@ fn render_memory_detail(app: &RustMgrApp, p: &ThemePalette) -> impl IntoElement 
             div()
                 .flex()
                 .flex_row()
+                .flex_wrap()
                 .items_baseline()
                 .justify_between()
+                .gap_2()
                 .child(
                     div()
                         .flex()
@@ -605,7 +657,7 @@ fn render_memory_detail(app: &RustMgrApp, p: &ThemePalette) -> impl IntoElement 
                     dashed_grid,
                     radius: p.radius_control,
                 })))
-                .child(chart_axis_footer("60 seconds", "0", p)),
+                .child(chart_axis_footer(&window_lbl, "0", p)),
         )
         .child(
             // Memory composition bar
@@ -649,7 +701,9 @@ fn render_memory_detail(app: &RustMgrApp, p: &ThemePalette) -> impl IntoElement 
                     div()
                         .flex()
                         .flex_row()
-                        .gap_5()
+                        .flex_wrap()
+                        .gap_x_4()
+                        .gap_y_1()
                         .text_size(px(11.0))
                         .text_color(p.text_secondary)
                         .child(legend_dot(
@@ -659,12 +713,12 @@ fn render_memory_detail(app: &RustMgrApp, p: &ThemePalette) -> impl IntoElement 
                         ))
                         .child(legend_dot(
                             p.chart_memory.alpha(0.45),
-                            format!("Cached ({})", format_bytes(mem.cached_bytes)),
+                            format!("Cached ({})", format_bytes(cached_clamped)),
                             p,
                         ))
                         .child(legend_dot(
                             p.border_strong,
-                            format!("Available ({})", format_bytes(mem.available_bytes)),
+                            format!("Free ({})", format_bytes(free_bytes)),
                             p,
                         )),
                 ),
@@ -726,6 +780,8 @@ fn render_disk_detail(app: &RustMgrApp, p: &ThemePalette) -> impl IntoElement {
         .map(|&v| v as f32)
         .collect();
     let tp_max = auto_scale_max(&tp_series, None, 1024.0 * 1024.0);
+    let window_lbl =
+        history_window_label(hist.disk_active_percent.capacity(), app.prefs.poll_interval_ms);
 
     div()
         .flex()
@@ -735,8 +791,10 @@ fn render_disk_detail(app: &RustMgrApp, p: &ThemePalette) -> impl IntoElement {
             div()
                 .flex()
                 .flex_row()
+                .flex_wrap()
                 .items_baseline()
                 .justify_between()
+                .gap_2()
                 .child(
                     div()
                         .flex()
@@ -775,12 +833,14 @@ fn render_disk_detail(app: &RustMgrApp, p: &ThemePalette) -> impl IntoElement {
             div()
                 .flex()
                 .flex_row()
+                .flex_wrap()
                 .gap_3()
                 .child(
                     div()
                         .flex()
                         .flex_col()
                         .flex_1()
+                        .min_w(px(240.0))
                         .gap_1p5()
                         .child(chart_axis_header("Active time (%)", "100%", p))
                         .child(div().h(px(165.0)).w_full().child(area_chart(ChartConfig {
@@ -798,13 +858,14 @@ fn render_disk_detail(app: &RustMgrApp, p: &ThemePalette) -> impl IntoElement {
                             dashed_grid,
                             radius: p.radius_control,
                         })))
-                        .child(chart_axis_footer("60 seconds", "0%", p)),
+                        .child(chart_axis_footer(&window_lbl, "0%", p)),
                 )
                 .child(
                     div()
                         .flex()
                         .flex_col()
                         .flex_1()
+                        .min_w(px(240.0))
                         .gap_1p5()
                         .child(chart_axis_header(
                             "Disk transfer rate",
@@ -826,7 +887,7 @@ fn render_disk_detail(app: &RustMgrApp, p: &ThemePalette) -> impl IntoElement {
                             dashed_grid,
                             radius: p.radius_control,
                         })))
-                        .child(chart_axis_footer("60 seconds", "0 B/s", p)),
+                        .child(chart_axis_footer(&window_lbl, "0 B/s", p)),
                 ),
         )
         .when(!disk.disks.is_empty(), |el| {
@@ -840,7 +901,9 @@ fn render_disk_detail(app: &RustMgrApp, p: &ThemePalette) -> impl IntoElement {
                         div()
                             .flex()
                             .flex_col()
-                            .w(px(260.0))
+                            .flex_1()
+                            .min_w(px(240.0))
+                            .max_w(px(360.0))
                             .p_3()
                             .gap_2()
                             .rounded(p.radius_control)
@@ -875,6 +938,7 @@ fn render_disk_detail(app: &RustMgrApp, p: &ThemePalette) -> impl IntoElement {
                                     .flex()
                                     .flex_row()
                                     .justify_between()
+                                    .gap_2()
                                     .font_family(p.font_mono)
                                     .text_size(px(11.0))
                                     .text_color(p.text_secondary)
@@ -886,11 +950,18 @@ fn render_disk_detail(app: &RustMgrApp, p: &ThemePalette) -> impl IntoElement {
                                     .flex()
                                     .flex_row()
                                     .justify_between()
+                                    .gap_2()
                                     .font_family(p.font_mono)
                                     .text_size(px(10.5))
                                     .text_color(p.text_muted)
-                                    .child(format!("Latency: {:.1} ms", d.avg_response_ms))
-                                    .child(format!("Queue: {:.1}", d.queue_length)),
+                                    .child(format!(
+                                        "Latency: {} ms",
+                                        format_nonneg_1dp(f64::from(d.avg_response_ms))
+                                    ))
+                                    .child(format!(
+                                        "Queue: {}",
+                                        format_nonneg_1dp(f64::from(d.queue_length))
+                                    )),
                             )
                     })),
             )
@@ -919,7 +990,9 @@ fn render_disk_detail(app: &RustMgrApp, p: &ThemePalette) -> impl IntoElement {
                         div()
                             .flex()
                             .flex_col()
-                            .w(px(260.0))
+                            .flex_1()
+                            .min_w(px(270.0))
+                            .max_w(px(380.0))
                             .p_3()
                             .gap_2()
                             .rounded(p.radius_control)
@@ -956,12 +1029,14 @@ fn render_disk_detail(app: &RustMgrApp, p: &ThemePalette) -> impl IntoElement {
                                 div()
                                     .flex()
                                     .flex_row()
+                                    .flex_wrap()
                                     .justify_between()
+                                    .gap_2()
                                     .font_family(p.font_mono)
                                     .text_size(px(10.5))
                                     .text_color(p.text_secondary)
                                     .child(format!(
-                                        "{} used / {}",
+                                        "{} / {}",
                                         format_bytes(used),
                                         format_bytes(vol.total_bytes)
                                     ))
@@ -988,6 +1063,10 @@ fn render_network_detail(app: &RustMgrApp, p: &ThemePalette) -> impl IntoElement
         .map(|&v| v as f32)
         .collect();
     let max_bps = auto_scale_max(&rx, Some(&tx), 125_000.0); // floor 1 Mbps
+    let window_lbl = history_window_label(
+        hist.network_recv_bytes_per_sec.capacity(),
+        app.prefs.poll_interval_ms,
+    );
 
     div()
         .flex()
@@ -997,8 +1076,10 @@ fn render_network_detail(app: &RustMgrApp, p: &ThemePalette) -> impl IntoElement
             div()
                 .flex()
                 .flex_row()
+                .flex_wrap()
                 .items_baseline()
                 .justify_between()
+                .gap_2()
                 .child(
                     div()
                         .text_size(px(22.0))
@@ -1010,6 +1091,7 @@ fn render_network_detail(app: &RustMgrApp, p: &ThemePalette) -> impl IntoElement
                     div()
                         .flex()
                         .flex_row()
+                        .flex_wrap()
                         .gap_4()
                         .font_family(p.font_mono)
                         .text_size(px(12.5))
@@ -1050,7 +1132,7 @@ fn render_network_detail(app: &RustMgrApp, p: &ThemePalette) -> impl IntoElement
                     dashed_grid,
                     radius: p.radius_control,
                 })))
-                .child(chart_axis_footer("60 seconds", "0 Kbps", p)),
+                .child(chart_axis_footer(&window_lbl, "0 Kbps", p)),
         )
         .child(section_heading("Network Adapters", p))
         .child(if net.interfaces.is_empty() {
@@ -1074,7 +1156,8 @@ fn render_network_detail(app: &RustMgrApp, p: &ThemePalette) -> impl IntoElement
                     div()
                         .flex()
                         .flex_col()
-                        .w(px(300.0))
+                        .flex_1()
+                        .min_w(px(260.0))
                         .p_3()
                         .gap_2()
                         .rounded(p.radius_control)
@@ -1168,6 +1251,7 @@ fn render_gpu_detail(app: &RustMgrApp, p: &ThemePalette) -> impl IntoElement {
     let gpu = &app.snapshot.gpu;
     let hist = &app.snapshot.history;
     let dashed_grid = p.id.style == ThemeStyle::TaskManager;
+    let window_lbl = history_window_label(hist.gpu_percent.capacity(), app.prefs.poll_interval_ms);
 
     div()
         .flex()
@@ -1177,8 +1261,10 @@ fn render_gpu_detail(app: &RustMgrApp, p: &ThemePalette) -> impl IntoElement {
             div()
                 .flex()
                 .flex_row()
+                .flex_wrap()
                 .items_baseline()
                 .justify_between()
+                .gap_2()
                 .child(
                     div()
                         .flex()
@@ -1229,7 +1315,7 @@ fn render_gpu_detail(app: &RustMgrApp, p: &ThemePalette) -> impl IntoElement {
                     dashed_grid,
                     radius: p.radius_control,
                 })))
-                .child(chart_axis_footer("60 seconds", "0%", p)),
+                .child(chart_axis_footer(&window_lbl, "0%", p)),
         )
         .child(if gpu.adapters.is_empty() {
             div()
@@ -1344,7 +1430,8 @@ fn render_gpu_detail(app: &RustMgrApp, p: &ThemePalette) -> impl IntoElement {
                             div()
                                 .flex()
                                 .flex_row()
-                                .gap_4()
+                                .flex_wrap()
+                                .gap_3()
                                 .child(vram_meter(
                                     "Dedicated GPU memory",
                                     ad.dedicated_vram_used_bytes,
@@ -1409,7 +1496,7 @@ fn stat_card(
         .flex()
         .flex_col()
         .flex_1()
-        .min_w(px(158.0))
+        .min_w(px(166.0))
         .px_3()
         .py_2()
         .gap(px(2.0))
@@ -1426,8 +1513,9 @@ fn stat_card(
         )
         .child(
             div()
+                .whitespace_nowrap()
                 .font_family(p.font_mono)
-                .text_size(px(14.0))
+                .text_size(px(13.5))
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_color(accent.unwrap_or(p.text_primary))
                 .child(value),
@@ -1505,20 +1593,36 @@ fn vram_meter(
         .flex()
         .flex_col()
         .flex_1()
+        .min_w(px(220.0))
         .gap_1()
         .child(
             div()
                 .flex()
                 .flex_row()
                 .justify_between()
+                .gap_2()
                 .text_size(px(11.0))
                 .child(div().text_color(p.text_secondary).child(label))
                 .child(
                     div()
+                        .whitespace_nowrap()
                         .font_family(p.font_mono)
                         .text_color(p.text_primary)
                         .child(format!("{} / {}", format_bytes(used), format_bytes(total))),
                 ),
         )
         .child(progress_bar(frac, color, p))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn history_window_label_scales_with_poll_interval() {
+        assert_eq!(history_window_label(60, 500), "30 seconds");
+        assert_eq!(history_window_label(60, 1000), "60 seconds");
+        assert_eq!(history_window_label(60, 2000), "120 seconds");
+        assert_eq!(history_window_label(1, 0), "1 second");
+    }
 }

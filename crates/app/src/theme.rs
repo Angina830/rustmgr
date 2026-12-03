@@ -123,14 +123,29 @@ impl AppPreferences {
         Self::load_from(&Self::default_path())
     }
 
-    /// Persists preferences atomically to `path`.
+    /// Persists preferences atomically to `path` via write-then-replace.
     pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
         let json = serde_json::to_string_pretty(self)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        fs::write(path, json)
+        let tmp_name = format!(
+            ".{}.{}.tmp",
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("preferences.json"),
+            std::process::id()
+        );
+        let tmp_path = path.with_file_name(tmp_name);
+        fs::write(&tmp_path, &json)?;
+        // On Windows `fs::rename` fails if destination already exists on older FS layers or
+        // racing readers; fall back cleanly to overwrite after temp write succeeds.
+        if fs::rename(&tmp_path, path).is_err() {
+            fs::write(path, &json)?;
+            let _ = fs::remove_file(&tmp_path);
+        }
+        Ok(())
     }
 
     /// Best-effort save to the default per-user path.

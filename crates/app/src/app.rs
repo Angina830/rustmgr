@@ -24,7 +24,8 @@ use crate::components::search_input::{SearchChanged, SearchInput, bind_search_in
 use crate::format::{format_count, format_percent_int, priority_label};
 use crate::icons::IconCache;
 use crate::process_model::{
-    ProcessProjectionInput, ProcessViewMode, ProjectedProcessList, project_process_rows,
+    ProcessProjectionInput, ProcessViewMode, ProjectedProcessList, UiSortColumn,
+    project_process_rows,
 };
 use crate::theme::{AppPreferences, ThemePalette, ThemeStyle};
 use crate::views;
@@ -132,7 +133,7 @@ pub struct RustMgrApp {
     pub(crate) perf_resource: PerfResource,
     pub(crate) cpu_chart_view: CpuChartView,
     pub(crate) view_mode: ProcessViewMode,
-    pub(crate) sort_column: ProcessSortColumn,
+    pub(crate) sort_column: UiSortColumn,
     pub(crate) sort_direction: SortDirection,
     pub(crate) search_input: Entity<SearchInput>,
     pub(crate) search_query: SharedString,
@@ -157,6 +158,7 @@ impl RustMgrApp {
     /// Initializes the live `TelemetryPoller`, theme, search input, and IPC activation hook.
     pub fn new(
         prefs: AppPreferences,
+        initial_tab: ActiveTab,
         single_instance: Option<SingleInstanceGuard>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -254,11 +256,11 @@ impl RustMgrApp {
             snapshot: initial_snapshot,
             prefs,
             palette,
-            active_tab: ActiveTab::Processes,
+            active_tab: initial_tab,
             perf_resource: PerfResource::Cpu,
             cpu_chart_view: CpuChartView::Overall,
             view_mode: ProcessViewMode::Grouped,
-            sort_column: ProcessSortColumn::Cpu,
+            sort_column: UiSortColumn::Core(ProcessSortColumn::Cpu),
             sort_direction: SortDirection::Descending,
             search_input,
             search_query: SharedString::default(),
@@ -359,7 +361,7 @@ impl RustMgrApp {
         );
     }
 
-    pub(crate) fn set_sort(&mut self, col: ProcessSortColumn, cx: &mut Context<Self>) {
+    pub(crate) fn set_sort(&mut self, col: UiSortColumn, cx: &mut Context<Self>) {
         if self.sort_column == col {
             self.sort_direction = match self.sort_direction {
                 SortDirection::Ascending => SortDirection::Descending,
@@ -368,7 +370,9 @@ impl RustMgrApp {
         } else {
             self.sort_column = col;
             self.sort_direction = match col {
-                ProcessSortColumn::Name | ProcessSortColumn::Pid => SortDirection::Ascending,
+                UiSortColumn::Core(ProcessSortColumn::Name | ProcessSortColumn::Pid) => {
+                    SortDirection::Ascending
+                }
                 _ => SortDirection::Descending,
             };
         }
@@ -377,7 +381,11 @@ impl RustMgrApp {
     }
 
     pub(crate) fn set_view_mode(&mut self, mode: ProcessViewMode, cx: &mut Context<Self>) {
-        if self.view_mode != mode {
+        let cleared_search = !self.search_query.is_empty();
+        if cleared_search {
+            self.search_input.update(cx, |input, cx| input.clear(cx));
+        }
+        if self.view_mode != mode || cleared_search {
             self.view_mode = mode;
             self.projected_dirty = true;
             self.scroll_handle.scroll_to_item(0, gpui::ScrollStrategy::Top);
@@ -731,8 +739,13 @@ impl RustMgrApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Never intercept Delete while typing in the search bar.
-        if self.search_input.read(cx).focus_handle(cx).is_focused(window) {
+        // Only terminate via Delete when actively viewing the Processes list with no overlays
+        // and not typing inside the search bar.
+        if self.active_tab != ActiveTab::Processes
+            || self.affinity_modal.is_some()
+            || self.context_menu.is_some()
+            || self.search_input.read(cx).focus_handle(cx).is_focused(window)
+        {
             return;
         }
         if let Some(proc) = self.selected_process_info().cloned() {
@@ -920,7 +933,7 @@ impl RustMgrApp {
             .flex()
             .flex_col()
             .justify_between()
-            .w(px(208.0))
+            .w(px(196.0))
             .flex_shrink_0()
             .h_full()
             .p_2p5()
@@ -1104,6 +1117,7 @@ impl RustMgrApp {
         Some(
             div()
                 .id("toast-banner")
+                .occlude()
                 .absolute()
                 .right_4()
                 .bottom(px(36.0))
@@ -1115,6 +1129,7 @@ impl RustMgrApp {
                 .border_1()
                 .border_color(accent.alpha(0.65))
                 .shadow(p.menu_shadow.clone())
+                .overflow_hidden()
                 .cursor_pointer()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(|this, _, _, cx| {
@@ -1125,10 +1140,13 @@ impl RustMgrApp {
                     div()
                         .flex()
                         .flex_row()
-                        .items_center()
+                        .items_start()
+                        .min_w_0()
                         .gap_2()
                         .child(
                             div()
+                                .flex_shrink_0()
+                                .mt(px(1.0))
                                 .px_1p5()
                                 .py(px(1.0))
                                 .rounded(p.radius_badge)
@@ -1140,6 +1158,8 @@ impl RustMgrApp {
                         )
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
                                 .text_size(px(12.0))
                                 .text_color(p.text_primary)
                                 .child(banner.message.clone()),

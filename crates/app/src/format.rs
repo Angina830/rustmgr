@@ -130,6 +130,14 @@ pub fn format_percent_int(pct: f32) -> String {
     format!("{normalized:.0}%")
 }
 
+/// Formats a non-negative floating-point metric with 1 decimal place (guards NaN, Inf, `-0.0`).
+#[must_use]
+pub fn format_nonneg_1dp(val: f64) -> String {
+    let clamped = if val.is_finite() { val.max(0.0) } else { 0.0 };
+    let normalized = if clamped == 0.0 { 0.0 } else { clamped };
+    format!("{normalized:.1}")
+}
+
 /// Formats system uptime in seconds as `D:HH:MM:SS` (matching Windows Task Manager).
 #[must_use]
 pub fn format_uptime(total_seconds: u64) -> String {
@@ -258,6 +266,11 @@ mod tests {
         assert_eq!(format_percent(-5.0), "0.0%");
         assert_eq!(format_percent(142.3), "100.0%");
         assert_eq!(format_percent(37.46), "37.5%");
+        assert_eq!(format_nonneg_1dp(f64::NAN), "0.0");
+        assert_eq!(format_nonneg_1dp(f64::INFINITY), "0.0");
+        assert_eq!(format_nonneg_1dp(-0.0), "0.0");
+        assert_eq!(format_nonneg_1dp(-3.5), "0.0");
+        assert_eq!(format_nonneg_1dp(12.34), "12.3");
     }
 
     #[test]

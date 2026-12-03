@@ -5,8 +5,9 @@
 use std::ops::Range;
 
 use gpui::{
-    ClipboardItem, Context, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    Pixels, Window, canvas, div, img, point, prelude::*, px, uniform_list,
+    ClipboardItem, Context, DispatchPhase, IntoElement, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, Pixels, Window, canvas, div, img, point, prelude::*, px,
+    uniform_list,
 };
 use sys_core::process::{
     ProcessInfo, ProcessSortColumn, ProcessStatus, SearchMatchField, SortDirection,
@@ -17,16 +18,19 @@ use crate::format::{
     ALL_PRIORITIES, category_label, format_bytes, format_count, format_memory_compact,
     format_percent, format_percent_int, format_rate, heat_ratio, priority_label, status_label,
 };
-use crate::process_model::{ProcessDisplayRow, ProcessViewMode, clamp_popup_position};
+use crate::process_model::{
+    ProcessDisplayRow, ProcessViewMode, UiSortColumn, clamp_popup_position,
+};
 use crate::theme::ThemePalette;
 
-const COL_PID: f32 = 66.0;
-const COL_STATUS: f32 = 94.0;
-const COL_CPU: f32 = 82.0;
-const COL_MEMORY: f32 = 98.0;
-const COL_DISK: f32 = 96.0;
-const COL_GPU: f32 = 74.0;
-const COL_THREADS: f32 = 68.0;
+const COL_PID: f32 = 56.0;
+const COL_STATUS: f32 = 76.0;
+const COL_CPU: f32 = 72.0;
+const COL_MEMORY: f32 = 88.0;
+const COL_DISK: f32 = 88.0;
+const COL_GPU: f32 = 64.0;
+const COL_THREADS: f32 = 62.0;
+const TABLE_RIGHT_PAD: f32 = 12.0;
 const SCROLLBAR_WIDTH: Pixels = px(7.0);
 
 type AppActionCallback = Box<dyn Fn(&mut RustMgrApp, &mut Context<RustMgrApp>)>;
@@ -181,6 +185,7 @@ fn render_toolbar(
     div()
         .flex()
         .flex_row()
+        .flex_wrap()
         .items_center()
         .justify_between()
         .gap_2()
@@ -198,8 +203,8 @@ fn render_toolbar(
                 .flex_row()
                 .items_center()
                 .flex_1()
-                .min_w_0()
-                .gap_2p5()
+                .min_w(px(360.0))
+                .gap_2()
                 .child(
                     div()
                         .flex()
@@ -221,7 +226,7 @@ fn render_toolbar(
                             };
                             div()
                                 .id(id)
-                                .px_2p5()
+                                .px_2()
                                 .py(px(3.5))
                                 .rounded(px((f32::from(p.radius_control) - 2.0).max(2.0)))
                                 .cursor_pointer()
@@ -257,7 +262,7 @@ fn render_toolbar(
                 .child(
                     div()
                         .flex_1()
-                        .min_w(px(160.0))
+                        .min_w(px(140.0))
                         .max_w(px(290.0))
                         .child(app.search_input.clone()),
                 )
@@ -283,6 +288,8 @@ fn render_toolbar(
             div()
                 .flex()
                 .flex_row()
+                .flex_wrap()
+                .flex_shrink_0()
                 .items_center()
                 .gap_1p5()
                 .child(action_btn(
@@ -396,7 +403,7 @@ fn render_table_header(
     let sort_col = app.sort_column;
     let sort_dir = app.sort_direction;
 
-    let arrow = |col: ProcessSortColumn| -> &'static str {
+    let arrow = |col: UiSortColumn| -> &'static str {
         if sort_col == col {
             match sort_dir {
                 SortDirection::Ascending => " ▲",
@@ -411,9 +418,9 @@ fn render_table_header(
                        width: f32,
                        label: &'static str,
                        summary: Option<String>,
-                       col: Option<ProcessSortColumn>| {
-        let is_sorted = col.is_some_and(|c| c == sort_col);
-        let arrow_str = col.map(arrow).unwrap_or("");
+                       col: UiSortColumn| {
+        let is_sorted = col == sort_col;
+        let arrow_str = arrow(col);
         div()
             .id(id)
             .flex()
@@ -422,22 +429,20 @@ fn render_table_header(
             .items_end()
             .w(px(width))
             .flex_shrink_0()
-            .px_2()
+            .px_1p5()
             .h_full()
             .border_l_1()
             .border_color(p.divider)
-            .when_some(col, |el, sort_target| {
-                el.cursor_pointer()
-                    .hover(|s| s.bg(p.row_hover_bg))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.set_sort(sort_target, cx);
-                    }))
-            })
+            .cursor_pointer()
+            .hover(|s| s.bg(p.row_hover_bg))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.set_sort(col, cx);
+            }))
             .when_some(summary, |el, sum| {
                 el.child(
                     div()
                         .font_family(p.font_mono)
-                        .text_size(px(12.5))
+                        .text_size(px(12.0))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(if is_sorted { p.accent } else { p.text_primary })
                         .child(sum),
@@ -459,7 +464,7 @@ fn render_table_header(
         .items_center()
         .w_full()
         .h(px(44.0))
-        .pr(px(10.0))
+        .pr(px(TABLE_RIGHT_PAD))
         .bg(p.header_bg)
         .border_b_1()
         .border_color(p.border_subtle)
@@ -470,25 +475,28 @@ fn render_table_header(
                 .flex_row()
                 .items_center()
                 .flex_1()
-                .min_w(px(200.0))
+                .min_w(px(140.0))
                 .h_full()
                 .px_3()
                 .cursor_pointer()
                 .hover(|s| s.bg(p.row_hover_bg))
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.set_sort(ProcessSortColumn::Name, cx);
+                    this.set_sort(UiSortColumn::Core(ProcessSortColumn::Name), cx);
                 }))
                 .child(
                     div()
                         .text_size(px(11.0))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(if sort_col == ProcessSortColumn::Name {
+                        .text_color(if sort_col == UiSortColumn::Core(ProcessSortColumn::Name) {
                             p.accent
                         } else {
                             p.text_secondary
                         })
                         .when(p.use_mono_headers, |el| el.font_family(p.font_mono))
-                        .child(format!("Name{}", arrow(ProcessSortColumn::Name))),
+                        .child(format!(
+                            "Name{}",
+                            arrow(UiSortColumn::Core(ProcessSortColumn::Name))
+                        )),
                 ),
         )
         .child(header_cell(
@@ -496,49 +504,49 @@ fn render_table_header(
             COL_PID,
             "PID",
             None,
-            Some(ProcessSortColumn::Pid),
+            UiSortColumn::Core(ProcessSortColumn::Pid),
         ))
         .child(header_cell(
             "hdr-status",
             COL_STATUS,
             "Status",
             None,
-            Some(ProcessSortColumn::Status),
+            UiSortColumn::Core(ProcessSortColumn::Status),
         ))
         .child(header_cell(
             "hdr-cpu",
             COL_CPU,
             "CPU",
             Some(format_percent_int(snap.cpu.total_percent)),
-            Some(ProcessSortColumn::Cpu),
+            UiSortColumn::Core(ProcessSortColumn::Cpu),
         ))
         .child(header_cell(
             "hdr-mem",
             COL_MEMORY,
             "Memory",
             Some(format_percent_int(snap.memory.usage_percent)),
-            Some(ProcessSortColumn::MemoryPrivate),
+            UiSortColumn::Core(ProcessSortColumn::MemoryPrivate),
         ))
         .child(header_cell(
             "hdr-disk",
             COL_DISK,
             "Disk",
             Some(format_percent_int(snap.disk.total_active_percent)),
-            Some(ProcessSortColumn::DiskTotal),
+            UiSortColumn::Core(ProcessSortColumn::DiskTotal),
         ))
         .child(header_cell(
             "hdr-gpu",
             COL_GPU,
             "GPU",
             Some(format_percent_int(snap.gpu.overall_percent)),
-            None,
+            UiSortColumn::Gpu,
         ))
         .child(header_cell(
             "hdr-threads",
             COL_THREADS,
             "Threads",
             None,
-            Some(ProcessSortColumn::Threads),
+            UiSortColumn::Core(ProcessSortColumn::Threads),
         ))
 }
 
@@ -727,7 +735,7 @@ fn render_group_row(
         .items_center()
         .h(p.row_height)
         .w_full()
-        .pr(px(10.0))
+        .pr(px(TABLE_RIGHT_PAD))
         .bg(base_bg)
         .border_b_1()
         .border_color(p.divider.alpha(0.55))
@@ -751,7 +759,7 @@ fn render_group_row(
                 .flex_row()
                 .items_center()
                 .flex_1()
-                .min_w(px(200.0))
+                .min_w(px(140.0))
                 .px_2p5()
                 .gap_2()
                 .overflow_hidden()
@@ -862,7 +870,12 @@ fn render_process_row(
         p.row_alt_bg
     };
 
-    let cpu_heat = p.heat_cell_bg(heat_ratio(f64::from(proc.cpu_percent), 35.0));
+    // PID 0 ("System Idle Process") holds unused CPU capacity — do not heat-shade it as danger.
+    let cpu_heat = if proc.pid == 0 {
+        None
+    } else {
+        p.heat_cell_bg(heat_ratio(f64::from(proc.cpu_percent), 35.0))
+    };
     let mem_heat = p.heat_cell_bg(heat_ratio(
         proc.memory_private_bytes as f64,
         (system_mem_bytes as f64) * 0.10,
@@ -875,17 +888,27 @@ fn render_process_row(
 
     div()
         .id(("proc-row", row_idx))
+        .relative()
         .flex()
         .flex_row()
         .items_center()
         .h(p.row_height)
         .w_full()
-        .pr(px(10.0))
+        .pr(px(TABLE_RIGHT_PAD))
         .bg(base_bg)
         .border_b_1()
         .border_color(p.divider.alpha(0.45))
         .when(is_selected, |el| {
-            el.border_l_2().border_color(p.accent)
+            el.child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .top(px(2.0))
+                    .bottom(px(2.0))
+                    .w(px(2.5))
+                    .rounded_r(px(2.0))
+                    .bg(p.accent),
+            )
         })
         .cursor_pointer()
         .hover(|s| {
@@ -912,7 +935,7 @@ fn render_process_row(
                 .flex_row()
                 .items_center()
                 .flex_1()
-                .min_w(px(200.0))
+                .min_w(px(140.0))
                 .pl(px(10.0 + indent_px))
                 .pr_2()
                 .gap_2()
@@ -1125,7 +1148,7 @@ fn metric_cell(
         .w(px(width))
         .flex_shrink_0()
         .h_full()
-        .px_2()
+        .px_1p5()
         .when_some(heat_bg, |el, bg| el.bg(bg))
         .font_family(p.font_mono)
         .text_size(px(11.5))
@@ -1158,47 +1181,75 @@ fn render_scrollbar(
     let track_h = (table_h - thumb_h - 8.0).max(1.0);
     let ratio = (-f32::from(scroll_y) / max_scroll_f).clamp(0.0, 1.0);
     let top_px = 4.0 + ratio * track_h;
+    let dragging = app.scrollbar_drag_y.is_some();
 
     let entity = cx.entity();
+    let base_for_track = base_handle.clone();
     div()
-        .id("proc-scrollbar")
+        .id("proc-scrollbar-track")
+        .occlude()
         .absolute()
-        .top(px(top_px))
-        .right(px(2.0))
-        .w(SCROLLBAR_WIDTH)
-        .h(px(thumb_h))
-        .rounded_full()
-        .bg(p.border_strong.alpha(0.75))
-        .hover(|s| s.bg(p.accent.alpha(0.85)))
+        .top_0()
+        .bottom_0()
+        .right_0()
+        .w(px(TABLE_RIGHT_PAD))
+        .cursor_pointer()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                cx.stop_propagation();
+                let local_y = f32::from(ev.position.y) - f32::from(bounds.origin.y);
+                if local_y >= top_px && local_y <= top_px + thumb_h {
+                    this.scrollbar_drag_y = Some(px(local_y - top_px));
+                } else {
+                    // Click on track: jump thumb center directly to click position and start dragging.
+                    let target_ratio = ((local_y - thumb_h * 0.5 - 4.0) / track_h).clamp(0.0, 1.0);
+                    base_for_track.set_offset(point(px(0.0), px(-(target_ratio * max_scroll_f))));
+                    this.scrollbar_drag_y = Some(px(thumb_h * 0.5));
+                    cx.notify();
+                }
+            }),
+        )
+        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+        .child(
+            div()
+                .id("proc-scrollbar-thumb")
+                .absolute()
+                .top(px(top_px))
+                .right(px(2.5))
+                .w(SCROLLBAR_WIDTH)
+                .h(px(thumb_h))
+                .rounded_full()
+                .bg(if dragging {
+                    p.accent.alpha(0.9)
+                } else {
+                    p.border_strong.alpha(0.75)
+                })
+                .hover(|s| s.bg(p.accent.alpha(0.85))),
+        )
         .child(
             canvas(
                 |_, _, _| (),
-                move |thumb_bounds, _, window, _| {
+                move |_, _, window, _| {
                     window.on_mouse_event({
                         let entity = entity.clone();
-                        move |ev: &MouseDownEvent, _, _, cx| {
-                            if ev.button == MouseButton::Left && thumb_bounds.contains(&ev.position)
-                            {
-                                entity.update(cx, |this, _| {
-                                    this.scrollbar_drag_y =
-                                        Some(ev.position.y - thumb_bounds.origin.y);
+                        move |_: &MouseUpEvent, phase, _, cx| {
+                            if phase != DispatchPhase::Bubble {
+                                return;
+                            }
+                            if entity.read(cx).scrollbar_drag_y.is_some() {
+                                entity.update(cx, |this, cx| {
+                                    this.scrollbar_drag_y = None;
+                                    cx.notify();
                                 });
                             }
                         }
                     });
                     window.on_mouse_event({
                         let entity = entity.clone();
-                        move |_: &MouseUpEvent, _, _, cx| {
-                            entity.update(cx, |this, _| {
-                                this.scrollbar_drag_y = None;
-                            });
-                        }
-                    });
-                    window.on_mouse_event({
-                        let entity = entity.clone();
                         let base_handle = base_handle.clone();
-                        move |ev: &MouseMoveEvent, _, _, cx| {
-                            if !ev.dragging() {
+                        move |ev: &MouseMoveEvent, phase, _, cx| {
+                            if phase != DispatchPhase::Bubble || !ev.dragging() {
                                 return;
                             }
                             let Some(drag_offset) = entity.read(cx).scrollbar_drag_y else {
@@ -1306,9 +1357,11 @@ fn render_selected_details_strip(
                         .items_baseline()
                         .gap_2()
                         .flex_1()
+                        .min_w_0()
                         .overflow_hidden()
                         .child(
                             div()
+                                .flex_shrink_0()
                                 .text_size(px(13.0))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(p.text_primary)
@@ -1316,6 +1369,7 @@ fn render_selected_details_strip(
                         )
                         .child(
                             div()
+                                .flex_shrink_0()
                                 .font_family(p.font_mono)
                                 .text_size(px(11.0))
                                 .text_color(p.accent)
@@ -1323,6 +1377,8 @@ fn render_selected_details_strip(
                         )
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
                                 .truncate()
                                 .font_family(p.font_mono)
                                 .text_size(px(11.0))
@@ -1334,6 +1390,7 @@ fn render_selected_details_strip(
                     div()
                         .flex()
                         .flex_row()
+                        .flex_shrink_0()
                         .items_center()
                         .gap_1p5()
                         .child(
@@ -1408,15 +1465,18 @@ pub fn render_context_menu(
     let menu = app.context_menu.as_ref()?.clone();
     let p = &app.palette;
     let vp = window.viewport_size();
-    let popup_w = 248.0_f32;
-    let popup_h = if menu.show_priority_list { 440.0 } else { 310.0 };
+    let vp_h = f32::from(vp.height);
+    let popup_w = 256.0_f32;
+    let max_popup_h = (vp_h - 42.0).max(220.0);
+    let est_popup_h: f32 = if menu.show_priority_list { 564.0 } else { 398.0 };
+    let popup_h = est_popup_h.min(max_popup_h);
     let (left, top) = clamp_popup_position(
         f32::from(menu.position.x),
         f32::from(menu.position.y),
         popup_w,
         popup_h,
         f32::from(vp.width),
-        f32::from(vp.height),
+        (vp_h - 28.0).max(240.0),
     );
 
     let pid = menu.pid;
@@ -1474,11 +1534,13 @@ pub fn render_context_menu(
     Some(
         div()
             .id("context-menu-backdrop")
+            .occlude()
             .absolute()
             .inset_0()
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
                     this.context_menu = None;
                     cx.notify();
                 }),
@@ -1486,6 +1548,7 @@ pub fn render_context_menu(
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
                     this.context_menu = None;
                     cx.notify();
                 }),
@@ -1497,6 +1560,8 @@ pub fn render_context_menu(
                     .left(px(left))
                     .top(px(top))
                     .w(px(popup_w))
+                    .max_h(px(max_popup_h))
+                    .overflow_y_scroll()
                     .p_1p5()
                     .flex()
                     .flex_col()
@@ -1519,8 +1584,11 @@ pub fn render_context_menu(
                             .flex_row()
                             .justify_between()
                             .items_center()
+                            .gap_2()
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
                                     .truncate()
                                     .text_size(px(12.0))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
@@ -1529,6 +1597,7 @@ pub fn render_context_menu(
                             )
                             .child(
                                 div()
+                                    .flex_shrink_0()
                                     .font_family(p.font_mono)
                                     .text_size(px(10.5))
                                     .text_color(p.accent)
@@ -1713,6 +1782,7 @@ pub fn render_affinity_modal(
     Some(
         div()
             .id("affinity-backdrop")
+            .occlude()
             .absolute()
             .inset_0()
             .bg(gpui::hsla(0.0, 0.0, 0.0, 0.48))
@@ -1722,14 +1792,16 @@ pub fn render_affinity_modal(
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
                     this.affinity_modal = None;
                     cx.notify();
                 }),
             )
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .child(
                 div()
                     .id("affinity-card")
-                    .w(px(460.0))
+                    .w(px(468.0))
                     .max_h(px(500.0))
                     .p_4()
                     .flex()
@@ -1740,17 +1812,22 @@ pub fn render_affinity_modal(
                     .border_1()
                     .border_color(p.border_strong)
                     .shadow(p.menu_shadow.clone())
+                    .overflow_hidden()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                     .child(
                         div()
                             .flex()
                             .flex_row()
                             .justify_between()
                             .items_center()
+                            .gap_3()
                             .child(
                                 div()
                                     .flex()
                                     .flex_col()
+                                    .flex_1()
+                                    .min_w_0()
                                     .child(
                                         div()
                                             .text_size(px(14.0))
@@ -1760,11 +1837,12 @@ pub fn render_affinity_modal(
                                     )
                                     .child(
                                         div()
+                                            .truncate()
                                             .font_family(p.font_mono)
                                             .text_size(px(11.5))
                                             .text_color(p.text_muted)
                                             .child(format!(
-                                                "{} (PID {}) · {selected_count}/{} cores selected",
+                                                "{} (PID {}) · {selected_count}/{} cores",
                                                 modal.process_name,
                                                 modal.pid,
                                                 available_cores.len()
@@ -1775,6 +1853,7 @@ pub fn render_affinity_modal(
                                 div()
                                     .flex()
                                     .flex_row()
+                                    .flex_shrink_0()
                                     .gap_1p5()
                                     .child(
                                         div()

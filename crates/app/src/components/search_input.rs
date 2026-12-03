@@ -67,6 +67,7 @@ pub struct SearchInput {
     marked_range: Option<Range<usize>>,
     last_layout: Option<ShapedLine>,
     last_bounds: Option<Bounds<Pixels>>,
+    scroll_x: Pixels,
     is_selecting: bool,
     palette: ThemePalette,
 }
@@ -86,6 +87,7 @@ impl SearchInput {
             marked_range: None,
             last_layout: None,
             last_bounds: None,
+            scroll_x: px(0.0),
             is_selecting: false,
             palette,
         }
@@ -106,6 +108,7 @@ impl SearchInput {
         self.selected_range = 0..0;
         self.selection_reversed = false;
         self.marked_range = None;
+        self.scroll_x = px(0.0);
         self.is_selecting = false;
         cx.emit(SearchChanged(self.content.clone()));
         cx.notify();
@@ -240,7 +243,7 @@ impl SearchInput {
         if position.y > bounds.bottom() {
             return self.content.len();
         }
-        line.closest_index_for_x(position.x - bounds.left())
+        line.closest_index_for_x(position.x - bounds.left() + self.scroll_x)
     }
 
     fn select_to(&mut self, offset: usize, cx: &mut Context<Self>) {
@@ -258,29 +261,11 @@ impl SearchInput {
     }
 
     fn offset_from_utf16(&self, offset: usize) -> usize {
-        let mut utf8_offset = 0;
-        let mut utf16_count = 0;
-        for ch in self.content.chars() {
-            if utf16_count >= offset {
-                break;
-            }
-            utf16_count += ch.len_utf16();
-            utf8_offset += ch.len_utf8();
-        }
-        utf8_offset
+        utf16_offset_to_utf8(&self.content, offset)
     }
 
     fn offset_to_utf16(&self, offset: usize) -> usize {
-        let mut utf16_offset = 0;
-        let mut utf8_count = 0;
-        for ch in self.content.chars() {
-            if utf8_count >= offset {
-                break;
-            }
-            utf8_count += ch.len_utf8();
-            utf16_offset += ch.len_utf16();
-        }
-        utf16_offset
+        utf8_offset_to_utf16(&self.content, offset)
     }
 
     fn range_to_utf16(&self, range: &Range<usize>) -> Range<usize> {
@@ -288,7 +273,9 @@ impl SearchInput {
     }
 
     fn range_from_utf16(&self, range_utf16: &Range<usize>) -> Range<usize> {
-        self.offset_from_utf16(range_utf16.start)..self.offset_from_utf16(range_utf16.end)
+        let a = self.offset_from_utf16(range_utf16.start);
+        let b = self.offset_from_utf16(range_utf16.end);
+        a.min(b)..a.max(b)
     }
 
     fn previous_boundary(&self, offset: usize) -> usize {
@@ -388,22 +375,12 @@ impl EntityInputHandler for SearchInput {
             .or(self.marked_range.clone())
             .unwrap_or(self.selected_range.clone());
 
-        let mut updated = String::with_capacity(self.content.len() + new_text.len());
-        updated.push_str(&self.content[0..range.start]);
-        updated.push_str(new_text);
-        updated.push_str(&self.content[range.end..]);
+        let (updated, marked, selected) =
+            apply_marked_replacement(&self.content, range, new_text, new_selected_range_utf16);
         self.content = updated.into();
-
-        if !new_text.is_empty() {
-            self.marked_range = Some(range.start..range.start + new_text.len());
-        } else {
-            self.marked_range = None;
-        }
-        self.selected_range = new_selected_range_utf16
-            .as_ref()
-            .map(|r| self.range_from_utf16(r))
-            .map(|nr| (nr.start + range.start).min(self.content.len())..(nr.end + range.start).min(self.content.len()))
-            .unwrap_or_else(|| range.start + new_text.len()..range.start + new_text.len());
+        self.marked_range = marked;
+        self.selected_range = selected;
+        self.selection_reversed = false;
 
         cx.emit(SearchChanged(self.content.clone()));
         cx.notify();
@@ -419,8 +396,14 @@ impl EntityInputHandler for SearchInput {
         let last_layout = self.last_layout.as_ref()?;
         let range = self.range_from_utf16(&range_utf16);
         Some(Bounds::from_corners(
-            point(bounds.left() + last_layout.x_for_index(range.start), bounds.top()),
-            point(bounds.left() + last_layout.x_for_index(range.end), bounds.bottom()),
+            point(
+                bounds.left() + last_layout.x_for_index(range.start) - self.scroll_x,
+                bounds.top(),
+            ),
+            point(
+                bounds.left() + last_layout.x_for_index(range.end) - self.scroll_x,
+                bounds.bottom(),
+            ),
         ))
     }
 
@@ -432,9 +415,79 @@ impl EntityInputHandler for SearchInput {
     ) -> Option<usize> {
         let line_point = self.last_bounds?.localize(&point)?;
         let last_layout = self.last_layout.as_ref()?;
-        let utf8_index = last_layout.index_for_x(point.x - line_point.x)?;
+        let utf8_index = last_layout.index_for_x(line_point.x + self.scroll_x)?;
         Some(self.offset_to_utf16(utf8_index))
     }
+}
+
+/// Converts a UTF-16 code-unit offset inside `text` to a guaranteed valid UTF-8 byte boundary.
+#[must_use]
+pub(crate) fn utf16_offset_to_utf8(text: &str, utf16_offset: usize) -> usize {
+    let mut utf8_offset = 0;
+    let mut utf16_count = 0;
+    for ch in text.chars() {
+        if utf16_count >= utf16_offset {
+            break;
+        }
+        utf16_count += ch.len_utf16();
+        utf8_offset += ch.len_utf8();
+    }
+    utf8_offset
+}
+
+/// Converts a UTF-8 byte offset inside `text` to a UTF-16 code-unit offset.
+#[must_use]
+pub(crate) fn utf8_offset_to_utf16(text: &str, utf8_offset: usize) -> usize {
+    let mut utf16_offset = 0;
+    let mut utf8_count = 0;
+    for ch in text.chars() {
+        if utf8_count >= utf8_offset {
+            break;
+        }
+        utf8_count += ch.len_utf8();
+        utf16_offset += ch.len_utf16();
+    }
+    utf16_offset
+}
+
+/// Pure IME marked-text replacement returning `(updated_text, marked_range, selected_range)`
+/// where all byte ranges are guaranteed to lie on valid UTF-8 char boundaries.
+pub(crate) fn apply_marked_replacement(
+    existing: &str,
+    replace_range_utf8: Range<usize>,
+    new_text: &str,
+    new_selected_range_utf16: Option<Range<usize>>,
+) -> (String, Option<Range<usize>>, Range<usize>) {
+    let start = existing.floor_char_boundary(replace_range_utf8.start.min(existing.len()));
+    let end = existing.floor_char_boundary(replace_range_utf8.end.min(existing.len()));
+    let (start, end) = (start.min(end), start.max(end));
+
+    let sanitized = new_text.replace(['\r', '\n'], "");
+    let mut updated = String::with_capacity(existing.len() - (end - start) + sanitized.len());
+    updated.push_str(&existing[..start]);
+    updated.push_str(&sanitized);
+    updated.push_str(&existing[end..]);
+
+    let marked = if sanitized.is_empty() {
+        None
+    } else {
+        Some(start..start + sanitized.len())
+    };
+
+    // `new_selected_range_utf16` is relative to `sanitized`, NOT byte 0 of `updated`.
+    let selected = match new_selected_range_utf16 {
+        Some(rel_u16) => {
+            let rel_a = utf16_offset_to_utf8(&sanitized, rel_u16.start);
+            let rel_b = utf16_offset_to_utf8(&sanitized, rel_u16.end);
+            (start + rel_a.min(rel_b))..(start + rel_a.max(rel_b))
+        }
+        None => {
+            let cursor = start + sanitized.len();
+            cursor..cursor
+        }
+    };
+
+    (updated, marked, selected)
 }
 
 struct SearchTextElement {
@@ -448,6 +501,7 @@ struct PrepaintState {
     line: Option<ShapedLine>,
     cursor: Option<PaintQuad>,
     selection: Option<PaintQuad>,
+    scroll_x: Pixels,
 }
 
 impl IntoElement for SearchTextElement {
@@ -552,29 +606,40 @@ impl Element for SearchTextElement {
         } else {
             line.x_for_index(cursor)
         };
+        let avail_w = (bounds.size.width - px(4.0)).max(px(1.0));
+        let scroll_x = if content.is_empty() || line.width <= avail_w {
+            px(0.0)
+        } else {
+            let mut next = input.scroll_x;
+            if cursor_pos - next > avail_w {
+                next = cursor_pos - avail_w;
+            } else if cursor_pos - next < px(0.0) {
+                next = cursor_pos;
+            }
+            next.clamp(px(0.0), (line.width - avail_w).max(px(0.0)))
+        };
+
         let (selection, cursor_quad) = if selected_range.is_empty() || content.is_empty() {
             (
                 None,
                 Some(fill(
                     Bounds::new(
-                        point(bounds.left() + cursor_pos, bounds.top() + px(2.0)),
+                        point(bounds.left() + cursor_pos - scroll_x, bounds.top() + px(2.0)),
                         size(px(1.5), (bounds.bottom() - bounds.top() - px(4.0)).max(px(10.0))),
                     ),
                     self.cursor_color,
                 )),
             )
         } else {
+            let sel_left = (bounds.left() + line.x_for_index(selected_range.start) - scroll_x)
+                .clamp(bounds.left(), bounds.right());
+            let sel_right = (bounds.left() + line.x_for_index(selected_range.end) - scroll_x)
+                .clamp(bounds.left(), bounds.right());
             (
                 Some(fill(
                     Bounds::from_corners(
-                        point(
-                            bounds.left() + line.x_for_index(selected_range.start),
-                            bounds.top() + px(1.0),
-                        ),
-                        point(
-                            bounds.left() + line.x_for_index(selected_range.end),
-                            bounds.bottom() - px(1.0),
-                        ),
+                        point(sel_left, bounds.top() + px(1.0)),
+                        point(sel_right, bounds.bottom() - px(1.0)),
                     ),
                     self.selection_color,
                 )),
@@ -586,6 +651,7 @@ impl Element for SearchTextElement {
             line: Some(line),
             cursor: cursor_quad,
             selection,
+            scroll_x,
         }
     }
 
@@ -600,6 +666,7 @@ impl Element for SearchTextElement {
         cx: &mut App,
     ) {
         let focus_handle = self.input.read(cx).focus_handle.clone();
+        let scroll_x = prepaint.scroll_x;
         window.handle_input(
             &focus_handle,
             ElementInputHandler::new(bounds, self.input.clone()),
@@ -609,10 +676,12 @@ impl Element for SearchTextElement {
             window.paint_quad(selection);
         }
         if let Some(line) = prepaint.line.take() {
-            let _ = line.paint(bounds.origin, window.line_height(), window, cx);
+            let origin = point(bounds.origin.x - scroll_x, bounds.origin.y);
+            let _ = line.paint(origin, window.line_height(), window, cx);
             self.input.update(cx, |input, _| {
                 input.last_layout = Some(line);
                 input.last_bounds = Some(bounds);
+                input.scroll_x = scroll_x;
             });
         }
         if focus_handle.is_focused(window)
@@ -675,6 +744,7 @@ impl Render for SearchInput {
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .child(
                 div()
+                    .flex_shrink_0()
                     .text_size(px(11.0))
                     .text_color(if is_focused { p.accent } else { p.text_muted })
                     .child("⌕"),
@@ -682,6 +752,7 @@ impl Render for SearchInput {
             .child(
                 div()
                     .flex_1()
+                    .min_w_0()
                     .overflow_hidden()
                     .child(SearchTextElement {
                         input: cx.entity(),
@@ -694,6 +765,7 @@ impl Render for SearchInput {
                 el.child(
                     div()
                         .id("search-clear")
+                        .flex_shrink_0()
                         .px_1()
                         .rounded(px(4.0))
                         .cursor_pointer()
@@ -712,6 +784,7 @@ impl Render for SearchInput {
             .when(!has_text && !is_focused, |el| {
                 el.child(
                     div()
+                        .flex_shrink_0()
                         .px_1p5()
                         .py(px(1.0))
                         .rounded(p.radius_badge)
@@ -723,5 +796,50 @@ impl Render for SearchInput {
                         .child("Ctrl+F"),
                 )
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn utf16_utf8_roundtrip_handles_cyrillic_and_surrogate_pairs() {
+        let s = "aб🔥z";
+        // 'a' (1B, 1u16), 'б' (2B, 1u16), '🔥' (4B, 2u16), 'z' (1B, 1u16)
+        assert_eq!(utf16_offset_to_utf8(s, 0), 0);
+        assert_eq!(utf16_offset_to_utf8(s, 1), 1);
+        assert_eq!(utf16_offset_to_utf8(s, 2), 3);
+        assert_eq!(utf16_offset_to_utf8(s, 4), 7);
+        assert_eq!(utf16_offset_to_utf8(s, 5), 8);
+        assert_eq!(utf8_offset_to_utf16(s, 3), 2);
+        assert_eq!(utf8_offset_to_utf16(s, 7), 4);
+    }
+
+    #[test]
+    fn marked_replacement_preserves_char_boundaries_for_multibyte_ime_selection() {
+        // Previously panicked: replacing inside "aб" with "вг" and relative selection 1..1
+        // converted 1..1 against byte 0 ("a" = 1B) and added range.start (1) -> byte 2,
+        // landing mid-char inside 'в' (bytes 1..3)!
+        let (updated, marked, selected) =
+            apply_marked_replacement("aб", 1..1, "вг", Some(1..1));
+        assert_eq!(updated, "aвгб");
+        assert_eq!(marked, Some(1..5));
+        assert_eq!(selected, 3..3);
+        assert!(updated.is_char_boundary(selected.start));
+        assert!(updated.is_char_boundary(selected.end));
+        assert_eq!(&updated[..selected.start], "aв");
+        assert_eq!(&updated[selected.end..], "гб");
+    }
+
+    #[test]
+    fn marked_replacement_strips_newlines_and_clamps_out_of_bounds_ranges() {
+        let (updated, marked, selected) =
+            apply_marked_replacement("Проводник", 0..999, "поиск\r\nстроки", Some(5..99));
+        assert_eq!(updated, "поискстроки");
+        assert_eq!(marked, Some(0..updated.len()));
+        assert!(updated.is_char_boundary(selected.start));
+        assert!(updated.is_char_boundary(selected.end));
+        assert_eq!(&updated[selected], "строки");
     }
 }

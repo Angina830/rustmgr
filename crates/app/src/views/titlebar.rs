@@ -179,7 +179,7 @@ pub fn render_titlebar(
                         }))
                         .child(match app.prefs.theme.mode {
                             ColorMode::Dark => "☾",
-                            ColorMode::Light => "☀",
+                            ColorMode::Light => "☼",
                         })
                         .child(app.prefs.theme.mode.label()),
                 ),
@@ -239,7 +239,7 @@ pub fn render_titlebar(
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.toggle_pause(cx);
                                 }))
-                                .child(if app.is_paused { "▶ Resume" } else { "⏸ Pause" }),
+                                .child(if app.is_paused { "▶ Resume" } else { "❚❚ Pause" }),
                         )
                         .child(
                             div()

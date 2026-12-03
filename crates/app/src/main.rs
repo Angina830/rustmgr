@@ -19,7 +19,7 @@ use sys_core::failover::{
 };
 use sys_core::single_instance::{IpcCommand, SingleInstanceGuard, SingleInstanceOutcome};
 
-use crate::app::{RustMgrApp, bind_app_keys};
+use crate::app::{ActiveTab, RustMgrApp, bind_app_keys};
 use crate::theme::{AppPreferences, ThemePalette};
 
 fn main() {
@@ -32,6 +32,11 @@ fn main() {
     install_panic_failover_hook(failover_cfg.clone());
 
     let args: Vec<String> = std::env::args().skip(1).collect();
+    let initial_tab = if args.iter().any(|a| a.contains("performance")) {
+        ActiveTab::Performance
+    } else {
+        ActiveTab::Processes
+    };
     let allow_multiple = args.iter().any(|a| a == "--allow-multiple")
         || std::env::var_os("RUSTMGR_ALLOW_MULTIPLE").is_some();
 
@@ -79,7 +84,7 @@ fn main() {
         };
 
         let open_result = cx.open_window(options, move |window, cx| {
-            cx.new(|cx| RustMgrApp::new(prefs, single_instance, window, cx))
+            cx.new(|cx| RustMgrApp::new(prefs, initial_tab, single_instance, window, cx))
         });
 
         match open_result {
