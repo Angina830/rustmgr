@@ -1,9 +1,13 @@
 ﻿# rustmgr
 
+English | [Русская версия](#русская-версия)
+
 A fast, GPU-rendered Task Manager alternative for Windows, written in Rust with [GPUI](https://www.gpui.rs/).
 Process data comes straight from `NtQuerySystemInformation`, is collected on background threads, and reaches the UI as immutable snapshots, so the interface never blocks on system calls.
 
 > **Status: early alpha (v0.1.0).** The Task Manager part works. The IFEO "replace system Task Manager" mode and the Process Hacker-style deep inspector are planned but **not implemented yet** (see [ROADMAP.md](ROADMAP.md)).
+>
+> **AI Disclosure:** This project was built with heavy assistance from AI coding agents (code generation, Win32/GPUI UI layout, refactoring, and benchmark scripts) under human direction, live testing, and strict automated checks (`cargo test`, `cargo clippy -D warnings`).
 
 ![Roadmap](docs/screenshots/roadmap.png)
 
@@ -111,3 +115,52 @@ crates/
 ## License
 
 MIT, see [LICENSE-MIT](LICENSE-MIT).
+
+---
+
+<a id="русская-версия"></a>
+
+## Русская версия
+
+[↑ Наверх (English)](#rustmgr)
+
+**rustmgr** — быстрая альтернатива Диспетчеру задач Windows 10/11 на языке **Rust** с GPU-ускоренным интерфейсом на [GPUI](https://www.gpui.rs/).
+Все системные вызовы (`NtQuerySystemInformation`, DXGI, PDH, Win32 API) вынесены в фоновые потоки и передаются в интерфейс в виде иммутабельных снапшотов, поэтому UI не фризит даже при высокой нагрузке.
+
+> **Статус: ранняя альфа (v0.1.0).** Основная часть Диспетчера задач работает. Режим замены системного `taskmgr.exe` через IFEO и глубокий инспектор в стиле Process Hacker (PEB, хэндлы, DLL, сокеты) запланированы, но **пока не реализованы** (см. [ROADMAP.md](ROADMAP.md)).
+>
+> **Использование нейросетей (AI Disclosure):** Проект разработан при активном участии AI-агентов (генерация кода, вёрстка GPUI-интерфейса, рефакторинг, скрипты бенчмарков) под управлением и проверкой автора на живой системе, с обязательным прогоном `cargo test` и `cargo clippy -D warnings`.
+
+### Что уже работает
+
+- **Процессы:** режимы *Группы* (Приложения / Фоновые / Windows), *Список* и *Дерево (PPID)*; изменение ширины колонок мышкой; сортировка; мгновенный fuzzy-поиск (имя, PID, путь); опция **«Удерживать выбранный процесс на месте»**; по-процессная загрузка ЦП / ОЗУ / Диска / ГП.
+- **Действия над процессами:** завершить задачу, завершить дерево процессов, заморозить/возобновить (`Suspend/Resume`), приоритет, привязка к ядрам (`CPU Affinity`), режим эффективности (`EcoQoS`), открытие расположения файла (с поддержкой кастомных файловых менеджеров вроде `rustyfiles`), безопасный **перезапуск `explorer.exe`**.
+- **Производительность:** живые графики за 60 секунд для ЦП (общий и по логическим ядрам), памяти, каждого физического диска, каждого сетевого адаптера и видеокарты (движки 3D / Copy / Video, выделенная и общая видеопамять).
+- **Дополнительные вкладки:** Журнал приложений, Автозагрузка (включение/отключение), Пользователи, Подробности, Службы (запуск/остановка/перезапуск).
+- **Быстрый доступ к нативному `taskmgr.exe`:** кнопка в шапке и `Ctrl+Shift+M` (а также удержание `Shift` при старте или флаг `--native-taskmgr`). При панике или ошибке инициализации GPU сохраняется краш-лог в `%LOCALAPPDATA%\rustmgr\`.
+- **Удобства:** диалог «Запустить новую задачу», режим «Поверх всех окон», компактный вид «Меньше подробностей», один экземпляр окна.
+- **Темы и языки:** *Strict UI* и *Task Manager+* (Тёмная и Светлая темы), русский и английский языки.
+
+### Краткие итоги бенчмарков (подробнее в [таблицах выше](#benchmark))
+
+- **Переключение вкладок в среднем в 6.02× быстрее**, чем в стандартном Диспетчере задач Windows (`29.5 мс` против `177.5 мс`; на `Пользователях` и `Службах` — в `10–15×` быстрее).
+- **CPU на вкладке процессов:** `0.26%` (против `0.31%` у `Taskmgr.exe`) и `0.13%` в свёрнутом состоянии; полный тик сбора всех 412 процессов на `sys-core` занимает `2.81 мс`.
+- **Компромиссы:** выше потребление ОЗУ (`81.5 MB` Working Set против `69.0 MB` у `Taskmgr.exe` из-за GPU-буферов и кэша иконок) и `0.80–1.12%` CPU при отрисовке плавных 20 FPS графиков.
+
+### Сборка и запуск
+
+Нужен Rust 1.95+ под Windows (`x86_64-pc-windows-msvc` выбирается автоматически через `rust-toolchain.toml`) и инструменты сборки MSVC:
+
+```powershell
+cargo run --release
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+```
+
+> Используйте именно **`--release`** сборку — debug-сборка GPUI работает заметно медленнее и может подтормаживать.
+
+### Примечания
+
+- Действия над защищёнными и чужими процессами требуют прав администратора.
+- Утилиты, перебирающие и управляющие процессами, могут вызывать эвристику антивирусов; весь исходный код открыт для аудита и самостоятельной сборки.
+- Проект не связан с Process Hacker / System Informer или Microsoft. Лицензия — [MIT](LICENSE-MIT).
