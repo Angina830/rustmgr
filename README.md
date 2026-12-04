@@ -1,6 +1,6 @@
 ﻿# rustmgr
 
-English | [Русская версия](#русская-версия)
+English | [Benchmarks](#benchmark) | [Русская версия](#русская-версия)
 
 A fast, GPU-rendered Task Manager alternative for Windows, written in Rust with [GPUI](https://www.gpui.rs/).
 Process data comes straight from `NtQuerySystemInformation`, is collected on background threads, and reaches the UI as immutable snapshots, so the interface never blocks on system calls.
