@@ -1,5 +1,10 @@
 ﻿# rustmgr
 
+[![CI](https://github.com/Angina830/rustmgr/actions/workflows/ci.yml/badge.svg)](https://github.com/Angina830/rustmgr/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/Angina830/rustmgr?include_prereleases&label=release)](https://github.com/Angina830/rustmgr/releases)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE-MIT)
+![Platform: Windows](https://img.shields.io/badge/platform-Windows%2010%2F11-0078D6.svg)
+
 English | [Benchmarks](#benchmark) | [Русская версия](#русская-версия)
 
 A fast, GPU-rendered Task Manager alternative for Windows, written in Rust with [GPUI](https://www.gpui.rs/).
