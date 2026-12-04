@@ -5,6 +5,8 @@ Process data comes straight from `NtQuerySystemInformation`, is collected on bac
 
 > **Status: early alpha (v0.1.0).** The Task Manager part works. The IFEO "replace system Task Manager" mode and the Process Hacker-style deep inspector are planned but **not implemented yet** (see [ROADMAP.md](ROADMAP.md)).
 
+![Roadmap](docs/screenshots/roadmap.png)
+
 ## What works today
 
 - **Processes**: Grouped (Apps / Background / Windows), flat and PPID-tree views; resizable columns; sorting; fuzzy search (name, PID, description); "keep selected process in place"; per-process CPU / memory / disk / GPU.
