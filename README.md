@@ -33,6 +33,23 @@ Measured on **AMD Ryzen 5 5600 (6C/12T), 32 GB RAM, Windows 10 22H2 (10.0.19045)
 
 ![Benchmark](docs/screenshots/benchmark.png)
 
+### Tab-Switching Latency (`6.02x` faster on average)
+
+Measured via `PrintWindow` pixel-change detection from click / `Ctrl+Tab` to the first rendered frame of the destination tab (`scripts/bench_tabs.ps1`):
+
+![Tab-switching benchmark](docs/screenshots/benchmark_tabs.png)
+
+| Tab | `Taskmgr.exe` | `rustmgr.exe` | Speedup |
+| --- | :---: | :---: | :---: |
+| **Users** | 467.5 ms | **29.5 ms** | **15.8x** |
+| **Services** | 327.5 ms | **30.4 ms** | **10.8x** |
+| **Startup** | 158.1 ms | **30.7 ms** | **5.1x** |
+| **Performance** | 109.3 ms | **25.2 ms** | **4.3x** |
+| **Processes** | 60.2 ms | **30.4 ms** | **2.0x** |
+| **Details** | 60.1 ms | **30.5 ms** | **2.0x** |
+| **App history** | 60.1 ms | **29.7 ms** | **2.0x** |
+| **Average (all 7 tabs)** | **177.5 ms** | **29.5 ms** | **6.02x** |
+
 ### Desktop App Overhead & Startup
 
 | Scenario | CPU (%) | Working Set | Private Bytes | Handles |
