@@ -19,6 +19,10 @@ Process data comes straight from `NtQuerySystemInformation`, is collected on bac
 
 ## Screenshots
 
+### Side-by-side tab switching (`Windows Task Manager` vs `rustmgr`)
+
+![Side-by-side comparison](docs/screenshots/comparison.gif)
+
 | Processes | Performance |
 | :---: | :---: |
 | ![Processes](docs/screenshots/processes.png) | ![Performance](docs/screenshots/performance.png) |
