@@ -3,6 +3,7 @@
 
 pub mod error;
 pub mod failover;
+pub mod inspector;
 pub mod poller;
 pub mod process;
 pub mod services;

@@ -432,6 +432,30 @@ pub fn query_version_info(path: &Path) -> ProcessMetadata {
 /// Extracts the small shell icon for `path` and converts it into straight RGBA8 pixels.
 #[must_use]
 pub fn extract_small_icon_rgba(path: &Path) -> Option<IconImage> {
+    // Microsoft requires COM initialization on the calling thread prior to `SHGetFileInfoW`.
+    // Guard with RAII so standalone callers (and multi-threaded tests) never hit `CO_E_NOTINITIALIZED`
+    // races while threads already initialized as STA/MTA remain balanced.
+    struct StaComGuard(bool);
+    impl Drop for StaComGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                // SAFETY: Matches successful `CoInitializeEx` (`S_OK` or `S_FALSE`) on this thread.
+                unsafe {
+                    CoUninitialize();
+                }
+            }
+        }
+    }
+    // SAFETY: Standard per-thread STA COM initialization; balanced by `StaComGuard`.
+    let com_hr = unsafe { CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32) };
+    let _com_guard = StaComGuard(com_hr >= 0);
+
+    // Serialize `SHGetFileInfoW` calls across threads: Windows' `shell32.dll` lazy-initializes
+    // its process-global shell image list and can return `res != 0` with `hIcon == NULL` under
+    // concurrent multi-threaded calls.
+    static SHELL_ICON_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+    let _shell_guard = SHELL_ICON_LOCK.lock();
+
     let wide_path = to_wide_null(path);
     let mut sfi: SHFILEINFOW = unsafe { std::mem::zeroed() };
     // SAFETY: `wide_path` is NUL-terminated UTF-16; `sfi` has exact size.
@@ -448,6 +472,7 @@ pub fn extract_small_icon_rgba(path: &Path) -> Option<IconImage> {
         return None;
     }
     let icon = OwnedHIcon::new(sfi.hIcon)?;
+    drop(_shell_guard);
     hicon_to_rgba(icon.raw())
 }
 

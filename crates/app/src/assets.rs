@@ -64,10 +64,13 @@ pub enum AppIcon {
     AppWindow,
     Clock,
     Cpu,
+    FileLock,
     FolderTree,
     Gauge,
+    Globe,
     Gpu,
     HardDrive,
+    KeyRound,
     Layers,
     Leaf,
     List,
@@ -75,6 +78,7 @@ pub enum AppIcon {
     Maximize2,
     Memory,
     Minimize2,
+    Package,
     Pause,
     Pin,
     Play,
@@ -82,6 +86,7 @@ pub enum AppIcon {
     RefreshCw,
     Rocket,
     Server,
+    Shield,
     Sliders,
     Terminal,
     Users,
@@ -89,15 +94,18 @@ pub enum AppIcon {
 }
 
 impl AppIcon {
-    pub const ALL: [Self; 26] = [
+    pub const ALL: [Self; 31] = [
         Self::Activity,
         Self::AppWindow,
         Self::Clock,
         Self::Cpu,
+        Self::FileLock,
         Self::FolderTree,
         Self::Gauge,
+        Self::Globe,
         Self::Gpu,
         Self::HardDrive,
+        Self::KeyRound,
         Self::Layers,
         Self::Leaf,
         Self::List,
@@ -105,6 +113,7 @@ impl AppIcon {
         Self::Maximize2,
         Self::Memory,
         Self::Minimize2,
+        Self::Package,
         Self::Pause,
         Self::Pin,
         Self::Play,
@@ -112,6 +121,7 @@ impl AppIcon {
         Self::RefreshCw,
         Self::Rocket,
         Self::Server,
+        Self::Shield,
         Self::Sliders,
         Self::Terminal,
         Self::Users,
@@ -126,10 +136,13 @@ impl IconNamed for AppIcon {
             Self::AppWindow => "rustmgr/app-window.svg",
             Self::Clock => "rustmgr/clock.svg",
             Self::Cpu => "rustmgr/cpu.svg",
+            Self::FileLock => "rustmgr/file-lock.svg",
             Self::FolderTree => "rustmgr/folder-tree.svg",
             Self::Gauge => "rustmgr/gauge.svg",
+            Self::Globe => "rustmgr/globe.svg",
             Self::Gpu => "rustmgr/gpu.svg",
             Self::HardDrive => "rustmgr/hard-drive.svg",
+            Self::KeyRound => "rustmgr/key-round.svg",
             Self::Layers => "rustmgr/layers.svg",
             Self::Leaf => "rustmgr/leaf.svg",
             Self::List => "rustmgr/list.svg",
@@ -137,6 +150,7 @@ impl IconNamed for AppIcon {
             Self::Maximize2 => "rustmgr/maximize-2.svg",
             Self::Memory => "rustmgr/memory.svg",
             Self::Minimize2 => "rustmgr/minimize-2.svg",
+            Self::Package => "rustmgr/package.svg",
             Self::Pause => "rustmgr/pause.svg",
             Self::Pin => "rustmgr/pin.svg",
             Self::Play => "rustmgr/play.svg",
@@ -144,6 +158,7 @@ impl IconNamed for AppIcon {
             Self::RefreshCw => "rustmgr/refresh-cw.svg",
             Self::Rocket => "rustmgr/rocket.svg",
             Self::Server => "rustmgr/server.svg",
+            Self::Shield => "rustmgr/shield.svg",
             Self::Sliders => "rustmgr/sliders.svg",
             Self::Terminal => "rustmgr/terminal.svg",
             Self::Users => "rustmgr/users.svg",
@@ -167,17 +182,26 @@ fn custom_svg(path: &str) -> Option<&'static [u8]> {
         "rustmgr/cpu.svg" => Some(
             br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="16" height="16" x="4" y="4" rx="2"/><rect width="6" height="6" x="9" y="9" rx="1"/><path d="M15 2v2"/><path d="M15 20v2"/><path d="M2 15h2"/><path d="M2 9h2"/><path d="M20 15h2"/><path d="M20 9h2"/><path d="M9 2v2"/><path d="M9 20v2"/></svg>"#,
         ),
+        "rustmgr/file-lock.svg" => Some(
+            br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><rect width="8" height="5" x="8" y="13" rx="1"/><path d="M10 13v-2a2 2 0 1 1 4 0v2"/></svg>"#,
+        ),
         "rustmgr/folder-tree.svg" => Some(
             br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 10a1 1 0 0 0 1-1V6a1 1 0 0 0-1-1h-2.5a1 1 0 0 1-.8-.4l-.9-1.2A1 1 0 0 0 15 3h-2a1 1 0 0 0-1 1v5a1 1 0 0 0 1 1Z"/><path d="M20 21a1 1 0 0 0 1-1v-3a1 1 0 0 0-1-1h-2.9a1 1 0 0 1-.88-.55l-.42-.85a1 1 0 0 0-.92-.6H13a1 1 0 0 0-1 1v5a1 1 0 0 0 1 1Z"/><path d="M3 5a2 2 0 0 0 2 2h3"/><path d="M3 3v13a2 2 0 0 0 2 2h3"/></svg>"#,
         ),
         "rustmgr/gauge.svg" => Some(
             br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m12 14 4-4"/><path d="M3.34 19a10 10 0 1 1 17.32 0"/></svg>"#,
         ),
+        "rustmgr/globe.svg" => Some(
+            br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20"/><path d="M2 12h20"/></svg>"#,
+        ),
         "rustmgr/gpu.svg" => Some(
             br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="12" x="3" y="5" rx="2"/><circle cx="9.5" cy="11" r="2.5"/><path d="M15 9h3"/><path d="M15 13h3"/><path d="M7 17v2"/><path d="M17 17v2"/></svg>"#,
         ),
         "rustmgr/hard-drive.svg" => Some(
             br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="22" x2="2" y1="12" y2="12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/><line x1="6" x2="6.01" y1="16" y2="16"/><line x1="10" x2="10.01" y1="16" y2="16"/></svg>"#,
+        ),
+        "rustmgr/key-round.svg" => Some(
+            br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2.586 17.414A2 2 0 0 0 2 18.828V21a1 1 0 0 0 1 1h3a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h1a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h.172a2 2 0 0 0 1.414-.586l.814-.814a6.5 6.5 0 1 0-4-4z"/><circle cx="16.5" cy="7.5" r=".5" fill="currentColor"/></svg>"#,
         ),
         "rustmgr/layers.svg" => Some(
             br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83Z"/><path d="m22 17.65-9.17 4.16a2 2 0 0 1-1.66 0L2 17.65"/><path d="m22 12.65-9.17 4.16a2 2 0 0 1-1.66 0L2 12.65"/></svg>"#,
@@ -200,6 +224,9 @@ fn custom_svg(path: &str) -> Option<&'static [u8]> {
         "rustmgr/minimize-2.svg" => Some(
             br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 14 10 14 10 20"/><polyline points="20 10 14 10 14 4"/><line x1="14" x2="21" y1="10" y2="3"/><line x1="3" x2="10" y1="21" y2="14"/></svg>"#,
         ),
+        "rustmgr/package.svg" => Some(
+            br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 21.73a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73z"/><path d="M12 22V12"/><path d="m3.3 7 7.703 4.734a2 2 0 0 0 1.994 0L20.7 7"/></svg>"#,
+        ),
         "rustmgr/pause.svg" => Some(
             br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="14" y="4" width="4" height="16" rx="1"/><rect x="6" y="4" width="4" height="16" rx="1"/></svg>"#,
         ),
@@ -220,6 +247,9 @@ fn custom_svg(path: &str) -> Option<&'static [u8]> {
         ),
         "rustmgr/server.svg" => Some(
             br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="8" x="2" y="2" rx="2" ry="2"/><rect width="20" height="8" x="2" y="14" rx="2" ry="2"/><line x1="6" x2="6.01" y1="6" y2="6"/><line x1="6" x2="6.01" y1="18" y2="18"/></svg>"#,
+        ),
+        "rustmgr/shield.svg" => Some(
+            br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/></svg>"#,
         ),
         "rustmgr/sliders.svg" => Some(
             br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="21" x2="14" y1="4" y2="4"/><line x1="10" x2="3" y1="4" y2="4"/><line x1="21" x2="12" y1="12" y2="12"/><line x1="8" x2="3" y1="12" y2="12"/><line x1="21" x2="16" y1="20" y2="20"/><line x1="12" x2="3" y1="20" y2="20"/><line x1="14" x2="14" y1="2" y2="6"/><line x1="8" x2="8" y1="10" y2="14"/><line x1="16" x2="16" y1="18" y2="22"/></svg>"#,

@@ -19,7 +19,6 @@ use gpui::{
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::checkbox::Checkbox;
 use gpui_component::dialog::DialogButtonProps;
-use gpui_component::divider::Divider;
 use gpui_component::input::{Input, InputState};
 use gpui_component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_component::scroll::{ScrollableElement as _, Scrollbar};
@@ -36,17 +35,17 @@ use crate::app::{AffinityEditorState, ResizableColumn, RunTaskDialogState, RustM
 use crate::assets::{AppIcon, TabularStyled as _, tabular_font_features};
 use crate::components::ellipsis::{ellipsis_text, ellipsis_text_with_suffix};
 use crate::format::{
-    ALL_PRIORITIES, format_bytes, format_count, format_memory_compact, format_percent,
-    format_percent_int, format_rate, heat_ratio,
+    ALL_PRIORITIES, format_memory_compact, format_percent, format_percent_int, format_rate,
+    heat_ratio,
 };
 use crate::i18n::{Language, category_label_i18n, priority_label_i18n, status_label_i18n, tr};
 use crate::process_model::{
     ProcessDisplayRow, ProcessViewMode, UiSortColumn, project_less_details_apps,
 };
 use crate::theme::{ProcessColumnWidths, ThemePalette};
+use crate::views::inspector::{inspector_target_width, render_process_inspector};
 
 const SCROLLBAR_GUTTER: f32 = 14.0;
-const INSPECTOR_FULL_WIDTH: f32 = 316.0;
 
 /// Responsive toolbar layout chosen from available content width (viewport minus sidebar)
 /// so action buttons (`Run new task`, `End Task`) never overlap the search input or process count.
@@ -186,11 +185,12 @@ pub fn render_processes_view(
                                 .child(Scrollbar::horizontal(&app.table_hscroll_handle)),
                         ),
                 )
-                // Smoothly animated right-hand Process Inspector drawer (width 0 <-> 316px + opacity)
+                // Smoothly animated right-hand Deep Process Inspector drawer (responsive width + opacity)
                 .when_some(
                     show_inspector_slot.then_some(inspector_proc).flatten(),
                     |el, proc| {
-                        let anim_w = (INSPECTOR_FULL_WIDTH * insp_frac).max(0.0);
+                        let full_w = inspector_target_width(avail_width);
+                        let anim_w = (full_w * insp_frac).max(0.0);
                         el.child(
                             div()
                                 .w(px(anim_w))
@@ -198,7 +198,9 @@ pub fn render_processes_view(
                                 .flex_shrink_0()
                                 .overflow_hidden()
                                 .opacity(insp_frac.clamp(0.0, 1.0))
-                                .child(render_process_inspector(app, proc, &p, window, cx)),
+                                .child(render_process_inspector(
+                                    app, proc, full_w, &p, window, cx,
+                                )),
                         )
                     },
                 ),
@@ -506,6 +508,20 @@ fn render_toolbar(
         .flex_shrink_0()
         .items_center()
         .gap_1p5()
+        .child(
+            Button::new("toolbar-file-lock-finder")
+                .outline()
+                .small()
+                .icon(Icon::new(AppIcon::FileLock))
+                .when(
+                    layout_mode != ToolbarLayoutMode::TwoRowCompactGroup,
+                    |btn| btn.label(s.file_lock_btn),
+                )
+                .tooltip(s.file_lock_tip)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.open_file_lock_dialog(window, cx);
+                })),
+        )
         .child(
             Button::new("toolbar-run-new-task")
                 .outline()
@@ -1435,6 +1451,7 @@ fn render_process_row(
                         SearchMatchField::Pid => Some("PID"),
                         SearchMatchField::Description => Some(s.search_badge_desc),
                         SearchMatchField::ExePath => Some(s.search_badge_path),
+                        SearchMatchField::Port => Some(s.search_badge_port),
                     };
                     el.when_some(tag, |el, t| {
                         el.child(
@@ -1615,512 +1632,6 @@ pub(crate) fn metric_cell(
                 .text_color(text_color)
                 .child(text),
         )
-}
-
-/// Redesigned Process Inspector drawer (316px wide, generous right scrollbar gutter,
-/// scannable 2x2 live vitals tiles, ergonomic action rows, and grouped surface blocks).
-fn render_process_inspector(
-    app: &mut RustMgrApp,
-    proc: ProcessInfo,
-    p: &ThemePalette,
-    window: &mut Window,
-    cx: &mut Context<RustMgrApp>,
-) -> impl IntoElement {
-    let lang = app.prefs.language;
-    let s = tr(lang);
-    let icon_img = proc
-        .metadata
-        .as_deref()
-        .and_then(|m| m.icon.as_ref())
-        .and_then(|ic| app.icon_cache.get_or_insert(ic, window));
-    let meta = proc.metadata.as_deref();
-    let exe_path = meta.and_then(|m| m.exe_path.clone());
-    let exe_str = exe_path
-        .as_ref()
-        .map(|ep| ep.display().to_string())
-        .unwrap_or_else(|| s.insp_protected.to_string());
-    let company = meta
-        .and_then(|m| m.company_name.as_deref())
-        .filter(|val| !val.trim().is_empty())
-        .unwrap_or("—")
-        .to_string();
-    let version = meta
-        .and_then(|m| m.file_version.as_deref())
-        .filter(|val| !val.trim().is_empty())
-        .unwrap_or("—")
-        .to_string();
-    let gpu_pct = app
-        .snapshot
-        .gpu
-        .per_process_gpu_percent
-        .get(&proc.pid)
-        .copied()
-        .unwrap_or(0.0);
-    let is_exp = is_windows_explorer(&proc.name);
-    let is_suspended = proc.status == ProcessStatus::Suspended;
-    let is_eco = proc.status == ProcessStatus::EfficiencyMode;
-
-    let pid = proc.pid;
-    let name_for_kill = proc.name.clone();
-    let name_for_tree = proc.name.clone();
-    let name_for_aff = proc.name.clone();
-    let name_for_loc = proc.name.clone();
-    let name_for_susp = proc.name.clone();
-    let name_for_eco = proc.name.clone();
-    let path_for_copy = exe_str.clone();
-    let path_for_open = exe_path.clone();
-    let tnum = tabular_font_features();
-
-    let stat_tile = |label: &'static str, value: String, color: gpui::Hsla| {
-        v_flex()
-            .px_2p5()
-            .py_2()
-            .gap(px(2.0))
-            .min_w_0()
-            .rounded(p.radius_control)
-            .bg(p.surface_bg)
-            .border_1()
-            .border_color(p.border_subtle)
-            .child(
-                div()
-                    .text_size(px(10.5))
-                    .text_color(p.text_muted)
-                    .child(label),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .font_features(tnum.clone())
-                    .text_size(px(14.0))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(color)
-                    .child(ellipsis_text(value)),
-            )
-    };
-
-    let kv_row = |label: &'static str, value: String| {
-        h_flex()
-            .w_full()
-            .items_center()
-            .justify_between()
-            .gap_3()
-            .py(px(3.5))
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .text_size(px(11.5))
-                    .text_color(p.text_muted)
-                    .child(label),
-            )
-            .child(
-                div()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .font_features(tnum.clone())
-                    .text_size(px(12.0))
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .text_color(p.text_primary)
-                    .child(ellipsis_text(value)),
-            )
-    };
-
-    let user_lbl = proc.username.clone().unwrap_or_else(|| "—".to_string());
-
-    v_flex()
-        .id("process-inspector-drawer")
-        .w(px(INSPECTOR_FULL_WIDTH))
-        .flex_shrink_0()
-        .h_full()
-        .bg(p.sidebar_bg)
-        .border_l_1()
-        .border_color(p.border_subtle)
-        .overflow_hidden()
-        // Header
-        .child(
-            h_flex()
-                .items_center()
-                .justify_between()
-                .px_4()
-                .py_3()
-                .border_b_1()
-                .border_color(p.divider)
-                .gap_2()
-                .child(
-                    h_flex()
-                        .items_center()
-                        .gap_2p5()
-                        .flex_1()
-                        .min_w_0()
-                        .child(render_icon_slot(icon_img, p))
-                        .child(
-                            v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .gap(px(1.0))
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .min_w_0()
-                                        .overflow_hidden()
-                                        .text_size(px(13.0))
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(p.text_primary)
-                                        .child(ellipsis_text(proc.display_name().to_string())),
-                                )
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .min_w_0()
-                                        .overflow_hidden()
-                                        .font_family(p.font_mono)
-                                        .text_size(px(11.0))
-                                        .text_color(p.text_muted)
-                                        .child(ellipsis_text(format!(
-                                            "PID {} · PPID {} · {}",
-                                            proc.pid, proc.parent_pid, user_lbl
-                                        ))),
-                                ),
-                        ),
-                )
-                .child(
-                    Button::new("inspector-close")
-                        .ghost()
-                        .xsmall()
-                        .icon(Icon::new(IconName::Close))
-                        .tooltip(s.insp_close_tip)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.set_show_inspector(false, cx);
-                        })),
-                ),
-        )
-        // Scrollable metrics body with generous 22px right gutter so scrollbar never touches text
-        .child(
-            div()
-                .id("inspector-scroll")
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .overflow_y_scrollbar()
-                .child(
-                    v_flex()
-                        .w_full()
-                        .min_w_0()
-                        .pl_4()
-                        .pr(px(22.0))
-                        .py_3p5()
-                        .gap_3p5()
-                        // 2x2 Live Vitals Tiles
-                        .child(
-                            div()
-                                .grid()
-                                .grid_cols(2)
-                                .gap_2()
-                                .child(stat_tile(
-                                    s.col_cpu,
-                                    format_percent(proc.cpu_percent),
-                                    p.chart_cpu,
-                                ))
-                                .child(stat_tile(
-                                    s.col_memory,
-                                    format_memory_compact(proc.memory_private_bytes),
-                                    p.chart_memory,
-                                ))
-                                .child(stat_tile(
-                                    s.col_disk,
-                                    format_rate(proc.disk_total_bytes_per_sec()),
-                                    p.chart_disk,
-                                ))
-                                .child(stat_tile(s.col_gpu, format_percent(gpu_pct), p.chart_gpu)),
-                        )
-                        // Balanced action controls (2 clean rows)
-                        .child(
-                            v_flex()
-                                .gap_1p5()
-                                .child(
-                                    h_flex()
-                                        .gap_1p5()
-                                        .child(
-                                            Button::new("insp-primary-kill-or-restart")
-                                                .flex_1()
-                                                .xsmall()
-                                                .map(
-                                                    |b| {
-                                                        if is_exp {
-                                                            b.primary()
-                                                        } else {
-                                                            b.danger()
-                                                        }
-                                                    },
-                                                )
-                                                .icon(Icon::new(if is_exp {
-                                                    AppIcon::RefreshCw
-                                                } else {
-                                                    AppIcon::Power
-                                                }))
-                                                .label(if is_exp {
-                                                    s.restart_explorer
-                                                } else {
-                                                    s.end_task
-                                                })
-                                                .on_click(cx.listener(
-                                                    move |this, _, window, cx| {
-                                                        if is_exp {
-                                                            this.action_restart_explorer(
-                                                                pid, window, cx,
-                                                            );
-                                                        } else {
-                                                            this.action_kill(
-                                                                pid,
-                                                                name_for_kill.clone(),
-                                                                window,
-                                                                cx,
-                                                            );
-                                                        }
-                                                    },
-                                                )),
-                                        )
-                                        .when(!is_exp, |el| {
-                                            el.child(
-                                                Button::new("insp-kill-tree")
-                                                    .flex_1()
-                                                    .outline()
-                                                    .xsmall()
-                                                    .icon(
-                                                        Icon::new(AppIcon::ListTree)
-                                                            .text_color(p.danger),
-                                                    )
-                                                    .label(s.insp_end_tree)
-                                                    .tooltip(s.insp_end_tree_tip)
-                                                    .on_click(cx.listener(
-                                                        move |this, _, window, cx| {
-                                                            this.action_kill_tree(
-                                                                pid,
-                                                                name_for_tree.clone(),
-                                                                window,
-                                                                cx,
-                                                            );
-                                                        },
-                                                    )),
-                                            )
-                                        }),
-                                )
-                                .child(
-                                    div()
-                                        .grid()
-                                        .grid_cols(2)
-                                        .gap_1p5()
-                                        .child(
-                                            Button::new("insp-suspend")
-                                                .outline()
-                                                .xsmall()
-                                                .icon(Icon::new(if is_suspended {
-                                                    AppIcon::Play
-                                                } else {
-                                                    AppIcon::Pause
-                                                }))
-                                                .label(if is_suspended {
-                                                    s.resume
-                                                } else {
-                                                    s.pause
-                                                })
-                                                .on_click(cx.listener(
-                                                    move |this, _, window, cx| {
-                                                        this.action_toggle_suspend(
-                                                            pid,
-                                                            name_for_susp.clone(),
-                                                            is_suspended,
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    },
-                                                )),
-                                        )
-                                        .child(
-                                            Button::new("insp-eco")
-                                                .xsmall()
-                                                .map(
-                                                    |b| {
-                                                        if is_eco {
-                                                            b.primary()
-                                                        } else {
-                                                            b.outline()
-                                                        }
-                                                    },
-                                                )
-                                                .icon(Icon::new(AppIcon::Leaf))
-                                                .label("EcoQoS")
-                                                .on_click(cx.listener(
-                                                    move |this, _, window, cx| {
-                                                        this.action_toggle_eco(
-                                                            pid,
-                                                            name_for_eco.clone(),
-                                                            is_eco,
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    },
-                                                )),
-                                        )
-                                        .child(
-                                            Button::new("insp-affinity")
-                                                .outline()
-                                                .xsmall()
-                                                .icon(Icon::new(AppIcon::Sliders))
-                                                .label(s.insp_affinity)
-                                                .on_click(cx.listener(
-                                                    move |this, _, window, cx| {
-                                                        this.open_affinity_dialog(
-                                                            pid,
-                                                            name_for_aff.clone(),
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    },
-                                                )),
-                                        )
-                                        .child(
-                                            Button::new("insp-folder")
-                                                .outline()
-                                                .xsmall()
-                                                .icon(Icon::new(IconName::FolderOpen))
-                                                .label(s.insp_folder)
-                                                .disabled(exe_path.is_none())
-                                                .on_click(cx.listener(
-                                                    move |this, _, window, cx| {
-                                                        this.action_open_location(
-                                                            path_for_open.clone(),
-                                                            name_for_loc.clone(),
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    },
-                                                )),
-                                        ),
-                                ),
-                        )
-                        // Memory card
-                        .child(
-                            v_flex()
-                                .px_3()
-                                .py_2p5()
-                                .gap(px(2.0))
-                                .rounded(p.radius_control)
-                                .bg(p.surface_bg)
-                                .border_1()
-                                .border_color(p.border_subtle)
-                                .child(inspector_section_label(s.insp_memory, p))
-                                .child(kv_row(
-                                    s.insp_private,
-                                    format_bytes(proc.memory_private_bytes),
-                                ))
-                                .child(kv_row(
-                                    s.insp_working_set,
-                                    format_bytes(proc.memory_working_set_bytes),
-                                ))
-                                .child(kv_row(
-                                    s.insp_peak_ws,
-                                    format_bytes(proc.memory_peak_working_set_bytes),
-                                ))
-                                .child(kv_row(
-                                    s.insp_commit,
-                                    format_bytes(proc.memory_commit_bytes),
-                                )),
-                        )
-                        // Activity card
-                        .child(
-                            v_flex()
-                                .px_3()
-                                .py_2p5()
-                                .gap(px(2.0))
-                                .rounded(p.radius_control)
-                                .bg(p.surface_bg)
-                                .border_1()
-                                .border_color(p.border_subtle)
-                                .child(inspector_section_label(s.insp_activity, p))
-                                .child(kv_row(
-                                    s.insp_total_read,
-                                    format_bytes(proc.total_read_bytes),
-                                ))
-                                .child(kv_row(
-                                    s.insp_total_write,
-                                    format_bytes(proc.total_write_bytes),
-                                ))
-                                .child(kv_row(s.col_threads, proc.thread_count.to_string()))
-                                .child(kv_row(
-                                    s.col_handles,
-                                    format_count(u64::from(proc.handle_count)),
-                                ))
-                                .child(kv_row(s.insp_base_priority, proc.base_priority.to_string()))
-                                .child(kv_row(s.insp_session, proc.session_id.to_string())),
-                        )
-                        // Image & Executable path card
-                        .child(
-                            v_flex()
-                                .px_3()
-                                .py_2p5()
-                                .gap(px(2.0))
-                                .rounded(p.radius_control)
-                                .bg(p.surface_bg)
-                                .border_1()
-                                .border_color(p.border_subtle)
-                                .child(inspector_section_label(s.insp_image, p))
-                                .child(kv_row(s.insp_publisher, company))
-                                .child(kv_row(s.insp_version, version))
-                                .child(Divider::horizontal().my_1p5().color(p.divider))
-                                .child(
-                                    h_flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .child(
-                                            div()
-                                                .text_size(px(11.0))
-                                                .text_color(p.text_muted)
-                                                .child(s.insp_path),
-                                        )
-                                        .child(
-                                            Button::new("insp-copy-path")
-                                                .ghost()
-                                                .xsmall()
-                                                .icon(Icon::new(IconName::Copy))
-                                                .tooltip(s.insp_copy_path)
-                                                .on_click(cx.listener(
-                                                    move |this, _, window, cx| {
-                                                        cx.write_to_clipboard(
-                                                            ClipboardItem::new_string(
-                                                                path_for_copy.clone(),
-                                                            ),
-                                                        );
-                                                        this.notify_info(
-                                                            tr(this.prefs.language)
-                                                                .notif_copied_path,
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    },
-                                                )),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .font_family(p.font_mono)
-                                        .text_size(px(10.5))
-                                        .text_color(p.text_secondary)
-                                        .child(exe_str),
-                                ),
-                        ),
-                ),
-        )
-}
-
-fn inspector_section_label(text: &'static str, p: &ThemePalette) -> impl IntoElement {
-    div()
-        .pb_1()
-        .text_size(px(11.5))
-        .font_weight(gpui::FontWeight::SEMIBOLD)
-        .text_color(p.text_secondary)
-        .child(text)
 }
 
 /// Builds a vertically centered icon (`13px` with balanced alignment inside 26px `PopupMenu` pills).

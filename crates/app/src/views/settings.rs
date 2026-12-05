@@ -439,6 +439,7 @@ pub fn render_settings_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> i
                                 .gap_y_2()
                                 .child(shortcut_row(s.sc_search, "Ctrl + F", p))
                                 .child(shortcut_row(s.sc_run_task, "Ctrl + N", p))
+                                .child(shortcut_row(s.sc_file_lock, "Ctrl + Shift + L", p))
                                 .child(shortcut_row(s.sc_native_taskmgr, "Ctrl + Shift + M", p))
                                 .child(shortcut_row(s.sc_always_on_top, "Ctrl + T", p))
                                 .child(shortcut_row(s.sc_switch_tabs, "Ctrl + 1..7", p))

@@ -2,7 +2,9 @@
 
 use nucleo_matcher::pattern::{AtomKind, CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
+use rustc_hash::FxHashSet;
 
+use crate::inspector::network::parse_port_query;
 use crate::process::types::ProcessInfo;
 
 /// Which process attribute produced the highest fuzzy match score.
@@ -12,6 +14,7 @@ pub enum SearchMatchField {
     Pid,
     Description,
     ExePath,
+    Port,
 }
 
 /// Ranked fuzzy search match referencing an index in the source process slice.
@@ -47,6 +50,17 @@ impl ProcessSearcher {
     ///
     /// Empty or whitespace-only queries return all processes in their original order with score `0`.
     pub fn search(&mut self, processes: &[ProcessInfo], query: &str) -> Vec<ProcessSearchMatch> {
+        self.search_with_ports(processes, query, None)
+    }
+
+    /// Searches `processes` for `query`, additionally supporting `:PORT` / `port:PORT` queries
+    /// when `port_match_pids` supplies the live set of PIDs owning matching TCP/UDP sockets.
+    pub fn search_with_ports(
+        &mut self,
+        processes: &[ProcessInfo],
+        query: &str,
+        port_match_pids: Option<&FxHashSet<u32>>,
+    ) -> Vec<ProcessSearchMatch> {
         let trimmed = query.trim();
         if trimmed.is_empty() {
             return (0..processes.len())
@@ -54,6 +68,24 @@ impl ProcessSearcher {
                     index,
                     score: 0,
                     matched_field: SearchMatchField::Name,
+                    name_indices: Vec::new(),
+                })
+                .collect();
+        }
+
+        // Dedicated `:PORT` / `port:PORT` search mode: returns processes owning sockets on that port.
+        if parse_port_query(trimmed).is_some() {
+            let Some(pids) = port_match_pids else {
+                return Vec::new();
+            };
+            return processes
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| pids.contains(&p.pid))
+                .map(|(index, _)| ProcessSearchMatch {
+                    index,
+                    score: u32::MAX / 2,
+                    matched_field: SearchMatchField::Port,
                     name_indices: Vec::new(),
                 })
                 .collect();
@@ -225,5 +257,17 @@ mod tests {
         let m = searcher.search(&procs, "Visual Studio");
         assert_eq!(m.len(), 1);
         assert_eq!(procs[m[0].index].name, "Code.exe");
+
+        // Port query (`:3000`, `port:3000`) matches PIDs from live socket set.
+        let mut port_pids = FxHashSet::default();
+        port_pids.insert(9012);
+        let m = searcher.search_with_ports(&procs, ":3000", Some(&port_pids));
+        assert_eq!(m.len(), 1);
+        assert_eq!(procs[m[0].index].pid, 9012);
+        assert_eq!(m[0].matched_field, SearchMatchField::Port);
+
+        let m2 = searcher.search_with_ports(&procs, "port:3000", Some(&port_pids));
+        assert_eq!(m2.len(), 1);
+        assert_eq!(procs[m2[0].index].pid, 9012);
     }
 }

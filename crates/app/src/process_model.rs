@@ -109,6 +109,8 @@ pub struct ProcessProjectionInput<'a> {
     pub sort_column: UiSortColumn,
     pub sort_direction: SortDirection,
     pub search_query: &'a str,
+    /// Optional set of PIDs matching a `:PORT` / `port:PORT` search query (resolved off-UI).
+    pub port_match_pids: Option<&'a FxHashSet<u32>>,
     pub expanded_groups: &'a FxHashSet<String>,
     /// Active expand/collapse animation progress (`0.0..=1.0`) per group key.
     pub group_anim_progress: &'a FxHashMap<String, f32>,
@@ -290,6 +292,7 @@ pub fn project_process_rows(
         sort_column,
         sort_direction,
         search_query,
+        port_match_pids,
         expanded_groups,
         group_anim_progress,
         collapsed_tree_nodes,
@@ -305,9 +308,9 @@ pub fn project_process_rows(
     };
     let trimmed = search_query.trim();
 
-    // Non-empty search query presents ranked fuzzy matches directly for instant scanning.
+    // Non-empty search query presents ranked fuzzy matches (or `:PORT` socket owners) directly.
     if !trimmed.is_empty() {
-        let matches = searcher.search(processes, trimmed);
+        let matches = searcher.search_with_ports(processes, trimmed, port_match_pids);
         let rows: Vec<ProcessDisplayRow> = matches
             .into_iter()
             .filter(|m| !exclude_idle_process || processes.get(m.index).is_some_and(|p| p.pid != 0))
@@ -950,6 +953,7 @@ mod tests {
                 sort_column: UiSortColumn::Core(ProcessSortColumn::Cpu),
                 sort_direction: SortDirection::Descending,
                 search_query: "",
+                port_match_pids: None,
                 expanded_groups: &expanded,
                 group_anim_progress: &anims,
                 collapsed_tree_nodes: &collapsed,
@@ -989,6 +993,7 @@ mod tests {
                 sort_column: UiSortColumn::Core(ProcessSortColumn::Cpu),
                 sort_direction: SortDirection::Descending,
                 search_query: "",
+                port_match_pids: None,
                 expanded_groups: &expanded,
                 group_anim_progress: &anims,
                 collapsed_tree_nodes: &collapsed,
@@ -1028,6 +1033,7 @@ mod tests {
                 sort_column: UiSortColumn::Core(ProcessSortColumn::Cpu),
                 sort_direction: SortDirection::Descending,
                 search_query: "",
+                port_match_pids: None,
                 expanded_groups: &expanded,
                 group_anim_progress: &anims,
                 collapsed_tree_nodes: &collapsed,
@@ -1067,6 +1073,7 @@ mod tests {
                 sort_column: UiSortColumn::Core(ProcessSortColumn::Cpu),
                 sort_direction: SortDirection::Descending,
                 search_query: "",
+                port_match_pids: None,
                 expanded_groups: &expanded,
                 group_anim_progress: &anims,
                 collapsed_tree_nodes: &collapsed,
@@ -1109,6 +1116,7 @@ mod tests {
                 sort_column: UiSortColumn::Core(ProcessSortColumn::Cpu),
                 sort_direction: SortDirection::Descending,
                 search_query: "",
+                port_match_pids: None,
                 expanded_groups: &expanded,
                 group_anim_progress: &anims,
                 collapsed_tree_nodes: &collapsed,
@@ -1143,6 +1151,7 @@ mod tests {
                 sort_column: UiSortColumn::Core(ProcessSortColumn::Cpu),
                 sort_direction: SortDirection::Descending,
                 search_query: "",
+                port_match_pids: None,
                 expanded_groups: &FxHashSet::default(),
                 group_anim_progress: &anims,
                 collapsed_tree_nodes: &collapsed,
@@ -1195,6 +1204,7 @@ mod tests {
                 sort_column: UiSortColumn::Core(ProcessSortColumn::Pid),
                 sort_direction: SortDirection::Ascending,
                 search_query: "",
+                port_match_pids: None,
                 expanded_groups: &expanded,
                 group_anim_progress: &anims,
                 collapsed_tree_nodes: &collapsed,
@@ -1205,5 +1215,52 @@ mod tests {
             &mut searcher,
         );
         assert_eq!(proj.rows.len(), 2);
+    }
+
+    #[test]
+    fn port_search_projects_matching_socket_owners_with_port_badge() {
+        let procs = vec![
+            mock_proc(100, 0, 10, "node.exe", ProcessCategory::App, 1.0),
+            mock_proc(200, 0, 20, "notepad.exe", ProcessCategory::App, 0.2),
+        ];
+        let gpu = FxHashMap::default();
+        let mut searcher = ProcessSearcher::new();
+        let expanded = FxHashSet::default();
+        let anims = FxHashMap::default();
+        let collapsed = FxHashSet::default();
+        let mut port_pids = FxHashSet::default();
+        port_pids.insert(100);
+
+        let proj = project_process_rows(
+            ProcessProjectionInput {
+                processes: &procs,
+                per_process_gpu: &gpu,
+                view_mode: ProcessViewMode::Grouped,
+                sort_column: UiSortColumn::Core(ProcessSortColumn::Cpu),
+                sort_direction: SortDirection::Descending,
+                search_query: ":3000",
+                port_match_pids: Some(&port_pids),
+                expanded_groups: &expanded,
+                group_anim_progress: &anims,
+                collapsed_tree_nodes: &collapsed,
+                group_by_type: true,
+                exclude_idle_process: true,
+                pinned_anchor: None,
+            },
+            &mut searcher,
+        );
+        assert_eq!(proj.rows.len(), 1);
+        assert_eq!(proj.matched_process_count, 1);
+        match &proj.rows[0] {
+            ProcessDisplayRow::Process {
+                index,
+                search_field,
+                ..
+            } => {
+                assert_eq!(procs[*index].pid, 100);
+                assert_eq!(*search_field, Some(SearchMatchField::Port));
+            }
+            other => panic!("expected Port-matched Process row, got {other:?}"),
+        }
     }
 }

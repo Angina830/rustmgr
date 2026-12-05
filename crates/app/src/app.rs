@@ -20,6 +20,13 @@ use gpui_component::notification::{Notification, NotificationType};
 use gpui_component::{Icon, Root, Sizable as _, WindowExt as _, h_flex, v_flex};
 use rustc_hash::{FxHashMap, FxHashSet};
 use sys_core::failover::launch_native_taskmgr;
+use sys_core::inspector::{
+    FileLockerInfo, HandleScanResult, ModuleInfo, PebInfo, SignatureStatus, SocketEntry,
+    ThreadCpuSample, ThreadInfo, TokenInfo, enumerate_process_handles, enumerate_process_modules,
+    enumerate_process_sockets, enumerate_process_threads, find_file_lockers, find_sockets_by_port,
+    global_signature_cache, inspect_peb, inspect_token, parse_port_query, resume_thread,
+    suspend_thread, terminate_thread,
+};
 use sys_core::poller::{PollerConfig, TelemetryPoller};
 use sys_core::process::{
     ProcessInfo, ProcessKey, ProcessPriority, ProcessSearcher, ProcessSortColumn, SortDirection,
@@ -67,6 +74,7 @@ actions!(
         CycleThemeStyle,
         ToggleColorMode,
         RunNewTaskAction,
+        OpenFileLockFinder,
         ToggleAlwaysOnTop,
         OpenNativeTaskMgr,
     ]
@@ -93,6 +101,7 @@ pub fn bind_app_keys(cx: &mut App) {
         KeyBinding::new("ctrl-shift-t", CycleThemeStyle, ctx),
         KeyBinding::new("ctrl-shift-d", ToggleColorMode, ctx),
         KeyBinding::new("ctrl-n", RunNewTaskAction, ctx),
+        KeyBinding::new("ctrl-shift-l", OpenFileLockFinder, ctx),
         KeyBinding::new("ctrl-t", ToggleAlwaysOnTop, ctx),
         KeyBinding::new("ctrl-shift-m", OpenNativeTaskMgr, ctx),
     ]);
@@ -220,6 +229,86 @@ pub struct AffinityEditorState {
     pub process_name: String,
     pub system_mask: usize,
     pub selected_mask: usize,
+}
+
+/// Active tab inside the right-hand Deep Process Inspector drawer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum InspectorTab {
+    #[default]
+    Overview,
+    Threads,
+    Modules,
+    Network,
+    Handles,
+}
+
+/// Object type filter chips inside the Inspector Handles tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum HandleTypeFilter {
+    #[default]
+    All,
+    File,
+    Key,
+    Sync,
+    Other,
+}
+
+/// Asynchronous loading state for each section of the Deep Process Inspector.
+#[derive(Debug, Clone, Default)]
+pub enum LoadState<T> {
+    #[default]
+    Idle,
+    Loading,
+    Loaded(T),
+    AccessDenied,
+    Error(String),
+}
+
+/// Off-UI deep inspection state for the currently selected process.
+#[derive(Debug, Default)]
+pub struct InspectorState {
+    pub active_tab: InspectorTab,
+    pub target_key: Option<ProcessKey>,
+    pub request_gen: u64,
+    pub peb: LoadState<PebInfo>,
+    pub token: LoadState<TokenInfo>,
+    pub threads: LoadState<Vec<ThreadInfo>>,
+    pub prev_thread_sample: Option<ThreadCpuSample>,
+    pub modules: LoadState<Vec<ModuleInfo>>,
+    pub modules_sig_verifying: bool,
+    pub sockets: LoadState<Vec<SocketEntry>>,
+    pub handles: LoadState<HandleScanResult>,
+    pub handle_filter: HandleTypeFilter,
+    pub env_expanded: bool,
+    pub privs_expanded: bool,
+}
+
+impl InspectorState {
+    /// Resets per-process payload data for a newly selected process while preserving the
+    /// user's chosen inspector tab and handle filter.
+    pub fn reset_for_target(&mut self, key: Option<ProcessKey>) -> u64 {
+        self.request_gen = self.request_gen.wrapping_add(1);
+        self.target_key = key;
+        self.peb = LoadState::Idle;
+        self.token = LoadState::Idle;
+        self.threads = LoadState::Idle;
+        self.prev_thread_sample = None;
+        self.modules = LoadState::Idle;
+        self.modules_sig_verifying = false;
+        self.sockets = LoadState::Idle;
+        self.handles = LoadState::Idle;
+        self.env_expanded = false;
+        self.privs_expanded = false;
+        self.request_gen
+    }
+}
+
+/// Shared mutable entity state for the `"Who locks this file?"` native `Dialog`.
+#[derive(Debug, Clone, Default)]
+pub struct FileLockFinderState {
+    pub scanning: bool,
+    pub results: Option<Vec<FileLockerInfo>>,
+    pub error: Option<String>,
 }
 
 /// Shared mutable entity state for the `Run new task` dialog.
@@ -493,6 +582,9 @@ pub struct RustMgrApp {
     pub(crate) search_input: Entity<InputState>,
     pub(crate) search_query: SharedString,
     pub(crate) searcher: ProcessSearcher,
+    pub(crate) port_search_cache: Option<(u16, FxHashSet<u32>)>,
+    port_search_gen: u64,
+    pub(crate) inspector: InspectorState,
     pub(crate) expanded_groups: FxHashSet<String>,
     group_anims: FxHashMap<String, ScalarAnim>,
     pub(crate) collapsed_tree_nodes: FxHashSet<ProcessKey>,
@@ -535,6 +627,7 @@ pub struct RustMgrApp {
     pub(crate) services_scroll_handle: UniformListScrollHandle,
 
     run_task_sub: Option<Subscription>,
+    file_lock_sub: Option<Subscription>,
     pub(crate) _subscriptions: Vec<Subscription>,
 }
 
@@ -583,6 +676,7 @@ impl RustMgrApp {
                     app.snapshot = app.poller.snapshot();
                     app.last_tick_at = now;
                     app.prune_stale_state();
+                    app.trigger_port_search_if_needed(cx);
                     app.projected_dirty = true;
                     cx.notify();
                 });
@@ -648,6 +742,7 @@ impl RustMgrApp {
             if matches!(event, InputEvent::Change) {
                 this.search_query = input.read(cx).value();
                 this.pinned_anchor = None;
+                this.trigger_port_search_if_needed(cx);
                 this.projected_dirty = true;
                 this.reset_process_scroll_to_top();
                 cx.notify();
@@ -695,6 +790,9 @@ impl RustMgrApp {
             search_input,
             search_query: SharedString::default(),
             searcher: ProcessSearcher::new(),
+            port_search_cache: None,
+            port_search_gen: 0,
+            inspector: InspectorState::default(),
             expanded_groups: FxHashSet::default(),
             group_anims: FxHashMap::default(),
             collapsed_tree_nodes: FxHashSet::default(),
@@ -734,6 +832,7 @@ impl RustMgrApp {
             selected_service_name: None,
             services_scroll_handle: UniformListScrollHandle::new(),
             run_task_sub: None,
+            file_lock_sub: None,
             _subscriptions: vec![search_sub, extra_search_sub],
         };
 
@@ -764,6 +863,7 @@ impl RustMgrApp {
                 self.selected_process = None;
                 self.selected_priority = None;
                 self.pinned_anchor = None;
+                self.inspector.reset_for_target(None);
                 self.inspector_anim.animate_to(0.0, MOTION_DURATION_MS);
             }
         }
@@ -862,6 +962,13 @@ impl RustMgrApp {
             None
         };
 
+        let port_match_pids = parse_port_query(self.search_query.as_ref()).and_then(|port| {
+            self.port_search_cache
+                .as_ref()
+                .filter(|(cached_port, _)| *cached_port == port)
+                .map(|(_, pids)| pids)
+        });
+
         self.projected = project_process_rows(
             ProcessProjectionInput {
                 processes: &self.snapshot.processes,
@@ -870,6 +977,7 @@ impl RustMgrApp {
                 sort_column: self.sort_column,
                 sort_direction: self.sort_direction,
                 search_query: self.search_query.as_ref(),
+                port_match_pids,
                 expanded_groups: &self.expanded_groups,
                 group_anim_progress: &group_progress,
                 collapsed_tree_nodes: &self.collapsed_tree_nodes,
@@ -939,6 +1047,7 @@ impl RustMgrApp {
         let want_inspector = self.prefs.show_process_inspector && self.selected_process.is_some();
         self.inspector_anim
             .animate_to(if want_inspector { 1.0 } else { 0.0 }, MOTION_DURATION_MS);
+        self.sync_inspector_for_selection(cx);
         cx.notify();
 
         if let Some(pid) = pid {
@@ -1223,7 +1332,572 @@ impl RustMgrApp {
             0.0
         };
         self.inspector_anim.animate_to(target, MOTION_DURATION_MS);
+        if show && self.selected_process.is_some() {
+            self.sync_inspector_for_selection(cx);
+        }
         cx.notify();
+    }
+
+    // --- Phase 3: Port Search & Deep Process Inspector Background Loaders ---
+
+    /// Resolves `:PORT` / `port:PORT` search queries off the UI thread via `GetExtendedTcpTable`/`GetExtendedUdpTable`.
+    pub(crate) fn trigger_port_search_if_needed(&mut self, cx: &mut Context<Self>) {
+        let Some(port) = parse_port_query(self.search_query.as_ref()) else {
+            if self.port_search_cache.is_some() {
+                self.port_search_cache = None;
+            }
+            return;
+        };
+        self.port_search_gen = self.port_search_gen.wrapping_add(1);
+        let req_gen = self.port_search_gen;
+        cx.spawn(async move |this, cx| {
+            let pids: FxHashSet<u32> = cx
+                .background_executor()
+                .spawn(async move {
+                    find_sockets_by_port(port)
+                        .into_iter()
+                        .map(|s| s.pid)
+                        .collect()
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.port_search_gen == req_gen
+                    && parse_port_query(app.search_query.as_ref()) == Some(port)
+                {
+                    app.port_search_cache = Some((port, pids));
+                    app.projected_dirty = true;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Synchronizes deep inspector background loads with the current selection & active inspector tab.
+    pub(crate) fn sync_inspector_for_selection(&mut self, cx: &mut Context<Self>) {
+        let key = self.selected_process;
+        if self.inspector.target_key != key {
+            self.inspector.reset_for_target(key);
+        }
+        if !self.prefs.show_process_inspector {
+            return;
+        }
+        let Some(sel) = key else {
+            return;
+        };
+        let req_gen = self.inspector.request_gen;
+        let pid = sel.pid;
+
+        // Always load Overview (PEB + Token) when idle so the Overview cards populate immediately.
+        if matches!(self.inspector.peb, LoadState::Idle)
+            && matches!(self.inspector.token, LoadState::Idle)
+        {
+            self.load_inspector_overview(pid, req_gen, cx);
+        }
+
+        // Also eagerly load the currently selected non-Overview tab if it is Idle.
+        match self.inspector.active_tab {
+            InspectorTab::Overview => {}
+            InspectorTab::Threads => {
+                if matches!(self.inspector.threads, LoadState::Idle) {
+                    self.load_inspector_threads(pid, req_gen, true, cx);
+                }
+            }
+            InspectorTab::Modules => {
+                if matches!(self.inspector.modules, LoadState::Idle) {
+                    self.load_inspector_modules(pid, req_gen, cx);
+                }
+            }
+            InspectorTab::Network => {
+                if matches!(self.inspector.sockets, LoadState::Idle) {
+                    self.load_inspector_sockets(pid, req_gen, cx);
+                }
+            }
+            InspectorTab::Handles => {
+                if matches!(self.inspector.handles, LoadState::Idle) {
+                    self.load_inspector_handles(pid, req_gen, cx);
+                }
+            }
+        }
+    }
+
+    /// Switches the active tab inside the right-hand Process Inspector drawer.
+    pub(crate) fn set_inspector_tab(&mut self, tab: InspectorTab, cx: &mut Context<Self>) {
+        if self.inspector.active_tab == tab {
+            return;
+        }
+        self.inspector.active_tab = tab;
+        self.sync_inspector_for_selection(cx);
+        cx.notify();
+    }
+
+    /// Forces a fresh off-UI refresh of the active Deep Process Inspector tab.
+    pub(crate) fn refresh_active_inspector_tab(&mut self, cx: &mut Context<Self>) {
+        let Some(sel) = self.selected_process else {
+            return;
+        };
+        let pid = sel.pid;
+        let req_gen = self.inspector.request_gen;
+        match self.inspector.active_tab {
+            InspectorTab::Overview => self.load_inspector_overview(pid, req_gen, cx),
+            InspectorTab::Threads => self.load_inspector_threads(pid, req_gen, false, cx),
+            InspectorTab::Modules => self.load_inspector_modules(pid, req_gen, cx),
+            InspectorTab::Network => self.load_inspector_sockets(pid, req_gen, cx),
+            InspectorTab::Handles => self.load_inspector_handles(pid, req_gen, cx),
+        }
+        cx.notify();
+    }
+
+    fn load_inspector_overview(&mut self, pid: u32, req_gen: u64, cx: &mut Context<Self>) {
+        self.inspector.peb = LoadState::Loading;
+        self.inspector.token = LoadState::Loading;
+        cx.spawn(async move |this, cx| {
+            let (peb_res, tok_res) = cx
+                .background_executor()
+                .spawn(async move { (inspect_peb(pid), inspect_token(pid)) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.inspector.request_gen != req_gen {
+                    return;
+                }
+                app.inspector.peb = map_sys_result(peb_res);
+                app.inspector.token = map_sys_result(tok_res);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn load_inspector_threads(
+        &mut self,
+        pid: u32,
+        req_gen: u64,
+        auto_followup: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(self.inspector.threads, LoadState::Idle) {
+            self.inspector.threads = LoadState::Loading;
+        }
+        let cached_mods: Option<Vec<ModuleInfo>> = match &self.inspector.modules {
+            LoadState::Loaded(mods) if !mods.is_empty() => Some(mods.clone()),
+            _ => None,
+        };
+        let prev_sample = self
+            .inspector
+            .prev_thread_sample
+            .clone()
+            .filter(|s| s.pid == pid);
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let resolved_mods = cached_mods
+                        .or_else(|| enumerate_process_modules(pid).ok())
+                        .unwrap_or_default();
+                    let mods_slice =
+                        (!resolved_mods.is_empty()).then_some(resolved_mods.as_slice());
+                    enumerate_process_threads(pid, mods_slice, prev_sample.as_ref())
+                })
+                .await;
+
+            let should_schedule_followup = this
+                .update(cx, |app, cx| {
+                    if app.inspector.request_gen != req_gen {
+                        return false;
+                    }
+                    match res {
+                        Ok((threads, sample)) => {
+                            app.inspector.threads = LoadState::Loaded(threads);
+                            app.inspector.prev_thread_sample = Some(sample);
+                        }
+                        Err(e) => {
+                            app.inspector.threads = map_sys_err(e);
+                        }
+                    }
+                    cx.notify();
+                    auto_followup
+                        && !app.is_paused
+                        && app.inspector.active_tab == InspectorTab::Threads
+                })
+                .unwrap_or(false);
+
+            // Schedule a single 1-second delta pass so per-thread CPU% populates live automatically.
+            if should_schedule_followup {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let _ = this.update(cx, |app, cx| {
+                    if app.inspector.request_gen == req_gen
+                        && app.inspector.active_tab == InspectorTab::Threads
+                        && app.selected_process.is_some_and(|k| k.pid == pid)
+                    {
+                        app.load_inspector_threads(pid, req_gen, false, cx);
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn load_inspector_modules(&mut self, pid: u32, req_gen: u64, cx: &mut Context<Self>) {
+        self.inspector.modules = LoadState::Loading;
+        self.inspector.modules_sig_verifying = false;
+
+        cx.spawn(async move |this, cx| {
+            let enum_res = cx
+                .background_executor()
+                .spawn(async move { enumerate_process_modules(pid) })
+                .await;
+
+            let pending_paths: Vec<(usize, PathBuf)> = match this.update(cx, |app, cx| {
+                if app.inspector.request_gen != req_gen {
+                    return Vec::new();
+                }
+                match enum_res {
+                    Ok(mods) => {
+                        let pending: Vec<(usize, PathBuf)> = mods
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, m)| matches!(m.signature, SignatureStatus::Pending))
+                            .map(|(i, m)| (i, m.path.clone()))
+                            .collect();
+                        app.inspector.modules = LoadState::Loaded(mods);
+                        app.inspector.modules_sig_verifying = !pending.is_empty();
+                        cx.notify();
+                        pending
+                    }
+                    Err(e) => {
+                        app.inspector.modules = map_sys_err(e);
+                        app.inspector.modules_sig_verifying = false;
+                        cx.notify();
+                        Vec::new()
+                    }
+                }
+            }) {
+                Ok(p) => p,
+                Err(_) => return,
+            };
+
+            if pending_paths.is_empty() {
+                return;
+            }
+
+            // Verify uncached DLL digital signatures off-UI in small streaming batches so UI stays
+            // responsive and updates progressively without blocking.
+            let (sig_tx, sig_rx) = flume::bounded::<Vec<(usize, SignatureStatus)>>(8);
+            cx.background_executor()
+                .spawn(async move {
+                    let cache = global_signature_cache();
+                    let mut batch = Vec::with_capacity(8);
+                    for (idx, path) in pending_paths {
+                        let status = cache.verify_or_cached(&path);
+                        batch.push((idx, status));
+                        if batch.len() >= 8 {
+                            let to_send = std::mem::take(&mut batch);
+                            if sig_tx.send(to_send).is_err() {
+                                return;
+                            }
+                        }
+                    }
+                    if !batch.is_empty() {
+                        let _ = sig_tx.send(batch);
+                    }
+                })
+                .detach();
+
+            while let Ok(batch) = sig_rx.recv_async().await {
+                let keep_going = this
+                    .update(cx, |app, cx| {
+                        if app.inspector.request_gen != req_gen {
+                            return false;
+                        }
+                        if let LoadState::Loaded(ref mut mods) = app.inspector.modules {
+                            for (idx, status) in batch {
+                                if let Some(m) = mods.get_mut(idx) {
+                                    m.signature = status;
+                                }
+                            }
+                        }
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+
+            let _ = this.update(cx, |app, cx| {
+                if app.inspector.request_gen == req_gen {
+                    app.inspector.modules_sig_verifying = false;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn load_inspector_sockets(&mut self, pid: u32, req_gen: u64, cx: &mut Context<Self>) {
+        self.inspector.sockets = LoadState::Loading;
+        cx.spawn(async move |this, cx| {
+            let sockets = cx
+                .background_executor()
+                .spawn(async move { enumerate_process_sockets(pid) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.inspector.request_gen != req_gen {
+                    return;
+                }
+                app.inspector.sockets = LoadState::Loaded(sockets);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn load_inspector_handles(&mut self, pid: u32, req_gen: u64, cx: &mut Context<Self>) {
+        self.inspector.handles = LoadState::Loading;
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { enumerate_process_handles(pid) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.inspector.request_gen != req_gen {
+                    return;
+                }
+                app.inspector.handles = map_sys_result(res);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Selects `pid` on the Processes tab and opens the Inspector directly on the Handles tab.
+    pub(crate) fn inspect_pid_handles(&mut self, pid: u32, cx: &mut Context<Self>) {
+        self.active_tab = ActiveTab::Processes;
+        if self.prefs.less_details {
+            self.prefs.less_details = false;
+            self.prefs.save();
+        }
+        if !self.prefs.show_process_inspector {
+            self.prefs.show_process_inspector = true;
+            self.prefs.save();
+        }
+        self.inspector.active_tab = InspectorTab::Handles;
+        if let Some(proc) = self.snapshot.processes.iter().find(|p| p.pid == pid) {
+            let key = proc.key();
+            self.select_process_row(Some(key), Some(pid), None, None, cx);
+        }
+        cx.notify();
+    }
+
+    // --- Thread Control Actions (off-UI) ---
+
+    fn run_thread_action<F>(
+        &mut self,
+        label: String,
+        action: F,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) where
+        F: FnOnce() -> Result<String, String> + Send + 'static,
+    {
+        let window_handle = window.window_handle();
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move { action() })
+                .await;
+            let _ = cx.update_window(window_handle, |_, window, cx| {
+                let _ = this.update(cx, |app, cx| match outcome {
+                    Ok(ok_msg) => {
+                        app.notify_info(ok_msg, window, cx);
+                        app.refresh_active_inspector_tab(cx);
+                    }
+                    Err(err_msg) => {
+                        app.notify_error(format!("{label}: {err_msg}"), window, cx);
+                    }
+                });
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn action_suspend_thread(
+        &mut self,
+        tid: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let s = tr(self.prefs.language);
+        let ok_prefix = s.notif_thread_suspended;
+        self.run_thread_action(
+            format!("{} TID {tid}", s.insp_thread_suspend),
+            move || {
+                suspend_thread(tid)
+                    .map(|_| format!("{ok_prefix}: TID {tid}"))
+                    .map_err(|e| e.to_string())
+            },
+            window,
+            cx,
+        );
+    }
+
+    pub(crate) fn action_resume_thread(
+        &mut self,
+        tid: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let s = tr(self.prefs.language);
+        let ok_prefix = s.notif_thread_resumed;
+        self.run_thread_action(
+            format!("{} TID {tid}", s.insp_thread_resume),
+            move || {
+                resume_thread(tid)
+                    .map(|_| format!("{ok_prefix}: TID {tid}"))
+                    .map_err(|e| e.to_string())
+            },
+            window,
+            cx,
+        );
+    }
+
+    pub(crate) fn action_terminate_thread(
+        &mut self,
+        tid: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let s = tr(self.prefs.language);
+        let ok_prefix = s.notif_thread_terminated;
+        self.run_thread_action(
+            format!("{} TID {tid}", s.insp_thread_terminate),
+            move || {
+                terminate_thread(tid)
+                    .map(|()| format!("{ok_prefix}: TID {tid}"))
+                    .map_err(|e| e.to_string())
+            },
+            window,
+            cx,
+        );
+    }
+
+    // --- "Who locks this file?" Dialog & Background Scanner ---
+
+    pub(crate) fn open_file_lock_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let placeholder = tr(self.prefs.language).dlg_file_lock_placeholder;
+        let path_input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
+        let state_entity = cx.new(|_| FileLockFinderState::default());
+        let app_entity = cx.entity();
+        let palette = self.palette.clone();
+        let lang = self.prefs.language;
+
+        let state_for_enter = state_entity.clone();
+        self.file_lock_sub = Some(cx.subscribe_in(
+            &path_input,
+            window,
+            move |this, input, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    let raw = input.read(cx).value().to_string();
+                    this.run_file_lock_scan(raw, state_for_enter.clone(), window, cx);
+                }
+            },
+        ));
+
+        views::inspector::show_file_lock_dialog(
+            app_entity,
+            path_input.clone(),
+            state_entity,
+            palette,
+            lang,
+            window,
+            cx,
+        );
+        path_input.update(cx, |inp, cx| inp.focus(window, cx));
+        window.refresh();
+    }
+
+    /// Schedules a delayed re-scan after terminating a locking process so `TerminateProcess`
+    /// completes before Restart Manager / handle scan runs again.
+    pub(crate) fn schedule_file_lock_rescan(
+        &mut self,
+        raw_path: String,
+        state_entity: Entity<FileLockFinderState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let window_handle = window.window_handle();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(250))
+                .await;
+            let _ = cx.update_window(window_handle, |_, window, cx| {
+                let _ = this.update(cx, |app, cx| {
+                    app.run_file_lock_scan(raw_path, state_entity, window, cx);
+                });
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn run_file_lock_scan(
+        &mut self,
+        raw_path: String,
+        state_entity: Entity<FileLockFinderState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let trimmed = raw_path.trim().trim_matches('"').trim().to_string();
+        if trimmed.is_empty() {
+            state_entity.update(cx, |st, cx| {
+                st.scanning = false;
+                st.results = None;
+                st.error = Some(
+                    tr(self.prefs.language)
+                        .dlg_file_lock_placeholder
+                        .to_string(),
+                );
+                cx.notify();
+            });
+            window.refresh();
+            return;
+        }
+
+        state_entity.update(cx, |st, cx| {
+            st.scanning = true;
+            st.error = None;
+            cx.notify();
+        });
+        window.refresh();
+
+        let window_handle = window.window_handle();
+        let path_buf = PathBuf::from(trimmed);
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move { find_file_lockers(&path_buf) })
+                .await;
+            let _ = cx.update_window(window_handle, |_, window, cx| {
+                state_entity.update(cx, |st, cx| {
+                    st.scanning = false;
+                    match outcome {
+                        Ok(list) => {
+                            st.results = Some(list);
+                            st.error = None;
+                        }
+                        Err(e) => {
+                            st.results = None;
+                            st.error = Some(e.to_string());
+                        }
+                    }
+                    cx.notify();
+                });
+                let _ = this.update(cx, |_, cx| cx.notify());
+                window.refresh();
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn set_keep_selected_in_place(&mut self, keep: bool, cx: &mut Context<Self>) {
@@ -2101,6 +2775,11 @@ impl RustMgrApp {
             self.refresh_startup_entries(cx);
         } else if self.active_tab == ActiveTab::Services {
             self.refresh_services_list(cx);
+        } else if self.active_tab == ActiveTab::Processes
+            && self.prefs.show_process_inspector
+            && self.selected_process.is_some()
+        {
+            self.refresh_active_inspector_tab(cx);
         }
         self.notify_info(tr(self.prefs.language).notif_refreshed, window, cx);
     }
@@ -2183,6 +2862,15 @@ impl RustMgrApp {
         cx: &mut Context<Self>,
     ) {
         self.open_run_task_dialog(window, cx);
+    }
+
+    fn on_open_file_lock_finder(
+        &mut self,
+        _: &OpenFileLockFinder,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_file_lock_dialog(window, cx);
     }
 
     fn on_toggle_always_on_top(
@@ -2591,6 +3279,7 @@ impl Render for RustMgrApp {
                     .on_action(cx.listener(Self::on_cycle_theme))
                     .on_action(cx.listener(Self::on_toggle_mode))
                     .on_action(cx.listener(Self::on_run_new_task))
+                    .on_action(cx.listener(Self::on_open_file_lock_finder))
                     .on_action(cx.listener(Self::on_toggle_always_on_top))
                     .on_action(cx.listener(Self::on_open_native_taskmgr))
                     .child(
@@ -2625,6 +3314,22 @@ impl Render for RustMgrApp {
             .children(Root::render_dialog_layer(window, cx))
             .children(Root::render_sheet_layer(window, cx))
             .children(Root::render_notification_layer(window, cx))
+    }
+}
+
+/// Converts a `sys_core::Result<T>` into a [`LoadState<T>`], distinguishing `AccessDenied`.
+fn map_sys_result<T>(res: sys_core::Result<T>) -> LoadState<T> {
+    match res {
+        Ok(val) => LoadState::Loaded(val),
+        Err(err) => map_sys_err(err),
+    }
+}
+
+fn map_sys_err<T>(err: sys_core::SysError) -> LoadState<T> {
+    if err.is_access_denied() {
+        LoadState::AccessDenied
+    } else {
+        LoadState::Error(err.to_string())
     }
 }
 

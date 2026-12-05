@@ -1,23 +1,28 @@
 # Roadmap
 
+> Detailed phase-by-phase plan and architectural invariants live in [docs/ROADMAP.md](docs/ROADMAP.md).
+
 ## Done
 
-- [x] Lock-free snapshot polling (`ArcSwap`), pause / resume, single instance (mutex + named pipe)
-- [x] Process engine: `NtQuerySystemInformation`, CPU / memory / disk / GPU per process, metadata and icon cache
-- [x] Flat, grouped and PPID-tree views, fuzzy search
-- [x] Process actions: kill, kill tree, suspend / resume, priority, affinity, EcoQoS, open file location, explorer restart
-- [x] System telemetry: CPU (per core), memory, disks (PDH), network (`GetIfTable2`), GPU (DXGI + PDH), 60 s history
-- [x] Startup apps and Windows services (enumerate, enable / disable, start / stop / restart)
-- [x] GPUI frontend: Processes, Performance, App history, Startup, Users, Details, Services, Settings
-- [x] Themes (Strict UI, Task Manager+; Dark / Light), English and Russian
-- [x] Native Task Manager launch (`Ctrl+Shift+M`, `Shift` at startup, `--native-taskmgr`), crash log on panic / GPU init failure
+- [x] **Phase 0 — Core Foundation**: Lock-free snapshot polling (`ArcSwap`), pause / resume, single instance (mutex + named pipe), native Task Manager launch (`Ctrl+Shift+M`, `Shift` at startup, `--native-taskmgr`), crash log on panic / GPU init failure
+- [x] **Phase 1 — Process Engine**: `NtQuerySystemInformation`, CPU / memory / disk / GPU per process, metadata and icon cache, flat / grouped / PPID-tree views, fuzzy search, full process actions (kill, kill tree, suspend / resume, priority, affinity, EcoQoS, open file location, explorer restart)
+- [x] **Phase 2 — System Telemetry**: CPU (overall + per core), memory, disks (PDH), network (`GetIfTable2`), GPU (DXGI + PDH), 60 s history and smooth oscilloscope charts
+- [x] **Phase 5 — Desktop UI & Extended Tabs**: GPUI frontend (`Processes`, `Performance`, `App history`, `Startup apps`, `Users`, `Details`, `Services`, `Settings`), Startup enable / disable, Windows Services start / stop / restart, Themes (Strict UI, Task Manager+; Dark / Light), English and Russian
+- [x] **Phase 3 — Deep Process Inspector ("Process Hacker DNA")**:
+  - [x] PEB reader (64-bit native & 32-bit WoW64): full command line, working directory (`cwd`), environment variables
+  - [x] Security token inspection: owner / SID, Integrity Level, UAC elevation status & type, AppContainer status, privileges list
+  - [x] Threads: per-PID enumeration (TID, live CPU%, kernel wait state & reason, Win32 start address resolved to `module+offset`) + thread actions (`Suspend`, `Resume`, `Terminate`)
+  - [x] Loaded modules (DLLs): module list with cached off-UI digital signature verification (`WinVerifyTrust` Authenticode + Windows Catalog `.cat`)
+  - [x] Network sockets & port search: IPv4 / IPv6 TCP & UDP sockets per PID + `:PORT` / `port:PORT` search in the Processes search bar
+  - [x] Open handles & "Who locks this file?": hang-proof `SystemExtendedHandleInformation` + bounded timeout / `CancelSynchronousIo` on `NtQueryObject`, NT-to-DOS paths, and file-lock finder (Restart Manager + handle scan, `Ctrl+Shift+L`)
 
 ## Planned
 
-- [ ] Deep process inspector: PEB (command line, environment), token and integrity level, threads, loaded modules with signature check, TCP / UDP sockets, open handles and "who locks this file?"
-- [ ] IFEO mode: optional replacement of `taskmgr.exe` (`Ctrl+Shift+Esc`) with a clearly reversible toggle
-- [ ] Escape hatch that preserves the native `autoElevate` / `uiAccess` behaviour while IFEO is active
-- [ ] Optional helper service for UAC-free elevated actions
-- [ ] Memory map view and process dumps
-- [ ] High-DPI and multi-GPU verification
-- [ ] Installer, winget / scoop manifests
+- [ ] **Phase 4 — IFEO & Helper Service**:
+  - [ ] IFEO mode: optional replacement of `taskmgr.exe` (`Ctrl+Shift+Esc`) with a clearly reversible toggle
+  - [ ] Escape hatch that preserves the native `autoElevate` / `uiAccess` behaviour while IFEO is active
+  - [ ] Optional helper service (`crates/service`) for UAC-free elevated actions
+- [ ] **Phase 6 — Diagnostics, Verification & Distribution**:
+  - [ ] Memory map view (`VirtualQueryEx`) and process minidumps
+  - [ ] High-DPI and multi-GPU verification
+  - [ ] Installer, winget / scoop manifests
