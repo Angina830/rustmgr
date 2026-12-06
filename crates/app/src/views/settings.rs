@@ -13,7 +13,7 @@ use gpui_component::divider::Divider;
 use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::switch::Switch;
 use gpui_component::tab::{Tab, TabBar};
-use gpui_component::{Icon, IconName, Sizable as _, h_flex, v_flex};
+use gpui_component::{Disableable as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 
 use crate::app::{RustMgrApp, SettingsCategory, UPDATE_SPEEDS_MS};
 use crate::assets::AppIcon;
@@ -43,6 +43,7 @@ pub fn render_settings_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> i
     let entity_pause = cx.entity();
     let entity_topmost = cx.entity();
     let entity_sidebar = cx.entity();
+    let entity_uac = cx.entity();
     let entity_taskmgr = cx.entity();
 
     let is_dark = app.prefs.theme.mode == ColorMode::Dark;
@@ -406,6 +407,58 @@ pub fn render_settings_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> i
                         ))
                         .child(Divider::horizontal().color(p.divider))
                         .child(setting_row(
+                            s.settings_uac_title,
+                            if app.is_elevated {
+                                s.settings_uac_elevated_desc
+                            } else {
+                                s.settings_uac_desc
+                            },
+                            p,
+                            if app.is_elevated {
+                                h_flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .px_2p5()
+                                    .py_1()
+                                    .rounded(p.radius_control)
+                                    .bg(p.eco_soft)
+                                    .border_1()
+                                    .border_color(p.eco.alpha(0.35))
+                                    .child(
+                                        Icon::new(AppIcon::ShieldCheck).xsmall().text_color(p.eco),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(p.eco)
+                                            .whitespace_nowrap()
+                                            .child(s.settings_uac_elevated_badge),
+                                    )
+                                    .into_any_element()
+                            } else {
+                                let elevating = app.elevation_in_progress;
+                                Button::new("settings-uac-elevate-btn")
+                                    .outline()
+                                    .small()
+                                    .disabled(elevating)
+                                    .icon(Icon::new(AppIcon::ShieldUac).text_color(p.warning))
+                                    .label(s.settings_uac_restart_btn)
+                                    .tooltip(if elevating {
+                                        s.uac_elevating_tip
+                                    } else {
+                                        s.uac_elevate_tip
+                                    })
+                                    .on_click(move |_, window, cx| {
+                                        entity_uac.update(cx, |this, cx| {
+                                            this.action_restart_as_admin(window, cx);
+                                        });
+                                    })
+                                    .into_any_element()
+                            },
+                        ))
+                        .child(Divider::horizontal().color(p.divider))
+                        .child(setting_row(
                             s.open_native_taskmgr,
                             s.settings_native_taskmgr_desc,
                             p,
@@ -433,6 +486,8 @@ pub fn render_settings_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> i
                         )
                         .child(
                             div()
+                                .w_full()
+                                .min_w_0()
                                 .grid()
                                 .grid_cols(2)
                                 .gap_x_8()
@@ -440,6 +495,7 @@ pub fn render_settings_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> i
                                 .child(shortcut_row(s.sc_search, "Ctrl + F", p))
                                 .child(shortcut_row(s.sc_run_task, "Ctrl + N", p))
                                 .child(shortcut_row(s.sc_file_lock, "Ctrl + Shift + L", p))
+                                .child(shortcut_row(s.sc_uac_elevate, "Ctrl + Shift + U", p))
                                 .child(shortcut_row(s.sc_native_taskmgr, "Ctrl + Shift + M", p))
                                 .child(shortcut_row(s.sc_always_on_top, "Ctrl + T", p))
                                 .child(shortcut_row(s.sc_switch_tabs, "Ctrl + 1..7", p))
@@ -732,6 +788,8 @@ fn setting_row(
 
 fn shortcut_row(action: &'static str, keys: &'static str, p: &ThemePalette) -> impl IntoElement {
     h_flex()
+        .w_full()
+        .min_w_0()
         .items_center()
         .justify_between()
         .gap_2()

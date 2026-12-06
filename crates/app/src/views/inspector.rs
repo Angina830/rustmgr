@@ -17,8 +17,8 @@ use gpui_component::{
     Disableable as _, Icon, IconName, Sizable as _, WindowExt as _, h_flex, v_flex,
 };
 use sys_core::inspector::{
-    FileLockerInfo, HandleInfo, HandleScanResult, IntegrityLevel, ModuleInfo, PebInfo,
-    SignatureStatus, SocketEntry, TcpState, ThreadInfo, ThreadState, TokenInfo,
+    FileLockerInfo, HandleInfo, HandleScanResult, IntegrityLevel, ModuleInfo, SignatureStatus,
+    SocketEntry, TcpState, ThreadInfo, ThreadState,
 };
 use sys_core::process::{ProcessInfo, ProcessStatus, is_windows_explorer};
 
@@ -501,21 +501,9 @@ fn render_overview_tab(
                 ),
         )
         // Security Token card (Phase 3)
-        .child(render_token_card(
-            &app.inspector.token,
-            app.inspector.privs_expanded,
-            lang,
-            p,
-            cx,
-        ))
+        .child(render_token_card(app, p, cx))
         // PEB card (Phase 3: Arch, Command Line, CWD, Environment Variables)
-        .child(render_peb_card(
-            &app.inspector.peb,
-            app.inspector.env_expanded,
-            lang,
-            p,
-            cx,
-        ))
+        .child(render_peb_card(app, p, cx))
         // Memory card
         .child(
             inspector_card(p)
@@ -617,12 +605,13 @@ fn render_overview_tab(
 }
 
 fn render_peb_card(
-    state: &LoadState<PebInfo>,
-    env_expanded: bool,
-    lang: Language,
+    app: &RustMgrApp,
     p: &ThemePalette,
     cx: &mut Context<RustMgrApp>,
 ) -> impl IntoElement {
+    let state = &app.inspector.peb;
+    let env_expanded = app.inspector.env_expanded;
+    let lang = app.prefs.language;
     let s = tr(lang);
     let card = inspector_card(p).child(
         h_flex()
@@ -676,7 +665,13 @@ fn render_peb_card(
 
     match state {
         LoadState::Idle | LoadState::Loading => card.child(muted_notice(s.insp_loading, p)),
-        LoadState::AccessDenied => card.child(access_denied_notice(s.insp_access_denied, p)),
+        LoadState::AccessDenied => card.child(access_denied_notice(
+            "insp-peb-uac",
+            s.insp_access_denied,
+            app,
+            p,
+            cx,
+        )),
         LoadState::Error(msg) => card.child(muted_notice(msg.clone(), p)),
         LoadState::Loaded(peb) => {
             let cmd_str = peb.command_line.clone().unwrap_or_else(|| "—".to_string());
@@ -914,12 +909,13 @@ fn render_peb_card(
 }
 
 fn render_token_card(
-    state: &LoadState<TokenInfo>,
-    privs_expanded: bool,
-    lang: Language,
+    app: &RustMgrApp,
     p: &ThemePalette,
     cx: &mut Context<RustMgrApp>,
 ) -> impl IntoElement {
+    let state = &app.inspector.token;
+    let privs_expanded = app.inspector.privs_expanded;
+    let lang = app.prefs.language;
     let s = tr(lang);
     let card = inspector_card(p).child(
         h_flex()
@@ -957,7 +953,13 @@ fn render_token_card(
 
     match state {
         LoadState::Idle | LoadState::Loading => card.child(muted_notice(s.insp_loading, p)),
-        LoadState::AccessDenied => card.child(access_denied_notice(s.insp_access_denied, p)),
+        LoadState::AccessDenied => card.child(access_denied_notice(
+            "insp-token-uac",
+            s.insp_access_denied,
+            app,
+            p,
+            cx,
+        )),
         LoadState::Error(msg) => card.child(muted_notice(msg.clone(), p)),
         LoadState::Loaded(tok) => {
             let owner = tok.user_name.clone().unwrap_or_else(|| "—".to_string());
@@ -1188,7 +1190,13 @@ fn render_threads_tab(
             .child(muted_notice(s.insp_loading, p))
             .into_any_element(),
         LoadState::AccessDenied => inspector_card(p)
-            .child(access_denied_notice(s.insp_access_denied, p))
+            .child(access_denied_notice(
+                "insp-threads-uac",
+                s.insp_access_denied,
+                app,
+                p,
+                cx,
+            ))
             .into_any_element(),
         LoadState::Error(msg) => inspector_card(p)
             .child(muted_notice(msg.clone(), p))
@@ -1413,7 +1421,13 @@ fn render_modules_tab(
             .child(muted_notice(s.insp_loading, p))
             .into_any_element(),
         LoadState::AccessDenied => inspector_card(p)
-            .child(access_denied_notice(s.insp_access_denied, p))
+            .child(access_denied_notice(
+                "insp-modules-uac",
+                s.insp_access_denied,
+                app,
+                p,
+                cx,
+            ))
             .into_any_element(),
         LoadState::Error(msg) => inspector_card(p)
             .child(muted_notice(msg.clone(), p))
@@ -1674,7 +1688,13 @@ fn render_network_tab(
             .child(muted_notice(s.insp_loading, p))
             .into_any_element(),
         LoadState::AccessDenied => inspector_card(p)
-            .child(access_denied_notice(s.insp_access_denied, p))
+            .child(access_denied_notice(
+                "insp-network-uac",
+                s.insp_access_denied,
+                app,
+                p,
+                cx,
+            ))
             .into_any_element(),
         LoadState::Error(msg) => inspector_card(p)
             .child(muted_notice(msg.clone(), p))
@@ -1807,25 +1827,31 @@ fn render_handles_tab(
             .child(muted_notice(s.insp_loading, p))
             .into_any_element(),
         LoadState::AccessDenied => inspector_card(p)
-            .child(access_denied_notice(s.insp_access_denied, p))
+            .child(access_denied_notice(
+                "insp-handles-uac",
+                s.insp_access_denied,
+                app,
+                p,
+                cx,
+            ))
             .into_any_element(),
         LoadState::Error(msg) => inspector_card(p)
             .child(muted_notice(msg.clone(), p))
             .into_any_element(),
         LoadState::Loaded(scan) => {
-            render_handles_loaded(scan, filter, lang, p, cx).into_any_element()
+            render_handles_loaded(app, scan, filter, p, cx).into_any_element()
         }
     }
 }
 
 fn render_handles_loaded(
+    app: &RustMgrApp,
     scan: &HandleScanResult,
     filter: HandleTypeFilter,
-    lang: Language,
     p: &ThemePalette,
     cx: &mut Context<RustMgrApp>,
 ) -> impl IntoElement {
-    let s = tr(lang);
+    let s = tr(app.prefs.language);
     let tnum = tabular_font_features();
 
     let filters: [(HandleTypeFilter, &'static str, &'static str); 5] = [
@@ -1926,7 +1952,13 @@ fn render_handles_loaded(
                 })),
         )
         .when(scan.access_denied, |el| {
-            el.child(access_denied_notice(s.insp_handles_access_denied, p))
+            el.child(access_denied_notice(
+                "insp-handles-dup-uac",
+                s.insp_handles_access_denied,
+                app,
+                p,
+                cx,
+            ))
         })
         .when(scan.timed_out_count > 0, |el| {
             el.child(muted_notice(
@@ -2488,7 +2520,17 @@ fn muted_notice(text: impl Into<gpui::SharedString>, p: &ThemePalette) -> impl I
         .child(text.into())
 }
 
-fn access_denied_notice(text: &'static str, p: &ThemePalette) -> impl IntoElement {
+fn access_denied_notice(
+    uac_btn_id: &'static str,
+    text: &'static str,
+    app: &RustMgrApp,
+    p: &ThemePalette,
+    cx: &mut Context<RustMgrApp>,
+) -> impl IntoElement {
+    let s = tr(app.prefs.language);
+    let show_uac = !app.is_elevated;
+    let elevating = app.elevation_in_progress;
+
     h_flex()
         .w_full()
         .items_center()
@@ -2513,6 +2555,25 @@ fn access_denied_notice(text: &'static str, p: &ThemePalette) -> impl IntoElemen
                 .text_color(p.text_secondary)
                 .child(text),
         )
+        .when(show_uac, |el| {
+            el.child(
+                Button::new(uac_btn_id)
+                    .outline()
+                    .xsmall()
+                    .flex_shrink_0()
+                    .disabled(elevating)
+                    .icon(Icon::new(AppIcon::ShieldUac).text_color(p.warning))
+                    .label(s.uac_btn)
+                    .tooltip(if elevating {
+                        s.uac_elevating_tip
+                    } else {
+                        s.uac_elevate_tip
+                    })
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.action_restart_as_admin(window, cx);
+                    })),
+            )
+        })
 }
 
 fn integrity_colors(level: IntegrityLevel, p: &ThemePalette) -> (Hsla, Hsla) {

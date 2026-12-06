@@ -2,15 +2,18 @@
 //!
 //! Native Windows caption controls (`Minimize`, `Maximize/Restore`, `Close`) and drag/Aero Snap
 //! work reliably because `TitleBar` renders outside the workspace `.track_focus(...)` container.
-//! Includes quick utility buttons for Run New Task, Always on Top, and native Windows Task Manager.
+//! Includes quick utility buttons for UAC Administrator elevation (or Admin status badge),
+//! Run New Task, Always on Top, and native Windows Task Manager.
 
 use gpui::{Context, IntoElement, Window, div, prelude::*, px};
 use gpui_component::button::{Button, ButtonVariants as _};
-use gpui_component::{Icon, IconName, Sizable as _, TitleBar, h_flex};
+use gpui_component::tooltip::Tooltip;
+use gpui_component::{Disableable as _, Icon, IconName, Sizable as _, TitleBar, h_flex};
 
 use crate::app::{ActiveTab, RustMgrApp};
 use crate::assets::AppIcon;
-use crate::i18n::tr;
+use crate::i18n::{Strings, tr};
+use crate::theme::ThemePalette;
 
 /// Renders the integrated titlebar with native Windows caption controls and quick utility buttons.
 pub fn render_titlebar(
@@ -71,7 +74,7 @@ pub fn render_titlebar(
                 ),
         )
         .child(
-            // Right (left of native Min/Max/Close): Paused pill, Run task, Always on top, Native Taskmgr
+            // Right (left of native Min/Max/Close): Paused pill, UAC / Admin, Run task, Always on top, Native Taskmgr
             h_flex()
                 .items_center()
                 .gap_1()
@@ -89,6 +92,8 @@ pub fn render_titlebar(
                             })),
                     )
                 })
+                .child(render_uac_control(app, s, p, cx))
+                .child(div().w(px(1.0)).h(px(14.0)).mx(px(2.0)).bg(p.divider))
                 .child(
                     Button::new("titlebar-run-task")
                         .ghost()
@@ -126,4 +131,57 @@ pub fn render_titlebar(
                         })),
                 ),
         )
+}
+
+fn render_uac_control(
+    app: &RustMgrApp,
+    s: &'static Strings,
+    p: &ThemePalette,
+    cx: &mut Context<RustMgrApp>,
+) -> impl IntoElement {
+    if app.is_elevated {
+        let elevated_tip = s.uac_elevated_tip;
+        h_flex()
+            .id("titlebar-admin-badge")
+            .items_center()
+            .gap_1()
+            .h(px(22.0))
+            .px_2()
+            .rounded(p.radius_control)
+            .bg(p.eco_soft)
+            .border_1()
+            .border_color(p.eco.alpha(0.35))
+            .tooltip(move |window, cx| Tooltip::new(elevated_tip).build(window, cx))
+            .child(
+                Icon::new(AppIcon::ShieldCheck)
+                    .size(px(12.0))
+                    .text_color(p.eco),
+            )
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(p.eco)
+                    .whitespace_nowrap()
+                    .child(s.uac_admin_badge),
+            )
+            .into_any_element()
+    } else {
+        let elevating = app.elevation_in_progress;
+        Button::new("titlebar-uac-elevate")
+            .outline()
+            .xsmall()
+            .disabled(elevating)
+            .icon(Icon::new(AppIcon::ShieldUac).text_color(p.warning))
+            .label(s.uac_btn)
+            .tooltip(if elevating {
+                s.uac_elevating_tip
+            } else {
+                s.uac_elevate_tip
+            })
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.action_restart_as_admin(window, cx);
+            }))
+            .into_any_element()
+    }
 }

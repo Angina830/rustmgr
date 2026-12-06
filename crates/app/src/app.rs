@@ -43,6 +43,7 @@ use sys_core::snapshot::SystemSnapshot;
 use sys_core::startup::{
     StartupEntry, StartupSource, enumerate_startup_entries, set_startup_enabled,
 };
+use sys_core::win32::privilege::{ElevationOutcome, relaunch_current_exe_elevated};
 
 use crate::assets::{AppIcon, TabularStyled as _, tabular_font_features};
 use crate::format::{format_count, format_percent_int, format_uptime};
@@ -78,6 +79,7 @@ actions!(
         OpenFileLockFinder,
         ToggleAlwaysOnTop,
         OpenNativeTaskMgr,
+        RestartAsAdmin,
     ]
 );
 
@@ -105,8 +107,19 @@ pub fn bind_app_keys(cx: &mut App) {
         KeyBinding::new("ctrl-shift-l", OpenFileLockFinder, ctx),
         KeyBinding::new("ctrl-t", ToggleAlwaysOnTop, ctx),
         KeyBinding::new("ctrl-shift-m", OpenNativeTaskMgr, ctx),
+        KeyBinding::new("ctrl-shift-u", RestartAsAdmin, ctx),
     ]);
 }
+
+/// CLI flag instructing the newly launched elevated process to wait for the departing
+/// non-elevated instance to release the single-instance lock before claiming primary ownership.
+pub const ELEVATED_HANDOFF_ARG: &str = "--elevated-handoff";
+/// CLI flag disabling the Shift-held emergency bypass (used during programmatic relaunches).
+pub const NO_SHIFT_BYPASS_ARG: &str = "--no-shift-bypass";
+/// CLI flag allowing multiple concurrent instances.
+pub const ALLOW_MULTIPLE_ARG: &str = "--allow-multiple";
+/// CLI flag immediately opening native Windows Task Manager.
+pub const NATIVE_TASKMGR_ARG: &str = "--native-taskmgr";
 
 /// Primary sidebar navigation section.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -120,6 +133,121 @@ pub enum ActiveTab {
     Details,
     Services,
     Settings,
+}
+
+impl ActiveTab {
+    /// Canonical lowercase CLI slug used with `--tab=<slug>`.
+    #[must_use]
+    pub const fn cli_slug(self) -> &'static str {
+        match self {
+            Self::Processes => "processes",
+            Self::Performance => "performance",
+            Self::AppHistory => "history",
+            Self::Startup => "startup",
+            Self::Users => "users",
+            Self::Details => "details",
+            Self::Services => "services",
+            Self::Settings => "settings",
+        }
+    }
+
+    /// Parses an explicit `--tab=<slug>` or legacy tab keyword from CLI / IPC arguments.
+    #[must_use]
+    pub fn from_cli_args(args: &[String]) -> Option<Self> {
+        for arg in args {
+            if let Some(slug) = arg.strip_prefix("--tab=") {
+                return match slug.to_ascii_lowercase().as_str() {
+                    "processes" => Some(Self::Processes),
+                    "performance" => Some(Self::Performance),
+                    "history" | "app-history" | "apphistory" => Some(Self::AppHistory),
+                    "startup" => Some(Self::Startup),
+                    "users" => Some(Self::Users),
+                    "details" => Some(Self::Details),
+                    "services" => Some(Self::Services),
+                    "settings" => Some(Self::Settings),
+                    _ => None,
+                };
+            }
+        }
+        for arg in args {
+            if matches!(
+                arg.as_str(),
+                ELEVATED_HANDOFF_ARG
+                    | NO_SHIFT_BYPASS_ARG
+                    | ALLOW_MULTIPLE_ARG
+                    | NATIVE_TASKMGR_ARG
+            ) {
+                continue;
+            }
+            let lower = arg.to_ascii_lowercase();
+            if lower.contains("performance") {
+                return Some(Self::Performance);
+            } else if lower.contains("history") {
+                return Some(Self::AppHistory);
+            } else if lower.contains("startup") {
+                return Some(Self::Startup);
+            } else if lower.contains("users") {
+                return Some(Self::Users);
+            } else if lower.contains("details") {
+                return Some(Self::Details);
+            } else if lower.contains("services") {
+                return Some(Self::Services);
+            } else if lower.contains("settings") {
+                return Some(Self::Settings);
+            } else if lower.contains("processes") {
+                return Some(Self::Processes);
+            }
+        }
+        None
+    }
+}
+
+/// Parsed CLI launch flags controlling startup behavior and UAC handoff.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LaunchOptions {
+    pub initial_tab: ActiveTab,
+    pub native_taskmgr: bool,
+    pub no_shift_bypass: bool,
+    pub allow_multiple: bool,
+    pub elevated_handoff: bool,
+}
+
+impl LaunchOptions {
+    /// Parses CLI arguments and environment overrides into structured [`LaunchOptions`].
+    #[must_use]
+    pub fn from_args(args: &[String], env_allow_multiple: bool) -> Self {
+        Self {
+            initial_tab: ActiveTab::from_cli_args(args).unwrap_or(ActiveTab::Processes),
+            native_taskmgr: args.iter().any(|a| a == NATIVE_TASKMGR_ARG),
+            no_shift_bypass: args.iter().any(|a| a == NO_SHIFT_BYPASS_ARG),
+            allow_multiple: env_allow_multiple || args.iter().any(|a| a == ALLOW_MULTIPLE_ARG),
+            elevated_handoff: args.iter().any(|a| a == ELEVATED_HANDOFF_ARG),
+        }
+    }
+}
+
+/// Builds the CLI arguments passed to the elevated replacement instance during a UAC relaunch.
+#[must_use]
+pub fn build_elevation_relaunch_args(active_tab: ActiveTab, allow_multiple: bool) -> Vec<String> {
+    let mut args = vec![
+        ELEVATED_HANDOFF_ARG.to_string(),
+        NO_SHIFT_BYPASS_ARG.to_string(),
+        format!("--tab={}", active_tab.cli_slug()),
+    ];
+    if allow_multiple {
+        args.push(ALLOW_MULTIPLE_ARG.to_string());
+    }
+    args
+}
+
+/// Builds the localized OS window title reflecting whether `rustmgr` is running elevated.
+#[must_use]
+pub fn window_title_for_elevation(elevated: bool, lang: Language) -> String {
+    if elevated {
+        format!("rustmgr ({})", tr(lang).settings_uac_elevated_badge)
+    } else {
+        "rustmgr".to_string()
+    }
 }
 
 /// Selected subsystem or individual device inside the Performance dashboard.
@@ -597,7 +725,10 @@ pub(crate) fn effective_group_by_type_for_sort(
 pub struct RustMgrApp {
     pub(crate) focus_handle: FocusHandle,
     pub(crate) poller: TelemetryPoller,
-    pub(crate) _single_instance: Option<SingleInstanceGuard>,
+    pub(crate) single_instance: Option<SingleInstanceGuard>,
+    pub(crate) is_elevated: bool,
+    pub(crate) allow_multiple: bool,
+    pub(crate) elevation_in_progress: bool,
     pub(crate) snapshot: Arc<SystemSnapshot>,
     pub(crate) last_tick_at: Instant,
     pub(crate) tick_interval_ms: f32,
@@ -673,6 +804,8 @@ impl RustMgrApp {
         prefs: AppPreferences,
         initial_tab: ActiveTab,
         single_instance: Option<SingleInstanceGuard>,
+        is_elevated: bool,
+        allow_multiple: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -745,10 +878,8 @@ impl RustMgrApp {
                         cx.activate(true);
                         if let IpcCommand::Activate { args } = &cmd {
                             let _ = this.update(cx, |app, cx| {
-                                if args.iter().any(|a| a.contains("performance")) {
-                                    app.set_active_tab(ActiveTab::Performance, cx);
-                                } else if args.iter().any(|a| a.contains("settings")) {
-                                    app.set_active_tab(ActiveTab::Settings, cx);
+                                if let Some(target_tab) = ActiveTab::from_cli_args(args) {
+                                    app.set_active_tab(target_tab, cx);
                                 }
                                 cx.notify();
                             });
@@ -806,7 +937,10 @@ impl RustMgrApp {
         let mut app = Self {
             focus_handle: cx.focus_handle(),
             poller,
-            _single_instance: single_instance,
+            single_instance,
+            is_elevated,
+            allow_multiple,
+            elevation_in_progress: false,
             snapshot: initial_snapshot,
             last_tick_at: now_init,
             tick_interval_ms: poll_ms as f32,
@@ -1275,6 +1409,7 @@ impl RustMgrApp {
             .update(cx, |inp, cx| inp.set_placeholder(placeholder, window, cx));
         self.extra_search_input
             .update(cx, |inp, cx| inp.set_placeholder(placeholder, window, cx));
+        window.set_window_title(&window_title_for_elevation(self.is_elevated, lang));
         window.refresh();
         cx.notify();
     }
@@ -2502,6 +2637,21 @@ impl RustMgrApp {
         window.refresh();
     }
 
+    pub(crate) fn notify_subtle_info(
+        &self,
+        message: impl Into<SharedString>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        window.push_notification(
+            Notification::new()
+                .message(message)
+                .with_type(NotificationType::Info),
+            cx,
+        );
+        window.refresh();
+    }
+
     pub(crate) fn notify_error(
         &self,
         message: impl Into<SharedString>,
@@ -2822,6 +2972,96 @@ impl RustMgrApp {
         );
     }
 
+    /// Prompts for UAC elevation off the UI thread and hands off the single-instance lock
+    /// cleanly to the newly spawned elevated `rustmgr` instance.
+    ///
+    /// If the user cancels UAC (`ERROR_CANCELLED`) or the launch fails, the current non-elevated
+    /// window and its `SingleInstanceGuard` stay completely intact.
+    pub(crate) fn action_restart_as_admin(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_elevated {
+            let msg = tr(self.prefs.language).notif_uac_already_elevated;
+            self.notify_subtle_info(msg, window, cx);
+            return;
+        }
+        if self.elevation_in_progress {
+            return;
+        }
+
+        self.elevation_in_progress = true;
+        self.prefs.save();
+        cx.notify();
+
+        let launch_args = build_elevation_relaunch_args(self.active_tab, self.allow_multiple);
+        let window_handle = window.window_handle();
+
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move { relaunch_current_exe_elevated(&launch_args) })
+                .await;
+
+            match outcome {
+                Ok(ElevationOutcome::Launched) => {
+                    // Release our SingleInstanceGuard off-UI BEFORE quitting so the elevated
+                    // replacement waiting in `acquire_with_handoff` claims primary ownership cleanly.
+                    let guard_to_drop = this
+                        .update(cx, |app, _| app.single_instance.take())
+                        .ok()
+                        .flatten();
+                    if let Some(guard) = guard_to_drop {
+                        cx.background_executor()
+                            .spawn(async move {
+                                drop(guard);
+                            })
+                            .await;
+                    }
+
+                    let _ = cx.update_window(window_handle, |_, window, _| {
+                        window.remove_window();
+                    });
+                    let _ = cx.update(|cx| cx.quit());
+                }
+                Ok(ElevationOutcome::Cancelled) => {
+                    let _ = cx.update_window(window_handle, |_, window, cx| {
+                        let _ = this.update(cx, |app, cx| {
+                            app.elevation_in_progress = false;
+                            let msg = tr(app.prefs.language).notif_uac_cancelled;
+                            app.notify_subtle_info(msg, window, cx);
+                            cx.notify();
+                        });
+                    });
+                }
+                Ok(ElevationOutcome::AlreadyElevated) => {
+                    let _ = cx.update_window(window_handle, |_, window, cx| {
+                        let _ = this.update(cx, |app, cx| {
+                            app.elevation_in_progress = false;
+                            app.is_elevated = true;
+                            window.set_window_title(&window_title_for_elevation(
+                                true,
+                                app.prefs.language,
+                            ));
+                            let msg = tr(app.prefs.language).notif_uac_already_elevated;
+                            app.notify_subtle_info(msg, window, cx);
+                            cx.notify();
+                        });
+                    });
+                }
+                Err(err) => {
+                    let err_str = err.to_string();
+                    let _ = cx.update_window(window_handle, |_, window, cx| {
+                        let _ = this.update(cx, |app, cx| {
+                            app.elevation_in_progress = false;
+                            let prefix = tr(app.prefs.language).notif_uac_failed;
+                            app.notify_error(format!("{prefix}: {err_str}"), window, cx);
+                            cx.notify();
+                        });
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
     pub(crate) fn open_affinity_dialog(
         &mut self,
         pid: u32,
@@ -3093,6 +3333,15 @@ impl RustMgrApp {
         cx: &mut Context<Self>,
     ) {
         self.action_launch_native_taskmgr(window, cx);
+    }
+
+    fn on_restart_as_admin(
+        &mut self,
+        _: &RestartAsAdmin,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.action_restart_as_admin(window, cx);
     }
 
     /// Renders a clean, well-proportioned 34px operational footer with Less/More details toggle,
@@ -3476,6 +3725,7 @@ impl Render for RustMgrApp {
                     .on_action(cx.listener(Self::on_open_file_lock_finder))
                     .on_action(cx.listener(Self::on_toggle_always_on_top))
                     .on_action(cx.listener(Self::on_open_native_taskmgr))
+                    .on_action(cx.listener(Self::on_restart_as_admin))
                     .child(
                         h_flex()
                             .flex_1()
@@ -3720,5 +3970,70 @@ mod tests {
         assert_ne!(st.modules_gen, g_mo2);
         assert_ne!(st.sockets_gen, g_so);
         assert_ne!(st.handles_gen, g_ha);
+    }
+
+    #[test]
+    fn elevation_relaunch_args_roundtrip_all_tabs_and_flags() {
+        let all_tabs = [
+            ActiveTab::Processes,
+            ActiveTab::Performance,
+            ActiveTab::AppHistory,
+            ActiveTab::Startup,
+            ActiveTab::Users,
+            ActiveTab::Details,
+            ActiveTab::Services,
+            ActiveTab::Settings,
+        ];
+
+        for tab in all_tabs {
+            let args = build_elevation_relaunch_args(tab, false);
+            let opts = LaunchOptions::from_args(&args, false);
+            assert_eq!(opts.initial_tab, tab);
+            assert!(opts.elevated_handoff);
+            assert!(opts.no_shift_bypass);
+            assert!(!opts.allow_multiple);
+            assert!(!opts.native_taskmgr);
+
+            let args_multi = build_elevation_relaunch_args(tab, true);
+            let opts_multi = LaunchOptions::from_args(&args_multi, false);
+            assert_eq!(opts_multi.initial_tab, tab);
+            assert!(opts_multi.allow_multiple);
+            assert!(opts_multi.elevated_handoff);
+        }
+
+        // Legacy substring tab invocation and env override remain supported.
+        let legacy = LaunchOptions::from_args(&["--performance".to_string()], true);
+        assert_eq!(legacy.initial_tab, ActiveTab::Performance);
+        assert!(legacy.allow_multiple);
+        assert!(!legacy.elevated_handoff);
+
+        // Edge cases: empty args, unknown tab slug, case-insensitive slug, handoff-only flag.
+        let empty = LaunchOptions::from_args(&[], false);
+        assert_eq!(empty.initial_tab, ActiveTab::Processes);
+        assert!(!empty.elevated_handoff);
+
+        let unknown = LaunchOptions::from_args(&["--tab=unknown".to_string()], false);
+        assert_eq!(unknown.initial_tab, ActiveTab::Processes);
+
+        let upper = LaunchOptions::from_args(&["--tab=SERVICES".to_string()], false);
+        assert_eq!(upper.initial_tab, ActiveTab::Services);
+
+        let handoff_only = LaunchOptions::from_args(&[ELEVATED_HANDOFF_ARG.to_string()], false);
+        assert_eq!(handoff_only.initial_tab, ActiveTab::Processes);
+        assert!(handoff_only.elevated_handoff);
+    }
+
+    #[test]
+    fn window_title_reflects_elevation_and_language() {
+        assert_eq!(window_title_for_elevation(false, Language::En), "rustmgr");
+        assert_eq!(window_title_for_elevation(false, Language::Ru), "rustmgr");
+        assert_eq!(
+            window_title_for_elevation(true, Language::En),
+            "rustmgr (Administrator)"
+        );
+        assert_eq!(
+            window_title_for_elevation(true, Language::Ru),
+            "rustmgr (Администратор)"
+        );
     }
 }
