@@ -607,6 +607,7 @@ fn render_overview_tab(
                     div()
                         .w_full()
                         .min_w_0()
+                        .overflow_hidden()
                         .font_family(p.font_mono)
                         .text_size(px(10.5))
                         .text_color(p.text_secondary)
@@ -896,6 +897,17 @@ fn render_peb_card(
                                 })),
                         ),
                 )
+            })
+            .when(env_expanded && env_count > MAX_RENDERED_ENV_VARS, |el| {
+                el.child(muted_notice(
+                    format!(
+                        "{} {} / {}",
+                        s.insp_list_capped,
+                        format_count(MAX_RENDERED_ENV_VARS as u64),
+                        format_count(env_count as u64)
+                    ),
+                    p,
+                ))
             })
         }
     }
@@ -1206,6 +1218,17 @@ fn render_threads_tab(
                             .child(format!("{total} {}", s.threads_word)),
                     ),
                 )
+                .when(total > MAX_RENDERED_THREADS, |el| {
+                    el.child(muted_notice(
+                        format!(
+                            "{} {} / {}",
+                            s.insp_list_capped,
+                            format_count(MAX_RENDERED_THREADS as u64),
+                            format_count(total as u64)
+                        ),
+                        p,
+                    ))
+                })
                 .children(visible.into_iter().map(|th| {
                     let tid = th.tid;
                     let suspended = th.is_suspended();
@@ -1232,7 +1255,7 @@ fn render_threads_tab(
                             format!("0x{:016X}", th.start_address)
                         }
                     });
-                    let can_act = pid > 4;
+                    let can_act = pid > 4 && pid != std::process::id();
 
                     v_flex()
                         .w_full()
@@ -1266,7 +1289,7 @@ fn render_threads_tab(
                                                 .text_color(p.text_primary)
                                                 .child(format!("TID {tid}")),
                                         )
-                                        .child(badge_pill(state_str, st_fg, st_bg, p)),
+                                        .child(badge_pill_truncating(state_str, st_fg, st_bg, p)),
                                 )
                                 .child(
                                     div()
@@ -1422,19 +1445,22 @@ fn render_modules_tab(
                 .child(
                     h_flex()
                         .w_full()
+                        .flex_wrap()
                         .items_center()
                         .justify_between()
-                        .gap_2()
+                        .gap_1p5()
                         .child(
                             div()
+                                .flex_shrink_0()
                                 .font_features(tnum.clone())
                                 .text_size(px(11.5))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(p.text_secondary)
-                                .child(format!("{total} DLLs")),
+                                .child(format!("{total} {}", s.insp_modules_word)),
                         )
                         .child(
                             h_flex()
+                                .flex_wrap()
                                 .items_center()
                                 .gap_1()
                                 .when(verified_cnt > 0, |el| {
@@ -1463,6 +1489,17 @@ fn render_modules_tab(
                                 }),
                         ),
                 )
+                .when(total > MAX_RENDERED_MODULES, |el| {
+                    el.child(muted_notice(
+                        format!(
+                            "{} {} / {}",
+                            s.insp_list_capped,
+                            format_count(MAX_RENDERED_MODULES as u64),
+                            format_count(total as u64)
+                        ),
+                        p,
+                    ))
+                })
                 .children(visible.into_iter().enumerate().map(|(idx, m)| {
                     let path_str = m.path.display().to_string();
                     let path_copy = path_str.clone();
@@ -1665,6 +1702,17 @@ fn render_network_tab(
                         .text_color(p.text_secondary)
                         .child(format!("{total} TCP/UDP")),
                 )
+                .when(total > MAX_RENDERED_SOCKETS, |el| {
+                    el.child(muted_notice(
+                        format!(
+                            "{} {} / {}",
+                            s.insp_list_capped,
+                            format_count(MAX_RENDERED_SOCKETS as u64),
+                            format_count(total as u64)
+                        ),
+                        p,
+                    ))
+                })
                 .children(visible.into_iter().enumerate().map(|(idx, sock)| {
                     let local = sock.local_endpoint();
                     let remote = sock.remote_endpoint();
@@ -1897,6 +1945,17 @@ fn render_handles_loaded(
                 p,
             ))
         })
+        .when(shown_count > MAX_RENDERED_HANDLES, |el| {
+            el.child(muted_notice(
+                format!(
+                    "{} {} / {}",
+                    s.insp_list_capped,
+                    format_count(MAX_RENDERED_HANDLES as u64),
+                    format_count(shown_count as u64)
+                ),
+                p,
+            ))
+        })
         .when(visible.is_empty(), |el| {
             el.child(inspector_card(p).child(muted_notice(s.insp_handles_empty, p)))
         })
@@ -1948,23 +2007,39 @@ fn render_handles_loaded(
                                 )
                                 .child(badge_pill(h.object_type, ty_fg, ty_bg, p)),
                         )
-                        .when_some(name_opt, |el, n| {
-                            el.child(
-                                Button::new(("hdl-copy", idx))
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(Icon::new(IconName::Copy))
-                                    .tooltip(s.insp_copy_handle_name)
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(n.clone()));
-                                        this.notify_info(
-                                            tr(this.prefs.language).notif_copied_value,
-                                            window,
-                                            cx,
-                                        );
-                                    })),
-                            )
-                        }),
+                        .child(
+                            h_flex()
+                                .flex_shrink_0()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .font_family(p.font_mono)
+                                        .font_features(tnum.clone())
+                                        .text_size(px(9.5))
+                                        .text_color(p.text_muted)
+                                        .child(format!("0x{:06X}", h.granted_access)),
+                                )
+                                .when_some(name_opt, |el, n| {
+                                    el.child(
+                                        Button::new(("hdl-copy", idx))
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(Icon::new(IconName::Copy))
+                                            .tooltip(s.insp_copy_handle_name)
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    n.clone(),
+                                                ));
+                                                this.notify_info(
+                                                    tr(this.prefs.language).notif_copied_value,
+                                                    window,
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                }),
+                        ),
                 )
                 .child(
                     div()
@@ -2112,6 +2187,7 @@ pub fn show_file_lock_dialog(
 
         let is_scanning = state.scanning;
         let find_label = s.dlg_file_lock_find;
+        let st_close = state_entity.clone();
 
         dialog
             .title(s.dlg_file_lock_title)
@@ -2121,6 +2197,11 @@ pub fn show_file_lock_dialog(
             // `on_ok` so `gpui-component`'s default `Confirm` handler never auto-closes the
             // dialog before the user sees the scan results.
             .on_ok(|_, _, _| false)
+            .on_close(move |_, _, cx| {
+                st_close.update(cx, |st, _| {
+                    st.closed = true;
+                });
+            })
             .footer(move |_, cancel, window, cx| {
                 let in_find = in_find.clone();
                 let st_find = st_find.clone();
@@ -2187,6 +2268,8 @@ fn render_file_lock_result_row(
     let app_inspect = app_entity.clone();
     let app_kill = app_entity;
     let name_kill = proc_name.clone();
+    let st_inspect = state_entity.clone();
+    let can_kill_locker = pid > 4 && pid != std::process::id();
 
     v_flex()
         .w_full()
@@ -2252,15 +2335,19 @@ fn render_file_lock_result_row(
                                 .xsmall()
                                 .label(s.dlg_file_lock_inspect)
                                 .on_click(move |_, window, cx| {
+                                    st_inspect.update(cx, |st, _| {
+                                        st.closed = true;
+                                    });
                                     window.close_dialog(cx);
                                     app_inspect.update(cx, |this, cx| {
-                                        this.inspect_pid_handles(pid, cx);
+                                        this.inspect_pid_handles(pid, window, cx);
                                     });
                                 }),
                         )
                         .child(
                             Button::new(("fl-kill", idx))
                                 .xsmall()
+                                .disabled(!can_kill_locker)
                                 .map(|b| if is_exp { b.primary() } else { b.danger() })
                                 .label(if is_exp {
                                     s.restart_explorer
@@ -2271,13 +2358,13 @@ fn render_file_lock_result_row(
                                     let path_again = path_input.read(cx).value().to_string();
                                     let st_clone = state_entity.clone();
                                     app_kill.update(cx, |this, cx| {
-                                        if is_exp {
-                                            this.action_restart_explorer(pid, window, cx);
-                                        } else {
-                                            this.action_kill(pid, name_kill.clone(), window, cx);
-                                        }
-                                        this.schedule_file_lock_rescan(
-                                            path_again, st_clone, window, cx,
+                                        this.kill_file_locker_and_rescan(
+                                            pid,
+                                            name_kill.clone(),
+                                            path_again,
+                                            st_clone,
+                                            window,
+                                            cx,
                                         );
                                     });
                                 }),
@@ -2368,6 +2455,29 @@ fn badge_pill(
         .font_weight(gpui::FontWeight::MEDIUM)
         .text_color(fg)
         .child(label.into())
+}
+
+/// Truncating badge pill safe for constrained `flex_1` rows (uses [`ellipsis_text`] so long
+/// localized labels such as Russian kernel wait reasons never push sibling columns off-screen).
+fn badge_pill_truncating(
+    label: impl Into<gpui::SharedString>,
+    fg: Hsla,
+    bg: Hsla,
+    p: &ThemePalette,
+) -> impl IntoElement {
+    div()
+        .min_w_0()
+        .max_w_full()
+        .overflow_hidden()
+        .px_1p5()
+        .py(px(1.0))
+        .rounded(p.radius_badge)
+        .bg(bg)
+        .font_features(tabular_font_features())
+        .text_size(px(10.0))
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .text_color(fg)
+        .child(ellipsis_text(label))
 }
 
 fn muted_notice(text: impl Into<gpui::SharedString>, p: &ThemePalette) -> impl IntoElement {

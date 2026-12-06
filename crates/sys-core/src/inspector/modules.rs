@@ -30,8 +30,8 @@ use windows_sys::Win32::Security::WinTrust::{
     WTHelperProvDataFromStateData, WinVerifyTrust,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    OPEN_EXISTING,
+    CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_BEGIN, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, OPEN_EXISTING, SetFilePointerEx,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, MODULEENTRY32W, Module32FirstW, Module32NextW, TH32CS_SNAPMODULE,
@@ -113,7 +113,7 @@ impl SigCacheKey {
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .map_or(0, |d| d.as_secs());
         Some(Self {
-            path_lower: path.to_string_lossy().to_ascii_lowercase(),
+            path_lower: path.to_string_lossy().to_lowercase(),
             file_len: meta.len(),
             modified_secs,
         })
@@ -136,8 +136,12 @@ impl SignatureCache {
     /// Returns a cached [`SignatureStatus`] without touching crypto APIs if already verified.
     #[must_use]
     pub fn get(&self, path: &Path) -> Option<SignatureStatus> {
+        let entries = self.entries.read();
+        if entries.is_empty() {
+            return None;
+        }
         let key = SigCacheKey::from_path(path)?;
-        self.entries.read().get(&key).cloned()
+        entries.get(&key).cloned()
     }
 
     /// Returns the cached status or runs offline `WinVerifyTrust` + catalog verification and caches it.
@@ -235,7 +239,7 @@ fn enumerate_via_toolhelp(pid: u32) -> Result<Vec<ModuleInfo>> {
     loop {
         let name = from_wide_null(&entry.szModule);
         let path_str = from_wide_null(&entry.szExePath);
-        let path = PathBuf::from(&path_str);
+        let path = normalize_module_path(&path_str);
         let signature = cache.get(&path).unwrap_or(SignatureStatus::Pending);
 
         modules.push(ModuleInfo {
@@ -258,7 +262,7 @@ fn enumerate_via_toolhelp(pid: u32) -> Result<Vec<ModuleInfo>> {
         }
     }
 
-    modules.sort_by_key(|m| m.base_address);
+    sort_and_dedup_modules(&mut modules);
     Ok(modules)
 }
 
@@ -318,7 +322,7 @@ fn enumerate_via_psapi(pid: u32) -> Result<Vec<ModuleInfo>> {
         } else {
             String::new()
         };
-        let path = PathBuf::from(&path_str);
+        let path = normalize_module_path(&path_str);
         let name = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -360,8 +364,46 @@ fn enumerate_via_psapi(pid: u32) -> Result<Vec<ModuleInfo>> {
         });
     }
 
-    modules.sort_by_key(|m| m.base_address);
+    sort_and_dedup_modules(&mut modules);
     Ok(modules)
+}
+
+/// Normalizes NT-prefixed module paths (`\??\C:\...`, `\SystemRoot\...`, `\\?\C:\...`)
+/// into standard Win32 paths so metadata & `WinVerifyTrust` lookups always succeed.
+fn normalize_module_path(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix(r"\??\") {
+        return PathBuf::from(rest);
+    }
+    if let Some(rest) = trimmed.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{rest}"));
+    }
+    if let Some(rest) = trimmed.strip_prefix(r"\\?\") {
+        return PathBuf::from(rest);
+    }
+    if trimmed
+        .as_bytes()
+        .get(..12)
+        .is_some_and(|p| p.eq_ignore_ascii_case(br"\systemroot\"))
+    {
+        let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+        let root_trimmed = root.trim_end_matches('\\');
+        return PathBuf::from(format!(r"{root_trimmed}\{}", &trimmed[12..]));
+    }
+    PathBuf::from(trimmed)
+}
+
+/// Sorts modules by ascending `base_address` and removes duplicate mappings at identical base
+/// addresses (common on 32-bit WoW64 processes when `TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32`
+/// returns the main executable in both the 64-bit and 32-bit module lists).
+fn sort_and_dedup_modules(modules: &mut Vec<ModuleInfo>) {
+    modules.sort_by(|a, b| {
+        a.base_address
+            .cmp(&b.base_address)
+            .then_with(|| b.size_bytes.cmp(&a.size_bytes))
+            .then_with(|| b.path.as_os_str().len().cmp(&a.path.as_os_str().len()))
+    });
+    modules.dedup_by_key(|m| m.base_address);
 }
 
 /// Resolves a virtual address inside a process to `module.dll+0xOFFSET` using `modules`
@@ -509,12 +551,22 @@ fn verify_via_catalog(wide_path: &[u16]) -> Option<SignatureStatus> {
 
     // Try SHA256 catalog database first (Windows 8+/10/11 standard), then SHA1 fallback.
     let sha256_wide = to_wide_null("SHA256");
+    let mut first_error: Option<SignatureStatus> = None;
     for algo_ptr in [sha256_wide.as_ptr(), null()] {
+        // SAFETY: Reset file pointer to byte 0 before hashing so fallback passes never read at EOF.
+        unsafe {
+            SetFilePointerEx(file_handle.raw(), 0, null_mut(), FILE_BEGIN);
+        }
         if let Some(status) = verify_via_catalog_algo(wide_path, file_handle.raw(), algo_ptr) {
-            return Some(status);
+            if matches!(status, SignatureStatus::Verified { .. }) {
+                return Some(status);
+            }
+            if first_error.is_none() {
+                first_error = Some(status);
+            }
         }
     }
-    None
+    first_error
 }
 
 fn verify_via_catalog_algo(
@@ -567,49 +619,6 @@ fn verify_via_catalog_algo(
     }
     hash.truncate(hash_len as usize);
 
-    let mut prev_cat: isize = 0;
-    // SAFETY: Enumerates first matching Windows catalog containing `hash`.
-    let cat_ctx = unsafe {
-        CryptCATAdminEnumCatalogFromHash(
-            admin.0,
-            hash.as_ptr(),
-            hash.len() as u32,
-            0,
-            &mut prev_cat,
-        )
-    };
-    if cat_ctx == 0 {
-        return None;
-    }
-
-    struct CatCtxGuard {
-        admin: isize,
-        ctx: isize,
-    }
-    impl Drop for CatCtxGuard {
-        fn drop(&mut self) {
-            if self.ctx != 0 {
-                // SAFETY: Releases catalog handle returned by `CryptCATAdminEnumCatalogFromHash`.
-                unsafe {
-                    CryptCATAdminReleaseCatalogContext(self.admin, self.ctx, 0);
-                }
-            }
-        }
-    }
-    let ctx_guard = CatCtxGuard {
-        admin: admin.0,
-        ctx: cat_ctx,
-    };
-
-    let mut cat_info = CATALOG_INFO {
-        cbStruct: size_of::<CATALOG_INFO>() as u32,
-        wszCatalogFile: [0u16; 260],
-    };
-    // SAFETY: `cat_info.cbStruct` is initialized properly.
-    if unsafe { CryptCATCatalogInfoFromContext(ctx_guard.ctx, &mut cat_info, 0) } == 0 {
-        return None;
-    }
-
     let mut tag_hex = String::with_capacity(hash.len() * 2);
     for b in &hash {
         use std::fmt::Write as _;
@@ -617,67 +626,115 @@ fn verify_via_catalog_algo(
     }
     let wide_tag = to_wide_null(&tag_hex);
 
-    let mut wci = WINTRUST_CATALOG_INFO {
-        cbStruct: size_of::<WINTRUST_CATALOG_INFO>() as u32,
-        dwCatalogVersion: 0,
-        pcwszCatalogFilePath: cat_info.wszCatalogFile.as_ptr(),
-        pcwszMemberTag: wide_tag.as_ptr(),
-        pcwszMemberFilePath: wide_path.as_ptr(),
-        hMemberFile: file_handle,
-        pbCalculatedFileHash: hash.as_mut_ptr(),
-        cbCalculatedFileHash: hash.len() as u32,
-        pcCatalogContext: null_mut(),
-        hCatAdmin: admin.0,
-    };
-    let mut wtd = WINTRUST_DATA {
-        cbStruct: size_of::<WINTRUST_DATA>() as u32,
-        pPolicyCallbackData: null_mut(),
-        pSIPClientData: null_mut(),
-        dwUIChoice: WTD_UI_NONE,
-        fdwRevocationChecks: WTD_REVOKE_NONE,
-        dwUnionChoice: WTD_CHOICE_CATALOG,
-        Anonymous: WINTRUST_DATA_0 { pCatalog: &mut wci },
-        dwStateAction: WTD_STATEACTION_VERIFY,
-        hWVTStateData: null_mut(),
-        pwszURLReference: null_mut(),
-        dwProvFlags: WTD_CACHE_ONLY_URL_RETRIEVAL | WTD_REVOCATION_CHECK_NONE,
-        dwUIContext: 0,
-        pSignatureSettings: null_mut(),
-    };
+    // Enumerate all catalogs containing `hash` so a superseded/expired catalog never masks a
+    // valid current Windows catalog. Passing a prior handle via `&mut prev_cat` transfers
+    // ownership to `CryptCATAdminEnumCatalogFromHash` (which releases it internally even when
+    // returning 0); `unconsumed_cat` tracks only a live handle not yet passed back to Windows.
+    let mut unconsumed_cat: isize = 0;
+    let mut first_err: Option<SignatureStatus> = None;
+    for _ in 0..16 {
+        let mut prev_cat = unconsumed_cat;
+        unconsumed_cat = 0;
+        // SAFETY: Enumerates next matching catalog containing `hash`; consumes & frees `prev_cat`.
+        let cat_ctx = unsafe {
+            CryptCATAdminEnumCatalogFromHash(
+                admin.0,
+                hash.as_ptr(),
+                hash.len() as u32,
+                0,
+                &mut prev_cat,
+            )
+        };
+        if cat_ctx == 0 {
+            break;
+        }
+        unconsumed_cat = cat_ctx;
 
-    let mut action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
-    // SAFETY: All pointers in `wci` and `wtd` remain live across `VERIFY` and `CLOSE`.
-    let status = unsafe {
-        WinVerifyTrust(
-            INVALID_HANDLE_VALUE,
-            &mut action,
-            (&mut wtd as *mut WINTRUST_DATA).cast::<c_void>(),
-        )
-    };
-    let signer = if status == 0 {
-        extract_signer_from_state(wtd.hWVTStateData)
-    } else {
-        None
-    };
+        let mut cat_info = CATALOG_INFO {
+            cbStruct: size_of::<CATALOG_INFO>() as u32,
+            wszCatalogFile: [0u16; 260],
+        };
+        // SAFETY: `cat_info.cbStruct` is initialized properly.
+        if unsafe { CryptCATCatalogInfoFromContext(cat_ctx, &mut cat_info, 0) } == 0 {
+            continue;
+        }
 
-    wtd.dwStateAction = WTD_STATEACTION_CLOSE;
-    // SAFETY: Paired cleanup for `WTD_STATEACTION_VERIFY`.
-    unsafe {
-        WinVerifyTrust(
-            INVALID_HANDLE_VALUE,
-            &mut action,
-            (&mut wtd as *mut WINTRUST_DATA).cast::<c_void>(),
-        );
+        let mut wci = WINTRUST_CATALOG_INFO {
+            cbStruct: size_of::<WINTRUST_CATALOG_INFO>() as u32,
+            dwCatalogVersion: 0,
+            pcwszCatalogFilePath: cat_info.wszCatalogFile.as_ptr(),
+            pcwszMemberTag: wide_tag.as_ptr(),
+            pcwszMemberFilePath: wide_path.as_ptr(),
+            hMemberFile: file_handle,
+            pbCalculatedFileHash: hash.as_mut_ptr(),
+            cbCalculatedFileHash: hash.len() as u32,
+            pcCatalogContext: null_mut(),
+            hCatAdmin: admin.0,
+        };
+        let mut wtd = WINTRUST_DATA {
+            cbStruct: size_of::<WINTRUST_DATA>() as u32,
+            pPolicyCallbackData: null_mut(),
+            pSIPClientData: null_mut(),
+            dwUIChoice: WTD_UI_NONE,
+            fdwRevocationChecks: WTD_REVOKE_NONE,
+            dwUnionChoice: WTD_CHOICE_CATALOG,
+            Anonymous: WINTRUST_DATA_0 { pCatalog: &mut wci },
+            dwStateAction: WTD_STATEACTION_VERIFY,
+            hWVTStateData: null_mut(),
+            pwszURLReference: null_mut(),
+            dwProvFlags: WTD_CACHE_ONLY_URL_RETRIEVAL | WTD_REVOCATION_CHECK_NONE,
+            dwUIContext: 0,
+            pSignatureSettings: null_mut(),
+        };
+
+        let mut action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+        // SAFETY: All pointers in `wci` and `wtd` remain live across `VERIFY` and `CLOSE`.
+        let status = unsafe {
+            WinVerifyTrust(
+                INVALID_HANDLE_VALUE,
+                &mut action,
+                (&mut wtd as *mut WINTRUST_DATA).cast::<c_void>(),
+            )
+        };
+        let signer = if status == 0 {
+            extract_signer_from_state(wtd.hWVTStateData)
+        } else {
+            None
+        };
+
+        wtd.dwStateAction = WTD_STATEACTION_CLOSE;
+        // SAFETY: Paired cleanup for `WTD_STATEACTION_VERIFY`.
+        unsafe {
+            WinVerifyTrust(
+                INVALID_HANDLE_VALUE,
+                &mut action,
+                (&mut wtd as *mut WINTRUST_DATA).cast::<c_void>(),
+            );
+        }
+
+        if status == 0 {
+            // SAFETY: Returning early — release `unconsumed_cat` explicitly.
+            unsafe {
+                CryptCATAdminReleaseCatalogContext(admin.0, unconsumed_cat, 0);
+            }
+            return Some(SignatureStatus::Verified {
+                signer,
+                catalog_signed: true,
+            });
+        }
+
+        if first_err.is_none() {
+            first_err = Some(map_trust_error(status));
+        }
     }
 
-    if status == 0 {
-        Some(SignatureStatus::Verified {
-            signer,
-            catalog_signed: true,
-        })
-    } else {
-        Some(map_trust_error(status))
+    if unconsumed_cat != 0 {
+        // SAFETY: Loop capped at 16 iterations while holding a live unconsumed handle — release it.
+        unsafe {
+            CryptCATAdminReleaseCatalogContext(admin.0, unconsumed_cat, 0);
+        }
     }
+    first_err
 }
 
 fn extract_signer_from_state(state_data: HANDLE) -> Option<String> {
@@ -798,5 +855,64 @@ mod tests {
         let status = verify_file_signature(&tmp);
         let _ = std::fs::remove_file(&tmp);
         assert_eq!(status, SignatureStatus::Unsigned);
+    }
+
+    #[test]
+    fn normalizes_nt_module_paths_and_deduplicates_wow64_modules() {
+        assert_eq!(
+            normalize_module_path(r"\??\C:\Windows\System32\ntdll.dll"),
+            PathBuf::from(r"C:\Windows\System32\ntdll.dll")
+        );
+        let sysroot = normalize_module_path(r"\SystemRoot\System32\ntdll.dll");
+        assert!(
+            sysroot
+                .to_string_lossy()
+                .to_ascii_lowercase()
+                .ends_with(r"\system32\ntdll.dll"),
+            "unexpected normalized SystemRoot path: {sysroot:?}"
+        );
+        // Non-ASCII short/long strings must never panic in `normalize_module_path`.
+        assert_eq!(
+            normalize_module_path(r"C:\Папка\тест.dll"),
+            PathBuf::from(r"C:\Папка\тест.dll")
+        );
+
+        let syswow_cmd = Path::new(r"C:\Windows\SysWOW64\cmd.exe");
+        if !syswow_cmd.exists() {
+            return;
+        }
+        let mut child = std::process::Command::new(syswow_cmd)
+            .args(["/C", "ping -n 15 127.0.0.1 >NUL"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn SysWOW64 cmd.exe");
+        let pid = child.id();
+        std::thread::sleep(Duration::from_millis(120));
+
+        let mods = enumerate_process_modules(pid);
+        let _ = crate::process::kill_process_tree(pid);
+        let _ = child.kill();
+        let _ = child.wait();
+        let mods = mods.expect("enumerate WoW64 modules");
+        assert!(!mods.is_empty());
+        assert!(
+            mods.iter().any(|m| m
+                .path
+                .to_string_lossy()
+                .to_ascii_lowercase()
+                .contains("syswow64")),
+            "WoW64 modules must include SysWOW64 32-bit images"
+        );
+        // Base addresses must be strictly increasing (zero duplicate entries!).
+        for pair in mods.windows(2) {
+            assert!(
+                pair[0].base_address < pair[1].base_address,
+                "duplicate/unsorted module base_address: {:?} vs {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
     }
 }

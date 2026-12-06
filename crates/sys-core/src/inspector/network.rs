@@ -164,7 +164,12 @@ pub fn parse_port_query(query: &str) -> Option<u16> {
     let trimmed = query.trim();
     let digits = if let Some(rest) = trimmed.strip_prefix(':') {
         rest.trim()
-    } else if trimmed.len() > 5 && trimmed[..5].eq_ignore_ascii_case("port:") {
+    } else if trimmed
+        .as_bytes()
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"port:"))
+    {
+        // SAFETY: `prefix` matched 5 ASCII bytes (`"port:"`), so index 5 is a UTF-8 char boundary.
         trimmed[5..].trim()
     } else {
         return None;
@@ -458,6 +463,12 @@ mod tests {
         assert_eq!(parse_port_query(":abc"), None);
         assert_eq!(parse_port_query("chrome"), None);
         assert_eq!(parse_port_query("3000"), None);
+        // Non-ASCII / Cyrillic / emoji inputs whose byte length >= 6 must never panic on char boundaries.
+        assert_eq!(parse_port_query("абв"), None);
+        assert_eq!(parse_port_query("проводник"), None);
+        assert_eq!(parse_port_query("тест"), None);
+        assert_eq!(parse_port_query("порт:3000"), None);
+        assert_eq!(parse_port_query("🚀abc"), None);
     }
 
     #[test]

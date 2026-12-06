@@ -269,7 +269,11 @@ pub enum LoadState<T> {
 pub struct InspectorState {
     pub active_tab: InspectorTab,
     pub target_key: Option<ProcessKey>,
-    pub request_gen: u64,
+    pub overview_gen: u64,
+    pub threads_gen: u64,
+    pub modules_gen: u64,
+    pub sockets_gen: u64,
+    pub handles_gen: u64,
     pub peb: LoadState<PebInfo>,
     pub token: LoadState<TokenInfo>,
     pub threads: LoadState<Vec<ThreadInfo>>,
@@ -285,9 +289,13 @@ pub struct InspectorState {
 
 impl InspectorState {
     /// Resets per-process payload data for a newly selected process while preserving the
-    /// user's chosen inspector tab and handle filter.
-    pub fn reset_for_target(&mut self, key: Option<ProcessKey>) -> u64 {
-        self.request_gen = self.request_gen.wrapping_add(1);
+    /// user's chosen inspector tab and handle filter, invalidating all in-flight per-tab loads.
+    pub fn reset_for_target(&mut self, key: Option<ProcessKey>) {
+        self.overview_gen = self.overview_gen.wrapping_add(1);
+        self.threads_gen = self.threads_gen.wrapping_add(1);
+        self.modules_gen = self.modules_gen.wrapping_add(1);
+        self.sockets_gen = self.sockets_gen.wrapping_add(1);
+        self.handles_gen = self.handles_gen.wrapping_add(1);
         self.target_key = key;
         self.peb = LoadState::Idle;
         self.token = LoadState::Idle;
@@ -299,13 +307,39 @@ impl InspectorState {
         self.handles = LoadState::Idle;
         self.env_expanded = false;
         self.privs_expanded = false;
-        self.request_gen
+    }
+
+    pub fn next_overview_gen(&mut self) -> u64 {
+        self.overview_gen = self.overview_gen.wrapping_add(1);
+        self.overview_gen
+    }
+
+    pub fn next_threads_gen(&mut self) -> u64 {
+        self.threads_gen = self.threads_gen.wrapping_add(1);
+        self.threads_gen
+    }
+
+    pub fn next_modules_gen(&mut self) -> u64 {
+        self.modules_gen = self.modules_gen.wrapping_add(1);
+        self.modules_gen
+    }
+
+    pub fn next_sockets_gen(&mut self) -> u64 {
+        self.sockets_gen = self.sockets_gen.wrapping_add(1);
+        self.sockets_gen
+    }
+
+    pub fn next_handles_gen(&mut self) -> u64 {
+        self.handles_gen = self.handles_gen.wrapping_add(1);
+        self.handles_gen
     }
 }
 
 /// Shared mutable entity state for the `"Who locks this file?"` native `Dialog`.
 #[derive(Debug, Clone, Default)]
 pub struct FileLockFinderState {
+    pub scan_gen: u64,
+    pub closed: bool,
     pub scanning: bool,
     pub results: Option<Vec<FileLockerInfo>>,
     pub error: Option<String>,
@@ -1385,14 +1419,13 @@ impl RustMgrApp {
         let Some(sel) = key else {
             return;
         };
-        let req_gen = self.inspector.request_gen;
         let pid = sel.pid;
 
         // Always load Overview (PEB + Token) when idle so the Overview cards populate immediately.
         if matches!(self.inspector.peb, LoadState::Idle)
             && matches!(self.inspector.token, LoadState::Idle)
         {
-            self.load_inspector_overview(pid, req_gen, cx);
+            self.load_inspector_overview(pid, cx);
         }
 
         // Also eagerly load the currently selected non-Overview tab if it is Idle.
@@ -1400,22 +1433,22 @@ impl RustMgrApp {
             InspectorTab::Overview => {}
             InspectorTab::Threads => {
                 if matches!(self.inspector.threads, LoadState::Idle) {
-                    self.load_inspector_threads(pid, req_gen, true, cx);
+                    self.load_inspector_threads(pid, true, cx);
                 }
             }
             InspectorTab::Modules => {
                 if matches!(self.inspector.modules, LoadState::Idle) {
-                    self.load_inspector_modules(pid, req_gen, cx);
+                    self.load_inspector_modules(pid, cx);
                 }
             }
             InspectorTab::Network => {
                 if matches!(self.inspector.sockets, LoadState::Idle) {
-                    self.load_inspector_sockets(pid, req_gen, cx);
+                    self.load_inspector_sockets(pid, cx);
                 }
             }
             InspectorTab::Handles => {
                 if matches!(self.inspector.handles, LoadState::Idle) {
-                    self.load_inspector_handles(pid, req_gen, cx);
+                    self.load_inspector_handles(pid, cx);
                 }
             }
         }
@@ -1432,23 +1465,25 @@ impl RustMgrApp {
     }
 
     /// Forces a fresh off-UI refresh of the active Deep Process Inspector tab.
+    /// Each per-tab loader bumps its own monotonic generation so stale in-flight requests
+    /// (including streaming module signature verification batches) are discarded cleanly.
     pub(crate) fn refresh_active_inspector_tab(&mut self, cx: &mut Context<Self>) {
         let Some(sel) = self.selected_process else {
             return;
         };
         let pid = sel.pid;
-        let req_gen = self.inspector.request_gen;
         match self.inspector.active_tab {
-            InspectorTab::Overview => self.load_inspector_overview(pid, req_gen, cx),
-            InspectorTab::Threads => self.load_inspector_threads(pid, req_gen, false, cx),
-            InspectorTab::Modules => self.load_inspector_modules(pid, req_gen, cx),
-            InspectorTab::Network => self.load_inspector_sockets(pid, req_gen, cx),
-            InspectorTab::Handles => self.load_inspector_handles(pid, req_gen, cx),
+            InspectorTab::Overview => self.load_inspector_overview(pid, cx),
+            InspectorTab::Threads => self.load_inspector_threads(pid, false, cx),
+            InspectorTab::Modules => self.load_inspector_modules(pid, cx),
+            InspectorTab::Network => self.load_inspector_sockets(pid, cx),
+            InspectorTab::Handles => self.load_inspector_handles(pid, cx),
         }
         cx.notify();
     }
 
-    fn load_inspector_overview(&mut self, pid: u32, req_gen: u64, cx: &mut Context<Self>) {
+    fn load_inspector_overview(&mut self, pid: u32, cx: &mut Context<Self>) {
+        let req_gen = self.inspector.next_overview_gen();
         self.inspector.peb = LoadState::Loading;
         self.inspector.token = LoadState::Loading;
         cx.spawn(async move |this, cx| {
@@ -1457,7 +1492,7 @@ impl RustMgrApp {
                 .spawn(async move { (inspect_peb(pid), inspect_token(pid)) })
                 .await;
             let _ = this.update(cx, |app, cx| {
-                if app.inspector.request_gen != req_gen {
+                if app.inspector.overview_gen != req_gen {
                     return;
                 }
                 app.inspector.peb = map_sys_result(peb_res);
@@ -1468,13 +1503,8 @@ impl RustMgrApp {
         .detach();
     }
 
-    fn load_inspector_threads(
-        &mut self,
-        pid: u32,
-        req_gen: u64,
-        auto_followup: bool,
-        cx: &mut Context<Self>,
-    ) {
+    fn load_inspector_threads(&mut self, pid: u32, auto_followup: bool, cx: &mut Context<Self>) {
+        let req_gen = self.inspector.next_threads_gen();
         if matches!(self.inspector.threads, LoadState::Idle) {
             self.inspector.threads = LoadState::Loading;
         }
@@ -1503,7 +1533,7 @@ impl RustMgrApp {
 
             let should_schedule_followup = this
                 .update(cx, |app, cx| {
-                    if app.inspector.request_gen != req_gen {
+                    if app.inspector.threads_gen != req_gen {
                         return false;
                     }
                     match res {
@@ -1526,11 +1556,11 @@ impl RustMgrApp {
             if should_schedule_followup {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
                 let _ = this.update(cx, |app, cx| {
-                    if app.inspector.request_gen == req_gen
+                    if app.inspector.threads_gen == req_gen
                         && app.inspector.active_tab == InspectorTab::Threads
                         && app.selected_process.is_some_and(|k| k.pid == pid)
                     {
-                        app.load_inspector_threads(pid, req_gen, false, cx);
+                        app.load_inspector_threads(pid, false, cx);
                     }
                 });
             }
@@ -1538,7 +1568,8 @@ impl RustMgrApp {
         .detach();
     }
 
-    fn load_inspector_modules(&mut self, pid: u32, req_gen: u64, cx: &mut Context<Self>) {
+    fn load_inspector_modules(&mut self, pid: u32, cx: &mut Context<Self>) {
+        let req_gen = self.inspector.next_modules_gen();
         self.inspector.modules = LoadState::Loading;
         self.inspector.modules_sig_verifying = false;
 
@@ -1549,7 +1580,7 @@ impl RustMgrApp {
                 .await;
 
             let pending_paths: Vec<(usize, PathBuf)> = match this.update(cx, |app, cx| {
-                if app.inspector.request_gen != req_gen {
+                if app.inspector.modules_gen != req_gen {
                     return Vec::new();
                 }
                 match enum_res {
@@ -1607,7 +1638,7 @@ impl RustMgrApp {
             while let Ok(batch) = sig_rx.recv_async().await {
                 let keep_going = this
                     .update(cx, |app, cx| {
-                        if app.inspector.request_gen != req_gen {
+                        if app.inspector.modules_gen != req_gen {
                             return false;
                         }
                         if let LoadState::Loaded(ref mut mods) = app.inspector.modules {
@@ -1627,7 +1658,7 @@ impl RustMgrApp {
             }
 
             let _ = this.update(cx, |app, cx| {
-                if app.inspector.request_gen == req_gen {
+                if app.inspector.modules_gen == req_gen {
                     app.inspector.modules_sig_verifying = false;
                     cx.notify();
                 }
@@ -1636,7 +1667,8 @@ impl RustMgrApp {
         .detach();
     }
 
-    fn load_inspector_sockets(&mut self, pid: u32, req_gen: u64, cx: &mut Context<Self>) {
+    fn load_inspector_sockets(&mut self, pid: u32, cx: &mut Context<Self>) {
+        let req_gen = self.inspector.next_sockets_gen();
         self.inspector.sockets = LoadState::Loading;
         cx.spawn(async move |this, cx| {
             let sockets = cx
@@ -1644,7 +1676,7 @@ impl RustMgrApp {
                 .spawn(async move { enumerate_process_sockets(pid) })
                 .await;
             let _ = this.update(cx, |app, cx| {
-                if app.inspector.request_gen != req_gen {
+                if app.inspector.sockets_gen != req_gen {
                     return;
                 }
                 app.inspector.sockets = LoadState::Loaded(sockets);
@@ -1654,7 +1686,8 @@ impl RustMgrApp {
         .detach();
     }
 
-    fn load_inspector_handles(&mut self, pid: u32, req_gen: u64, cx: &mut Context<Self>) {
+    fn load_inspector_handles(&mut self, pid: u32, cx: &mut Context<Self>) {
+        let req_gen = self.inspector.next_handles_gen();
         self.inspector.handles = LoadState::Loading;
         cx.spawn(async move |this, cx| {
             let res = cx
@@ -1662,7 +1695,7 @@ impl RustMgrApp {
                 .spawn(async move { enumerate_process_handles(pid) })
                 .await;
             let _ = this.update(cx, |app, cx| {
-                if app.inspector.request_gen != req_gen {
+                if app.inspector.handles_gen != req_gen {
                     return;
                 }
                 app.inspector.handles = map_sys_result(res);
@@ -1672,8 +1705,15 @@ impl RustMgrApp {
         .detach();
     }
 
-    /// Selects `pid` on the Processes tab and opens the Inspector directly on the Handles tab.
-    pub(crate) fn inspect_pid_handles(&mut self, pid: u32, cx: &mut Context<Self>) {
+    /// Selects `pid` on the Processes tab, ensures its row is visible (clearing active search
+    /// filter, expanding its group / tree ancestors, and scrolling it into view), and opens the
+    /// Deep Process Inspector directly on the Handles tab.
+    pub(crate) fn inspect_pid_handles(
+        &mut self,
+        pid: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.active_tab = ActiveTab::Processes;
         if self.prefs.less_details {
             self.prefs.less_details = false;
@@ -1684,9 +1724,75 @@ impl RustMgrApp {
             self.prefs.save();
         }
         self.inspector.active_tab = InspectorTab::Handles;
-        if let Some(proc) = self.snapshot.processes.iter().find(|p| p.pid == pid) {
-            let key = proc.key();
-            self.select_process_row(Some(key), Some(pid), None, None, cx);
+        // Force a fresh handle scan even when the target PID was already selected earlier.
+        self.inspector.handles = LoadState::Idle;
+
+        // Pull latest snapshot if `pid` isn't in our current snapshot yet (e.g. just spawned).
+        if !self.snapshot.processes.iter().any(|p| p.pid == pid) {
+            self.snapshot = self.poller.snapshot();
+        }
+
+        let Some(proc_info) = self
+            .snapshot
+            .processes
+            .iter()
+            .find(|p| p.pid == pid)
+            .cloned()
+        else {
+            let msg = format!(
+                "{}: PID {pid}",
+                tr(self.prefs.language).notif_process_exited
+            );
+            self.notify_error(msg, window, cx);
+            return;
+        };
+
+        let key = proc_info.key();
+
+        // Clear any active search filter so the inspected process is guaranteed visible.
+        if !self.search_query.is_empty() {
+            self.search_query = SharedString::default();
+            self.port_search_cache = None;
+            self.search_input
+                .update(cx, |inp, cx| inp.set_value("", window, cx));
+        }
+
+        // Expand its executable group in Grouped mode so individual child rows are visible.
+        let group_key = proc_info.name.to_ascii_lowercase();
+        self.expanded_groups.insert(group_key);
+
+        // Expand any collapsed tree ancestors in Tree mode.
+        let mut cursor_ppid = proc_info.parent_pid;
+        let mut hops = 0usize;
+        while cursor_ppid != 0 && hops < 64 {
+            hops += 1;
+            if let Some(parent) = self
+                .snapshot
+                .processes
+                .iter()
+                .find(|p| p.pid == cursor_ppid)
+            {
+                self.collapsed_tree_nodes.remove(&parent.key());
+                if parent.parent_pid == cursor_ppid {
+                    break;
+                }
+                cursor_ppid = parent.parent_pid;
+            } else {
+                break;
+            }
+        }
+
+        self.pinned_anchor = None;
+        self.projected_dirty = true;
+        self.ensure_projected();
+
+        let target = PinnedTarget::Process(key);
+        let row_idx =
+            find_target_row_index(&self.projected.rows, &self.snapshot.processes, &target);
+        self.select_process_row(Some(key), Some(pid), None, row_idx, cx);
+        if let Some(idx) = row_idx {
+            self.scroll_handle
+                .scroll_to_item(idx, gpui::ScrollStrategy::Center);
         }
         cx.notify();
     }
@@ -1786,6 +1892,9 @@ impl RustMgrApp {
     // --- "Who locks this file?" Dialog & Background Scanner ---
 
     pub(crate) fn open_file_lock_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if window.has_active_dialog(cx) {
+            return;
+        }
         let placeholder = tr(self.prefs.language).dlg_file_lock_placeholder;
         let path_input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
         let state_entity = cx.new(|_| FileLockFinderState::default());
@@ -1799,6 +1908,10 @@ impl RustMgrApp {
             window,
             move |this, input, event: &InputEvent, window, cx| {
                 if matches!(event, InputEvent::PressEnter { .. }) {
+                    let st = state_for_enter.read(cx);
+                    if st.scanning || st.closed {
+                        return;
+                    }
                     let raw = input.read(cx).value().to_string();
                     this.run_file_lock_scan(raw, state_for_enter.clone(), window, cx);
                 }
@@ -1818,21 +1931,75 @@ impl RustMgrApp {
         window.refresh();
     }
 
-    /// Schedules a delayed re-scan after terminating a locking process so `TerminateProcess`
-    /// completes before Restart Manager / handle scan runs again.
-    pub(crate) fn schedule_file_lock_rescan(
+    /// Terminates (or safely restarts `explorer.exe`) a locking process off-UI and, ONLY if the
+    /// termination succeeded and the File Lock dialog is still open, waits briefly for handles to
+    /// release and re-runs the scan cleanly without racing the kill operation.
+    pub(crate) fn kill_file_locker_and_rescan(
         &mut self,
+        pid: u32,
+        name: String,
         raw_path: String,
         state_entity: Entity<FileLockFinderState>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let is_exp = is_windows_explorer(&name);
+        let s = tr(self.prefs.language);
+        let label = if is_exp {
+            s.restart_explorer.to_string()
+        } else {
+            format!("{} {name}", s.end_task)
+        };
+        let ok_msg = if is_exp {
+            s.notif_explorer_restarted.to_string()
+        } else {
+            format!("{}: {name} (PID {pid})", s.notif_terminated)
+        };
         let window_handle = window.window_handle();
+        let settle_delay = if is_exp {
+            Duration::from_millis(600)
+        } else {
+            Duration::from_millis(200)
+        };
+
         cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(250))
+            let outcome: Result<String, String> = cx
+                .background_executor()
+                .spawn(async move {
+                    let res = if is_exp {
+                        restart_explorer(pid)
+                    } else {
+                        kill_process(pid)
+                    };
+                    res.map(|()| ok_msg).map_err(|e| e.to_string())
+                })
                 .await;
+
+            let succeeded = cx
+                .update_window(window_handle, |_, window, cx| {
+                    let ok = outcome.is_ok();
+                    let _ = this.update(cx, |app, cx| match outcome {
+                        Ok(msg) => {
+                            app.poller.refresh_now();
+                            app.notify_info(msg, window, cx);
+                        }
+                        Err(err) => {
+                            app.notify_error(format!("{label}: {err}"), window, cx);
+                        }
+                    });
+                    ok && !state_entity.read(cx).closed
+                })
+                .unwrap_or(false);
+
+            if !succeeded {
+                return;
+            }
+
+            cx.background_executor().timer(settle_delay).await;
             let _ = cx.update_window(window_handle, |_, window, cx| {
+                if state_entity.read(cx).closed {
+                    return;
+                }
                 let _ = this.update(cx, |app, cx| {
                     app.run_file_lock_scan(raw_path, state_entity, window, cx);
                 });
@@ -1848,9 +2015,13 @@ impl RustMgrApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if state_entity.read(cx).closed {
+            return;
+        }
         let trimmed = raw_path.trim().trim_matches('"').trim().to_string();
         if trimmed.is_empty() {
             state_entity.update(cx, |st, cx| {
+                st.scan_gen = st.scan_gen.wrapping_add(1);
                 st.scanning = false;
                 st.results = None;
                 st.error = Some(
@@ -1864,10 +2035,12 @@ impl RustMgrApp {
             return;
         }
 
-        state_entity.update(cx, |st, cx| {
+        let req_gen = state_entity.update(cx, |st, cx| {
+            st.scan_gen = st.scan_gen.wrapping_add(1);
             st.scanning = true;
             st.error = None;
             cx.notify();
+            st.scan_gen
         });
         window.refresh();
 
@@ -1880,6 +2053,9 @@ impl RustMgrApp {
                 .await;
             let _ = cx.update_window(window_handle, |_, window, cx| {
                 state_entity.update(cx, |st, cx| {
+                    if st.closed || st.scan_gen != req_gen {
+                        return;
+                    }
                     st.scanning = false;
                     match outcome {
                         Ok(list) => {
@@ -3484,5 +3660,47 @@ mod tests {
         assert!(!footer_shows_uptime(979.0));
         assert!(footer_shows_uptime(980.0));
         assert!(footer_shows_uptime(1260.0));
+    }
+
+    #[test]
+    fn inspector_state_per_tab_generations_stay_isolated_and_reset_together() {
+        let mut st = InspectorState {
+            active_tab: InspectorTab::Handles,
+            handle_filter: HandleTypeFilter::File,
+            env_expanded: true,
+            privs_expanded: true,
+            ..InspectorState::default()
+        };
+
+        let g_ov = st.next_overview_gen();
+        let g_th = st.next_threads_gen();
+        let g_mo = st.next_modules_gen();
+        let g_so = st.next_sockets_gen();
+        let g_ha = st.next_handles_gen();
+
+        // Refreshing Modules must not invalidate Threads/Handles/etc.
+        let g_mo2 = st.next_modules_gen();
+        assert_ne!(g_mo2, g_mo);
+        assert_eq!(st.overview_gen, g_ov);
+        assert_eq!(st.threads_gen, g_th);
+        assert_eq!(st.sockets_gen, g_so);
+        assert_eq!(st.handles_gen, g_ha);
+
+        // Switching target invalidates all five tabs while preserving user tab & handle filter.
+        let key = ProcessKey {
+            pid: 4242,
+            create_time_100ns: 123_456,
+        };
+        st.reset_for_target(Some(key));
+        assert_eq!(st.target_key, Some(key));
+        assert_eq!(st.active_tab, InspectorTab::Handles);
+        assert_eq!(st.handle_filter, HandleTypeFilter::File);
+        assert!(!st.env_expanded);
+        assert!(!st.privs_expanded);
+        assert_ne!(st.overview_gen, g_ov);
+        assert_ne!(st.threads_gen, g_th);
+        assert_ne!(st.modules_gen, g_mo2);
+        assert_ne!(st.sockets_gen, g_so);
+        assert_ne!(st.handles_gen, g_ha);
     }
 }

@@ -48,24 +48,25 @@ use crate::views::inspector::{inspector_target_width, render_process_inspector};
 const SCROLLBAR_GUTTER: f32 = 14.0;
 
 /// Responsive toolbar layout chosen from available content width (viewport minus sidebar)
-/// so action buttons (`Run new task`, `End Task`) never overlap the search input or process count.
+/// so action buttons (`File lock`, `Run new task`, `End Task`) never overlap the search input
+/// or clip off the right edge in either English or Russian.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ToolbarLayoutMode {
-    /// Wide viewport (`>= 1040px`): all controls fit comfortably on a single 44px bar.
+    /// Wide viewport (`>= 1160px`): all controls fit comfortably on a single 44px bar.
     SingleRow,
-    /// Medium viewport (`760..1040px`): view tabs + actions on row 1; search + count on row 2.
+    /// Medium viewport (`830..1160px`): view tabs + actions on row 1; search + count on row 2.
     TwoRowFull,
-    /// Narrow viewport (`< 760px`, e.g. 900px min window + expanded sidebar): 2 rows with
-    /// compact icon-only `Group by type` toggle (with full tooltip) so row 1 never crowds.
+    /// Narrow viewport (`< 830px`, e.g. 900px min window + expanded sidebar): 2 rows with
+    /// compact icon-only `Group by type` & `File lock` buttons so row 1 never crowds or clips.
     TwoRowCompactGroup,
 }
 
 impl ToolbarLayoutMode {
     #[must_use]
     fn from_width(avail_width: f32) -> Self {
-        if avail_width >= 1040.0 {
+        if avail_width >= 1160.0 {
             Self::SingleRow
-        } else if avail_width >= 760.0 {
+        } else if avail_width >= 830.0 {
             Self::TwoRowFull
         } else {
             Self::TwoRowCompactGroup
@@ -2041,6 +2042,16 @@ mod tests {
         assert_eq!(
             ToolbarLayoutMode::from_width(1032.0),
             ToolbarLayoutMode::TwoRowFull
+        );
+        // 1320px window with expanded 228px sidebar -> 1076px (keeps TwoRowFull so RU toolbar never cramps)
+        assert_eq!(
+            ToolbarLayoutMode::from_width(1076.0),
+            ToolbarLayoutMode::TwoRowFull
+        );
+        // 1050px window with expanded 228px sidebar -> 806px (uses compact icon pills so RU row 1 never clips)
+        assert_eq!(
+            ToolbarLayoutMode::from_width(806.0),
+            ToolbarLayoutMode::TwoRowCompactGroup
         );
         // 1260px default window with collapsed 52px sidebar -> 1208px content width
         assert_eq!(

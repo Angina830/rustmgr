@@ -6,17 +6,19 @@ use std::ffi::c_void;
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Sender, bounded};
 use parking_lot::RwLock;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use windows_sys::Win32::Foundation::{
     DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_MORE_DATA, HANDLE, NO_ERROR,
 };
+use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_DISK, FILE_TYPE_PIPE, GetFileType};
 use windows_sys::Win32::System::IO::CancelSynchronousIo;
 use windows_sys::Win32::System::RestartManager::{
     CCH_RM_SESSION_KEY, RM_PROCESS_INFO, RmEndSession, RmGetList, RmRegisterResources,
@@ -31,8 +33,8 @@ use crate::process::collector::query_system_process_buffer;
 use crate::process::metadata::query_process_exe_path;
 use crate::win32::handle::OwnedHandle;
 use crate::win32::ntapi::{
-    OBJECT_NAME_INFORMATION_CLASS, OBJECT_TYPE_INFORMATION_CLASS, ObjectNameInformation,
-    ObjectTypeInformation, SYSTEM_EXTENDED_HANDLE_INFORMATION_CLASS,
+    OBJECT_NAME_INFORMATION_CLASS, OBJECT_TYPE_INFORMATION_CLASS, OBJECT_TYPES_INFORMATION_CLASS,
+    ObjectNameInformation, ObjectTypeInformation, SYSTEM_EXTENDED_HANDLE_INFORMATION_CLASS,
     SystemHandleInformationExHeader, SystemHandleTableEntryInfoEx, SystemProcessInformation,
     nt_success, ntapi,
 };
@@ -44,8 +46,10 @@ use crate::win32::strings::{
 const FILE_NAME_QUERY_TIMEOUT: Duration = Duration::from_millis(15);
 /// Grace wait after `CancelSynchronousIo` to let the worker unwind cleanly.
 const CANCEL_GRACE_TIMEOUT: Duration = Duration::from_millis(15);
-/// Hard cap on abandoned hung worker threads per scan so uncancellable drivers cannot leak threads.
+/// Hard cap on simultaneously stuck worker threads per scan so uncancellable drivers cannot leak threads.
 const MAX_ABANDONED_WORKERS: usize = 6;
+/// Separate cap for `FILE_TYPE_PIPE` workers so hung synchronous pipes never starve disk/registry handles.
+const MAX_ABANDONED_PIPE_WORKERS: usize = 4;
 /// Maximum number of handles detailed in a single per-process inspection pass.
 const MAX_DISPLAY_HANDLES: usize = 1_500;
 /// Total wall-clock budget for a single process's handle scan.
@@ -57,6 +61,97 @@ const FILE_LOCK_HANDLE_SCAN_BUDGET: Duration = Duration::from_millis(3_500);
 fn type_index_cache() -> &'static RwLock<FxHashMap<u16, String>> {
     static CACHE: OnceLock<RwLock<FxHashMap<u16, String>>> = OnceLock::new();
     CACHE.get_or_init(|| RwLock::new(FxHashMap::default()))
+}
+
+/// Populates [`type_index_cache`] once per process via unprivileged
+/// `NtQueryObject(NULL, ObjectTypesInformation)` so even protected processes (e.g. `MsMpEng.exe`,
+/// `System`) immediately show real kernel object types (`File`, `Key`, `Event`, `Mutant`, ...)
+/// on a cold start instead of raw `Type #N` placeholders.
+fn ensure_type_index_cache_populated() {
+    static INIT: OnceLock<()> = OnceLock::new();
+    INIT.get_or_init(|| {
+        let Ok(api) = ntapi() else {
+            return;
+        };
+        let mut buf = vec![0u8; 32 * 1024];
+        let mut ret_len = 0u32;
+        let mut ok = false;
+        for _ in 0..4 {
+            // SAFETY: `ObjectTypesInformation` with a null handle enumerates all kernel object types.
+            let status = unsafe {
+                (api.NtQueryObject)(
+                    null_mut(),
+                    OBJECT_TYPES_INFORMATION_CLASS,
+                    buf.as_mut_ptr().cast::<c_void>(),
+                    buf.len() as u32,
+                    &mut ret_len,
+                )
+            };
+            if nt_success(status) {
+                ok = true;
+                break;
+            }
+            if status == STATUS_INFO_LENGTH_MISMATCH {
+                let next = (ret_len as usize)
+                    .saturating_add(4096)
+                    .max(buf.len().saturating_mul(2))
+                    .min(1024 * 1024);
+                if next == buf.len() {
+                    break;
+                }
+                buf.resize(next, 0);
+                continue;
+            }
+            break;
+        }
+        if !ok || buf.len() < size_of::<usize>() {
+            return;
+        }
+        let valid_len = if ret_len > 0 && (ret_len as usize) <= buf.len() {
+            ret_len as usize
+        } else {
+            buf.len()
+        };
+        let num_types = u32::from_ne_bytes(buf[0..4].try_into().expect("4 bytes")) as usize;
+        let ptr_align = size_of::<usize>();
+        let base_addr = buf.as_ptr() as usize;
+        let mut off = ptr_align;
+        let mut discovered = Vec::with_capacity(num_types.min(128));
+
+        for _ in 0..num_types.min(512) {
+            if off.saturating_add(size_of::<ObjectTypeInformation>()) > valid_len {
+                break;
+            }
+            // SAFETY: Bounds verified above (`off + size_of::<ObjectTypeInformation>() <= valid_len`).
+            let info = unsafe {
+                std::ptr::read_unaligned(buf.as_ptr().add(off).cast::<ObjectTypeInformation>())
+            };
+            // SAFETY: `info.type_name.buffer` points within `buf` (kernel-populated `ObjectTypesInformation`).
+            let name = unsafe { from_unicode_string(&info.type_name) };
+            if !name.is_empty() && info.type_index != 0 {
+                discovered.push((u16::from(info.type_index), name));
+            }
+            let entry_end = off + size_of::<ObjectTypeInformation>();
+            let buf_addr = info.type_name.buffer as usize;
+            let str_end_off = if buf_addr >= base_addr && buf_addr <= base_addr + valid_len {
+                (buf_addr - base_addr).saturating_add(usize::from(info.type_name.maximum_length))
+            } else {
+                entry_end.saturating_add(usize::from(info.type_name.maximum_length))
+            };
+            let next = str_end_off.max(entry_end).saturating_add(ptr_align - 1) & !(ptr_align - 1);
+            if next <= off || next > valid_len {
+                break;
+            }
+            off = next;
+        }
+
+        if !discovered.is_empty() {
+            let mut guard = type_index_cache().write();
+            for (idx, name) in discovered {
+                guard.entry(idx).or_insert(name);
+            }
+        }
+    });
 }
 
 /// Information about a single open kernel handle owned by a process.
@@ -123,32 +218,57 @@ enum NameQueryOutcome {
     WorkerExhausted,
 }
 
-/// Reusable timeout-isolated worker thread that runs `NtQueryObject(ObjectNameInformation)`
+const WORKER_ACTIVE: u8 = 0;
+const WORKER_ABANDONED: u8 = 1;
+const WORKER_EXITED: u8 = 2;
+
+/// Reusable lazy timeout-isolated worker thread that runs `NtQueryObject(ObjectNameInformation)`
 /// off the caller thread and cancels synchronous IRPs via `CancelSynchronousIo` on timeout.
 struct ObjectNameWorker {
     tx: Option<Sender<NameQueryRequest>>,
     thread_handle: Option<OwnedHandle>,
-    abandoned: usize,
+    worker_state: Option<Arc<AtomicU8>>,
+    live_stuck: Arc<AtomicUsize>,
+    max_abandoned: usize,
 }
 
 impl ObjectNameWorker {
-    fn new() -> Self {
-        let mut worker = Self {
+    fn new_lazy(max_abandoned: usize) -> Self {
+        Self {
             tx: None,
             thread_handle: None,
-            abandoned: 0,
-        };
-        worker.spawn_fresh();
-        worker
+            worker_state: None,
+            live_stuck: Arc::new(AtomicUsize::new(0)),
+            max_abandoned,
+        }
     }
 
     fn spawn_fresh(&mut self) {
         let (tx, rx) = bounded::<NameQueryRequest>(1);
         let (ready_tx, ready_rx) = bounded::<Option<OwnedHandle>>(1);
+        let state = Arc::new(AtomicU8::new(WORKER_ACTIVE));
+        let state_worker = Arc::clone(&state);
+        let live_stuck_worker = Arc::clone(&self.live_stuck);
 
         let spawned = thread::Builder::new()
             .name("rustmgr-ntobj-query".to_string())
             .spawn(move || {
+                struct ExitGuard {
+                    state: Arc<AtomicU8>,
+                    live_stuck: Arc<AtomicUsize>,
+                }
+                impl Drop for ExitGuard {
+                    fn drop(&mut self) {
+                        if self.state.swap(WORKER_EXITED, Ordering::AcqRel) == WORKER_ABANDONED {
+                            self.live_stuck.fetch_sub(1, Ordering::AcqRel);
+                        }
+                    }
+                }
+                let _exit_guard = ExitGuard {
+                    state: state_worker,
+                    live_stuck: live_stuck_worker,
+                };
+
                 let real_thread = duplicate_current_thread_handle();
                 let _ = ready_tx.send(real_thread);
 
@@ -167,16 +287,18 @@ impl ObjectNameWorker {
                 .ok()
                 .flatten();
             self.tx = Some(tx);
+            self.worker_state = Some(state);
         } else {
             self.tx = None;
             self.thread_handle = None;
+            self.worker_state = None;
         }
     }
 
     /// Queries `ObjectNameInformation` taking ownership of `handle` so a timed-out handle is
     /// never closed out from under a blocked kernel call.
     fn query_name(&mut self, handle: OwnedHandle, timeout: Duration) -> NameQueryOutcome {
-        if self.abandoned >= MAX_ABANDONED_WORKERS {
+        if self.live_stuck.load(Ordering::Acquire) >= self.max_abandoned {
             return NameQueryOutcome::WorkerExhausted;
         }
         if self.tx.is_none() {
@@ -196,6 +318,7 @@ impl ObjectNameWorker {
         {
             self.tx = None;
             self.thread_handle = None;
+            self.worker_state = None;
             return NameQueryOutcome::WorkerExhausted;
         }
 
@@ -218,13 +341,22 @@ impl ObjectNameWorker {
                     };
                 }
 
-                // Uncancellable driver hang: abandon this worker and spin up a clean replacement.
+                // Uncancellable driver hang: mark this worker abandoned (atomic transition avoids
+                // double-counting if it unwinds later) and drop its channel so it exits on unwind.
+                if let Some(state) = self.worker_state.take()
+                    && state
+                        .compare_exchange(
+                            WORKER_ACTIVE,
+                            WORKER_ABANDONED,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        )
+                        .is_ok()
+                {
+                    self.live_stuck.fetch_add(1, Ordering::AcqRel);
+                }
                 self.tx = None;
                 self.thread_handle = None;
-                self.abandoned += 1;
-                if self.abandoned < MAX_ABANDONED_WORKERS {
-                    self.spawn_fresh();
-                }
                 NameQueryOutcome::TimedOut
             }
         }
@@ -251,6 +383,7 @@ fn duplicate_current_thread_handle() -> Option<OwnedHandle> {
 /// Enumerates open handles for `pid` using `NtQuerySystemInformation(SystemExtendedHandleInformation)`
 /// with hang-proof bounded timeouts on `NtQueryObject(ObjectNameInformation)`.
 pub fn enumerate_process_handles(pid: u32) -> Result<HandleScanResult> {
+    ensure_type_index_cache_populated();
     let entries = query_system_handles()?;
     let pid_usize = pid as usize;
     let pid_entries: Vec<SystemHandleTableEntryInfoEx> = entries
@@ -270,7 +403,11 @@ pub fn enumerate_process_handles(pid: u32) -> Result<HandleScanResult> {
     let access_denied = proc_handle.is_none();
 
     let dos_mapper = DosDeviceMapper::capture();
-    let mut worker = ObjectNameWorker::new();
+    // Lazy workers: zero threads spawned when `access_denied == true`, and a separate pipe worker
+    // guarantees hung synchronous named pipes can never starve disk/registry/sync handle names.
+    let mut main_worker = ObjectNameWorker::new_lazy(MAX_ABANDONED_WORKERS);
+    let mut pipe_worker = ObjectNameWorker::new_lazy(MAX_ABANDONED_PIPE_WORKERS);
+    let mut timed_out_objects: FxHashSet<usize> = FxHashSet::default();
     let mut scratch_buf = vec![0u8; 4096];
     let started = Instant::now();
 
@@ -330,17 +467,35 @@ pub fn enumerate_process_handles(pid: u32) -> Result<HandleScanResult> {
                     | "Desktop"
                     | "WindowStation"
             ) {
-                // CRITICAL: Always isolate `NtQueryObject(ObjectNameInformation)` on the timeout
-                // worker — not only for `File` handles, because concurrent handle-slot reuse in an
-                // active target process between `NtQuerySystemInformation` and `DuplicateHandle`
-                // can turn a cached `Key`/`Event` slot into a blocking synchronous named pipe!
-                match worker.query_name(dup, FILE_NAME_QUERY_TIMEOUT) {
-                    NameQueryOutcome::Resolved(raw_name) => {
-                        name = raw_name.map(|n| dos_mapper.nt_to_dos(&n));
-                    }
-                    NameQueryOutcome::TimedOut | NameQueryOutcome::WorkerExhausted => {
-                        timed_out = true;
-                        timed_out_count += 1;
+                if entry.object != 0 && timed_out_objects.contains(&entry.object) {
+                    timed_out = true;
+                    timed_out_count += 1;
+                } else {
+                    // `GetFileType` queries `FileFsDeviceInformation` directly from the device
+                    // object without acquiring `FileObject->Lock` (verified safe on blocking sync
+                    // named pipes). Routing pipes to `pipe_worker` keeps disk/registry/sync queries
+                    // completely isolated from uncancellable pipe hangs.
+                    let is_pipe =
+                        type_str == "File" && unsafe { GetFileType(dup.raw()) } == FILE_TYPE_PIPE;
+                    let worker = if is_pipe {
+                        &mut pipe_worker
+                    } else {
+                        &mut main_worker
+                    };
+                    // CRITICAL: Always isolate `NtQueryObject(ObjectNameInformation)` on the timeout
+                    // worker — concurrent handle-slot reuse between snapshot and `DuplicateHandle`
+                    // can turn any cached slot into a blocking synchronous named pipe.
+                    match worker.query_name(dup, FILE_NAME_QUERY_TIMEOUT) {
+                        NameQueryOutcome::Resolved(raw_name) => {
+                            name = raw_name.map(|n| dos_mapper.nt_to_dos(&n));
+                        }
+                        NameQueryOutcome::TimedOut | NameQueryOutcome::WorkerExhausted => {
+                            if entry.object != 0 {
+                                timed_out_objects.insert(entry.object);
+                            }
+                            timed_out = true;
+                            timed_out_count += 1;
+                        }
                     }
                 }
             }
@@ -568,9 +723,12 @@ fn query_restart_manager_lockers(path: &Path) -> Result<Vec<(u32, Option<String>
 }
 
 fn scan_handles_for_path(canonical: &Path, is_dir: bool) -> Result<Vec<(u32, u64, String)>> {
+    ensure_type_index_cache_populated();
     let dos_mapper = DosDeviceMapper::capture();
     let target_dos_lower = normalize_path_for_match(&canonical.to_string_lossy());
     let target_dir_prefix = format!("{target_dos_lower}\\");
+    let is_pipe_target = target_dos_lower.starts_with(r"\\.\pipe\")
+        || target_dos_lower.starts_with(r"\device\namedpipe\");
 
     let entries = query_system_handles()?;
     let file_type_index = discover_file_type_index(&entries);
@@ -589,12 +747,13 @@ fn scan_handles_for_path(canonical: &Path, is_dir: bool) -> Result<Vec<(u32, u64
         by_pid.entry(pid).or_default().push(e);
     }
 
-    let mut worker = ObjectNameWorker::new();
+    let mut worker = ObjectNameWorker::new_lazy(MAX_ABANDONED_WORKERS);
+    let mut bad_objects: FxHashSet<usize> = FxHashSet::default();
     let mut scratch_buf = vec![0u8; 4096];
     let started = Instant::now();
     let mut matches = Vec::new();
 
-    for (pid, pid_handles) in by_pid {
+    'outer: for (pid, pid_handles) in by_pid {
         if started.elapsed() >= FILE_LOCK_HANDLE_SCAN_BUDGET {
             break;
         }
@@ -606,7 +765,10 @@ fn scan_handles_for_path(canonical: &Path, is_dir: bool) -> Result<Vec<(u32, u64
 
         for entry in pid_handles {
             if started.elapsed() >= FILE_LOCK_HANDLE_SCAN_BUDGET {
-                break;
+                break 'outer;
+            }
+            if entry.object != 0 && bad_objects.contains(&entry.object) {
+                continue;
             }
             let Some(dup) = duplicate_from_process(proc_handle.raw(), entry.handle_value) else {
                 continue;
@@ -624,19 +786,39 @@ fn scan_handles_for_path(canonical: &Path, is_dir: bool) -> Result<Vec<(u32, u64
                 }
             }
 
-            if let NameQueryOutcome::Resolved(Some(nt_name)) =
-                worker.query_name(dup, FILE_NAME_QUERY_TIMEOUT)
-            {
-                let dos_path = dos_mapper.nt_to_dos(&nt_name);
-                let norm = normalize_path_for_match(&dos_path);
-                let matched = if is_dir {
-                    norm == target_dos_lower || norm.starts_with(&target_dir_prefix)
-                } else {
-                    norm == target_dos_lower
-                };
-                if matched {
-                    matches.push((pid, entry.handle_value as u64, dos_path));
+            // CRITICAL: Skip non-disk `File` handles (named pipes, consoles, AFD sockets, CNG)
+            // before calling `NtQueryObject(ObjectNameInformation)`! On a real Windows desktop
+            // there are 1,000+ named pipes; without this filter, 6 blocking synchronous named
+            // pipes exhaust `MAX_ABANDONED_WORKERS` in ~300ms and silently blind the rest of the
+            // system-wide handle scan. `GetFileType` queries `FileFsDeviceInformation` directly
+            // without acquiring `FileObject->Lock` and never hangs on synchronous named pipes.
+            if !is_pipe_target {
+                // SAFETY: `dup` is a valid duplicated `File` handle.
+                if unsafe { GetFileType(dup.raw()) } != FILE_TYPE_DISK {
+                    continue;
                 }
+            }
+
+            match worker.query_name(dup, FILE_NAME_QUERY_TIMEOUT) {
+                NameQueryOutcome::Resolved(Some(nt_name)) => {
+                    let dos_path = dos_mapper.nt_to_dos(&nt_name);
+                    let norm = normalize_path_for_match(&dos_path);
+                    let matched = if is_dir {
+                        norm == target_dos_lower || norm.starts_with(&target_dir_prefix)
+                    } else {
+                        norm == target_dos_lower
+                    };
+                    if matched {
+                        matches.push((pid, entry.handle_value as u64, dos_path));
+                    }
+                }
+                NameQueryOutcome::Resolved(None) => {}
+                NameQueryOutcome::TimedOut => {
+                    if entry.object != 0 {
+                        bad_objects.insert(entry.object);
+                    }
+                }
+                NameQueryOutcome::WorkerExhausted => break 'outer,
             }
         }
     }
@@ -700,12 +882,20 @@ fn discover_file_type_index(entries: &[SystemHandleTableEntryInfoEx]) -> Option<
 }
 
 fn normalize_path_for_match(path: &str) -> String {
-    path.trim()
-        .strip_prefix(r"\\?\")
-        .unwrap_or(path.trim())
+    let trimmed = path.trim();
+    let stripped = if let Some(rest) = trimmed.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = trimmed.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        trimmed.to_string()
+    };
+    // NTFS paths are Unicode case-insensitive (not ASCII-only), so use `.to_lowercase()`
+    // to match Cyrillic / non-ASCII filenames and directory names accurately.
+    stripped
         .replace('/', "\\")
         .trim_end_matches('\\')
-        .to_ascii_lowercase()
+        .to_lowercase()
 }
 
 fn cached_type_name(idx: u16) -> Option<String> {
@@ -984,14 +1174,86 @@ mod tests {
 
         let lockers = find_file_lockers(&tmp).expect("find_file_lockers must succeed");
         let my_pid = std::process::id();
+        let self_locker = lockers.iter().find(|l| l.pid == my_pid).unwrap_or_else(|| {
+            panic!(
+                "expected current PID {my_pid} in lockers for {}, got {lockers:?}",
+                tmp.display()
+            )
+        });
         assert!(
-            lockers.iter().any(|l| l.pid == my_pid),
-            "expected current PID {my_pid} in lockers for {}, got {lockers:?}",
-            tmp.display()
+            !self_locker.matched_handles.is_empty(),
+            "NT handle scan must find matching open file handle across live desktop, got {self_locker:?}"
         );
 
         drop(f);
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn who_locks_file_detects_cyrillic_quoted_file_and_case_insensitive_directory() {
+        let dir = std::env::temp_dir().join(format!("rustmgr_Папка_Тест_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create Cyrillic temp dir");
+        let file_path = dir.join("Документ_Тест.txt");
+        let mut f = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(true)
+            .open(&file_path)
+            .expect("open Cyrillic file");
+        let _ = writeln!(f, "кириллица");
+
+        let my_pid = std::process::id();
+        let quoted = PathBuf::from(format!("\"{}\"", file_path.display()));
+        let file_lockers = find_file_lockers(&quoted).expect("quoted Cyrillic file lock scan");
+        let dir_lockers = find_file_lockers(&dir).expect("Cyrillic directory lock scan");
+        let upper_dir =
+            std::env::temp_dir().join(format!("rustmgr_ПАПКА_ТЕСТ_{}", std::process::id()));
+        let upper_dir_lockers =
+            find_file_lockers(&upper_dir).expect("mixed-case Cyrillic directory lock scan");
+
+        drop(f);
+        let _ = std::fs::remove_file(&file_path);
+        let _ = std::fs::remove_dir(&dir);
+
+        assert!(
+            file_lockers
+                .iter()
+                .any(|l| l.pid == my_pid && !l.matched_handles.is_empty()),
+            "must detect quoted Cyrillic file lock via handle scan, got {file_lockers:?}"
+        );
+        assert!(
+            dir_lockers
+                .iter()
+                .any(|l| l.pid == my_pid && !l.matched_handles.is_empty()),
+            "must detect Cyrillic directory lock via open child file, got {dir_lockers:?}"
+        );
+        assert!(
+            upper_dir_lockers
+                .iter()
+                .any(|l| l.pid == my_pid && !l.matched_handles.is_empty()),
+            "must match Cyrillic directory case-insensitively on NTFS, got {upper_dir_lockers:?}"
+        );
+    }
+
+    #[test]
+    fn resolves_kernel_object_type_names_without_fallback_for_protected_processes() {
+        ensure_type_index_cache_populated();
+        let cache = type_index_cache().read();
+        assert!(
+            cache.values().any(|v| v == "File") && cache.values().any(|v| v == "Key"),
+            "ObjectTypesInformation must populate File and Key kernel type names"
+        );
+        drop(cache);
+
+        let sys_scan = enumerate_process_handles(4).expect("PID 4 handle scan");
+        assert!(
+            !sys_scan
+                .handles
+                .iter()
+                .any(|h| h.object_type.starts_with("Type #")),
+            "protected kernel handles must resolve real type names instead of 'Type #N'"
+        );
     }
 
     #[test]

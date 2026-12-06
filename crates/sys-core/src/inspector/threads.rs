@@ -9,8 +9,8 @@ use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use windows_sys::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
 use windows_sys::Win32::System::Threading::{
-    OpenThread, ResumeThread, SuspendThread, THREAD_QUERY_LIMITED_INFORMATION,
-    THREAD_SUSPEND_RESUME, THREAD_TERMINATE, TerminateThread,
+    GetActiveProcessorCount, GetCurrentThreadId, OpenThread, ResumeThread, SuspendThread,
+    THREAD_QUERY_LIMITED_INFORMATION, THREAD_SUSPEND_RESUME, THREAD_TERMINATE, TerminateThread,
 };
 
 use crate::error::{Result, SysError};
@@ -393,6 +393,12 @@ pub fn suspend_thread(tid: u32) -> Result<u32> {
     if tid == 0 {
         return Err(SysError::InvalidInput("invalid thread ID 0".to_string()));
     }
+    // SAFETY: `GetCurrentThreadId` has no preconditions.
+    if tid == unsafe { GetCurrentThreadId() } {
+        return Err(SysError::AccessDenied {
+            context: format!("refusing to suspend calling thread TID {tid}"),
+        });
+    }
     // SAFETY: Opens thread with `THREAD_SUSPEND_RESUME`.
     let raw = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, tid) };
     let handle = OwnedHandle::new(raw)
@@ -429,6 +435,12 @@ pub fn terminate_thread(tid: u32) -> Result<()> {
     if tid == 0 {
         return Err(SysError::InvalidInput("invalid thread ID 0".to_string()));
     }
+    // SAFETY: `GetCurrentThreadId` has no preconditions.
+    if tid == unsafe { GetCurrentThreadId() } {
+        return Err(SysError::AccessDenied {
+            context: format!("refusing to terminate calling thread TID {tid}"),
+        });
+    }
     // SAFETY: Opens thread with `THREAD_TERMINATE`.
     let raw = unsafe { OpenThread(THREAD_TERMINATE, 0, tid) };
     let handle = OwnedHandle::new(raw)
@@ -443,6 +455,13 @@ pub fn terminate_thread(tid: u32) -> Result<()> {
 }
 
 fn query_logical_cpu_count() -> u32 {
+    /// Win32 `ALL_PROCESSOR_GROUPS` (`0xFFFF`) from `winnt.h`.
+    const ALL_PROCESSOR_GROUPS: u16 = 0xFFFF;
+    // SAFETY: `ALL_PROCESSOR_GROUPS` queries logical CPUs across all Windows processor groups (>64 cores).
+    let active = unsafe { GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) };
+    if active > 0 {
+        return active;
+    }
     let mut info: SYSTEM_INFO = unsafe { std::mem::zeroed() };
     // SAFETY: `info` is valid writable storage.
     unsafe {
@@ -458,7 +477,6 @@ mod tests {
     use crate::process::kill_process_tree;
     use std::process::Command;
     use std::time::Duration;
-    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 
     #[test]
     fn enumerates_own_threads_with_resolved_start_symbols_and_cpu_deltas() {
@@ -492,6 +510,9 @@ mod tests {
         assert!(suspend_thread(0).is_err());
         assert!(resume_thread(0).is_err());
         assert!(terminate_thread(0).is_err());
+        let cur_tid = unsafe { GetCurrentThreadId() };
+        assert!(suspend_thread(cur_tid).unwrap_err().is_access_denied());
+        assert!(terminate_thread(cur_tid).unwrap_err().is_access_denied());
 
         let mut child = Command::new("cmd.exe")
             .args(["/C", "ping -n 20 127.0.0.1 >NUL"])

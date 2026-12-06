@@ -27,6 +27,7 @@ pub const THREAD_QUERY_SET_WIN32_START_ADDRESS_CLASS: u32 = 9;
 // ---- ObjectInformationClass constants ----
 pub const OBJECT_NAME_INFORMATION_CLASS: u32 = 1;
 pub const OBJECT_TYPE_INFORMATION_CLASS: u32 = 2;
+pub const OBJECT_TYPES_INFORMATION_CLASS: u32 = 3;
 
 /// Native `UNICODE_STRING` (16 bytes on x86_64).
 #[repr(C)]
