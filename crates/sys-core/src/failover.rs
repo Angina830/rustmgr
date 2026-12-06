@@ -8,7 +8,6 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::ptr::{null, null_mut};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -16,44 +15,17 @@ use tracing::error;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, VK_CONTROL, VK_LSHIFT, VK_MENU, VK_RSHIFT, VK_SHIFT,
 };
-use windows_sys::Win32::UI::Shell::ShellExecuteW;
-use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
-use crate::error::{Result, SysError};
-use crate::win32::strings::to_wide_null;
+use crate::error::Result;
+use crate::ifeo::{
+    EmergencyUnhookOutcome, emergency_unhook_ifeo_quiet, launch_native_taskmgr_escape_hatch,
+};
 
-/// Launches native Windows Task Manager (`%SystemRoot%\System32\taskmgr.exe`) via `ShellExecuteW`
-/// so UAC elevation is handled cleanly even when `rustmgr` is running non-elevated.
+/// Launches native Windows Task Manager (`%SystemRoot%\System32\Taskmgr.exe`) using the
+/// IFEO-aware 3-tier escape hatch so genuine Task Manager ALWAYS launches cleanly whether
+/// IFEO replacement is active or inactive, elevated or non-elevated.
 pub fn launch_native_taskmgr() -> Result<()> {
-    let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
-    let taskmgr_path = PathBuf::from(sys_root).join("System32").join("taskmgr.exe");
-    let target = if taskmgr_path.exists() {
-        taskmgr_path.to_string_lossy().into_owned()
-    } else {
-        "taskmgr.exe".to_string()
-    };
-
-    let verb = to_wide_null("open");
-    let file = to_wide_null(&target);
-    // SAFETY: NUL-terminated UTF-16 pointers.
-    let res = unsafe {
-        ShellExecuteW(
-            null_mut(),
-            verb.as_ptr(),
-            file.as_ptr(),
-            null(),
-            null(),
-            SW_SHOWNORMAL,
-        )
-    };
-    let code = res as isize;
-    if code <= 32 {
-        return Err(SysError::Win32 {
-            code: code.max(0) as u32,
-            context: format!("ShellExecuteW('{target}')"),
-        });
-    }
-    Ok(())
+    launch_native_taskmgr_escape_hatch()
 }
 
 /// Returns `true` if the emergency startup escape-hatch chord is held down:
@@ -144,11 +116,16 @@ pub fn write_crash_log(log_dir: &Path, kind: &str, details: &str) -> std::io::Re
     Ok(log_path)
 }
 
-/// Installs a global panic hook that records crash diagnostics and invokes the
-/// configured failover callback if `auto_fallback_enabled` is `true`.
+/// Installs a global panic hook that auto-unhooks IFEO (if active for this executable),
+/// records crash diagnostics to `<log_dir>/crash.log`, and invokes the configured failover
+/// callback if `auto_fallback_enabled` is `true`.
 pub fn install_panic_failover_hook(config: FailoverConfig) {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        // Always attempt panic-proof IFEO auto-unhook first so the user is never stranded
+        // without Task Manager even if `auto_fallback_enabled` is `false`.
+        let ifeo_unhook = emergency_unhook_ifeo_quiet();
+
         let location = info
             .location()
             .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
@@ -161,7 +138,9 @@ pub fn install_panic_failover_hook(config: FailoverConfig) {
             "<non-string panic payload>".to_string()
         };
         let backtrace = std::backtrace::Backtrace::force_capture();
-        let details = format!("location: {location}\nmessage: {payload}\nbacktrace:\n{backtrace}");
+        let details = format!(
+            "location: {location}\nmessage: {payload}\nifeo_unhook: {ifeo_unhook}\nbacktrace:\n{backtrace}"
+        );
 
         let _ = write_crash_log(&config.log_dir, "PANIC", &details);
 
@@ -183,27 +162,35 @@ pub fn install_panic_failover_hook(config: FailoverConfig) {
 pub struct GpuFailoverReport {
     pub log_path: Option<PathBuf>,
     pub fallback_invoked: bool,
+    pub ifeo_unhook: EmergencyUnhookOutcome,
 }
 
-/// Records a GPU/renderer initialization failure and invokes the failover callback
-/// when `auto_fallback_enabled` is `true`.
+/// Auto-unhooks IFEO (best-effort if registered for this executable), records a GPU/renderer
+/// initialization failure to `<log_dir>/crash.log`, and invokes the failover callback when
+/// `auto_fallback_enabled` is `true`.
 #[must_use]
 pub fn handle_gpu_init_failure(config: &FailoverConfig, reason: &str) -> GpuFailoverReport {
+    let ifeo_unhook = emergency_unhook_ifeo_quiet();
     error!(
         reason = reason,
+        ifeo_unhook = %ifeo_unhook,
         "GPU/renderer initialization failed; triggering failover"
     );
-    let log_path = write_crash_log(&config.log_dir, "GPU_INIT_FAILURE", reason).ok();
+    let details = format!("reason: {reason}\nifeo_unhook: {ifeo_unhook}");
+    let log_path = write_crash_log(&config.log_dir, "GPU_INIT_FAILURE", &details).ok();
     let mut fallback_invoked = false;
     if config.auto_fallback_enabled
         && let Some(cb) = &config.on_failover
     {
-        cb(reason);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            cb(reason);
+        }));
         fallback_invoked = true;
     }
     GpuFailoverReport {
         log_path,
         fallback_invoked,
+        ifeo_unhook,
     }
 }
 
@@ -232,12 +219,22 @@ mod tests {
         let report = handle_gpu_init_failure(&cfg, "DXGI adapter creation failed");
         assert!(report.fallback_invoked);
         assert!(triggered.load(Ordering::SeqCst));
+        assert_eq!(report.ifeo_unhook, EmergencyUnhookOutcome::NotHooked);
         let log_path = report.log_path.expect("crash.log must be written");
         let content = fs::read_to_string(&log_path).expect("crash.log must be readable");
         assert!(content.contains("GPU_INIT_FAILURE"));
         assert!(content.contains("DXGI adapter creation failed"));
+        assert!(content.contains("ifeo_unhook: not_hooked"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn emergency_unhook_is_safe_noop_when_not_hooked() {
+        assert_eq!(
+            crate::ifeo::emergency_unhook_ifeo_on_failure(),
+            EmergencyUnhookOutcome::NotHooked
+        );
     }
 
     #[test]

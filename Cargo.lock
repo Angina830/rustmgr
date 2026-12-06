@@ -5015,6 +5015,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustmgr-svc"
+version = "0.1.0"
+dependencies = [
+ "parking_lot 0.13.0",
+ "serde",
+ "serde_json",
+ "sys-core",
+ "tracing",
+ "windows-sys 0.101.0",
+]
+
+[[package]]
 name = "rustversion"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"

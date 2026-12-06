@@ -3,9 +3,11 @@
 
 pub mod error;
 pub mod failover;
+pub mod ifeo;
 pub mod inspector;
 pub mod poller;
 pub mod process;
+pub mod service_ipc;
 pub mod services;
 pub mod single_instance;
 pub mod snapshot;

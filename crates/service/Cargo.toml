@@ -1,0 +1,23 @@
+[package]
+name = "rustmgr-svc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Optional hardened Windows Helper Service for rustmgr (UAC-free elevated process actions, IFEO, and deep inspection)"
+
+[[bin]]
+name = "rustmgr-svc"
+path = "src/main.rs"
+
+[dependencies]
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sys-core = { path = "../sys-core" }
+tracing.workspace = true
+windows-sys.workspace = true
+
+[lints]
+workspace = true

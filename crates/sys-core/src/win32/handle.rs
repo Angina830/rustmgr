@@ -91,6 +91,9 @@ impl Drop for OwnedRegKey {
 #[derive(Debug)]
 pub struct OwnedServiceHandle(SC_HANDLE);
 
+/// Alias for [`OwnedServiceHandle`] matching Win32 `SC_HANDLE` naming.
+pub type OwnedScHandle = OwnedServiceHandle;
+
 // SAFETY: `SC_HANDLE` is safe to transfer across threads.
 unsafe impl Send for OwnedServiceHandle {}
 
@@ -217,6 +220,7 @@ mod tests {
         assert!(OwnedHandle::new(INVALID_HANDLE_VALUE).is_none());
         assert!(OwnedRegKey::new(null_mut()).is_none());
         assert!(OwnedServiceHandle::new(null_mut()).is_none());
+        assert!(OwnedScHandle::new(null_mut()).is_none());
         assert!(OwnedHIcon::new(null_mut()).is_none());
         assert!(OwnedLocalAlloc::new(null_mut()).is_none());
     }

@@ -168,20 +168,61 @@ fn render_uac_control(
             .into_any_element()
     } else {
         let elevating = app.elevation_in_progress;
-        Button::new("titlebar-uac-elevate")
-            .outline()
-            .xsmall()
-            .disabled(elevating)
-            .icon(Icon::new(AppIcon::ShieldUac).text_color(p.warning))
-            .label(s.uac_btn)
-            .tooltip(if elevating {
-                s.uac_elevating_tip
-            } else {
-                s.uac_elevate_tip
+        let service_connected = app.service_connected;
+        let service_tip = s.service_connected_tip;
+
+        h_flex()
+            .items_center()
+            .gap_1()
+            .when(service_connected, |el| {
+                el.child(
+                    h_flex()
+                        .id("titlebar-service-badge")
+                        .items_center()
+                        .gap_1()
+                        .h(px(22.0))
+                        .px_2()
+                        .rounded(p.radius_control)
+                        .bg(p.accent_soft)
+                        .border_1()
+                        .border_color(p.accent_border)
+                        .cursor_pointer()
+                        .hover(|st| st.bg(p.accent.alpha(0.22)))
+                        .tooltip(move |window, cx| Tooltip::new(service_tip).build(window, cx))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.open_system_integration_settings(cx);
+                        }))
+                        .child(
+                            Icon::new(AppIcon::Server)
+                                .size(px(11.5))
+                                .text_color(p.accent),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(p.accent)
+                                .whitespace_nowrap()
+                                .child(s.service_badge),
+                        ),
+                )
             })
-            .on_click(cx.listener(|this, _, window, cx| {
-                this.action_restart_as_admin(window, cx);
-            }))
+            .child(
+                Button::new("titlebar-uac-elevate")
+                    .outline()
+                    .xsmall()
+                    .disabled(elevating)
+                    .icon(Icon::new(AppIcon::ShieldUac).text_color(p.warning))
+                    .label(s.uac_btn)
+                    .tooltip(if elevating {
+                        s.uac_elevating_tip
+                    } else {
+                        s.uac_elevate_tip
+                    })
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.action_restart_as_admin(window, cx);
+                    })),
+            )
             .into_any_element()
     }
 }

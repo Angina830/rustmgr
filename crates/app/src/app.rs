@@ -20,6 +20,10 @@ use gpui_component::notification::{Notification, NotificationType};
 use gpui_component::{Icon, Root, Sizable as _, WindowExt as _, h_flex, v_flex};
 use rustc_hash::{FxHashMap, FxHashSet};
 use sys_core::failover::launch_native_taskmgr;
+use sys_core::ifeo::{
+    IFEO_LAUNCHED_FLAG, IfeoStatus, NATIVE_TASKMGR_FLAG, disable_ifeo, enable_ifeo,
+    is_ifeo_invocation, query_ifeo_status, strip_ifeo_args,
+};
 use sys_core::inspector::{
     FileLockerInfo, HandleScanResult, ModuleInfo, PebInfo, SignatureStatus, SocketEntry,
     ThreadCpuSample, ThreadInfo, TokenInfo, enumerate_process_handles, enumerate_process_modules,
@@ -34,6 +38,9 @@ use sys_core::process::{
     open_file_location, process_group_key, restart_explorer, resume_process, run_new_task,
     set_affinity, set_current_process_windows_topmost, set_efficiency_mode, set_priority,
     suspend_process,
+};
+use sys_core::service_ipc::{
+    self, ServiceClient, ServiceInfo as HelperServiceInfo, ServiceState as HelperServiceState,
 };
 use sys_core::services::{
     ServiceInfo, enumerate_services, restart_service, start_service, stop_service,
@@ -119,7 +126,42 @@ pub const NO_SHIFT_BYPASS_ARG: &str = "--no-shift-bypass";
 /// CLI flag allowing multiple concurrent instances.
 pub const ALLOW_MULTIPLE_ARG: &str = "--allow-multiple";
 /// CLI flag immediately opening native Windows Task Manager.
-pub const NATIVE_TASKMGR_ARG: &str = "--native-taskmgr";
+pub const NATIVE_TASKMGR_ARG: &str = NATIVE_TASKMGR_FLAG;
+/// Headless elevated CLI trampoline flag enabling reversible IFEO replacement.
+pub const ENABLE_IFEO_ARG: &str = "--enable-ifeo";
+/// Headless elevated CLI trampoline flag disabling IFEO replacement.
+pub const DISABLE_IFEO_ARG: &str = "--disable-ifeo";
+/// Modifier flag paired with [`DISABLE_IFEO_ARG`] to clear even a third-party IFEO debugger.
+pub const FORCE_ARG: &str = "--force";
+/// Headless elevated CLI trampoline flag installing and starting `rustmgr-svc`.
+pub const INSTALL_SERVICE_ARG: &str = "--install-service";
+/// Headless elevated CLI trampoline flag starting `rustmgr-svc`.
+pub const START_SERVICE_ARG: &str = "--start-service";
+/// Headless elevated CLI trampoline flag stopping `rustmgr-svc`.
+pub const STOP_SERVICE_ARG: &str = "--stop-service";
+/// Headless elevated CLI trampoline flag uninstalling `rustmgr-svc`.
+pub const UNINSTALL_SERVICE_ARG: &str = "--uninstall-service";
+
+/// Headless elevated CLI trampoline command executed immediately before single-instance
+/// mutex acquisition or GPUI startup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeadlessCommand {
+    EnableIfeo,
+    DisableIfeo { force: bool },
+    InstallService,
+    StartService,
+    StopService,
+    UninstallService,
+}
+
+/// Optional `rustmgr-svc` helper service management operation triggered from Settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HelperServiceOp {
+    InstallAndStart,
+    Start,
+    Stop,
+    Uninstall,
+}
 
 /// Primary sidebar navigation section.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -170,9 +212,10 @@ impl ActiveTab {
     /// arbitrary file paths (for example IFEO paths containing `C:\Users\...`).
     #[must_use]
     pub fn from_cli_args(args: &[String]) -> Option<Self> {
+        let cleaned = strip_ifeo_args(args);
         let mut idx = 0;
-        while idx < args.len() {
-            let arg = &args[idx];
+        while idx < cleaned.len() {
+            let arg = &cleaned[idx];
             let lower = arg.to_ascii_lowercase();
             if let Some(slug) = lower
                 .strip_prefix("--tab=")
@@ -182,7 +225,7 @@ impl ActiveTab {
                     return Some(tab);
                 }
             } else if matches!(lower.as_str(), "--tab" | "/tab")
-                && let Some(next) = args.get(idx + 1)
+                && let Some(next) = cleaned.get(idx + 1)
                 && let Some(tab) = Self::parse_slug(next)
             {
                 return Some(tab);
@@ -190,13 +233,22 @@ impl ActiveTab {
             idx += 1;
         }
 
-        for arg in args {
+        for arg in &cleaned {
+            let lower = arg.to_ascii_lowercase();
             if matches!(
-                arg.as_str(),
+                lower.as_str(),
                 ELEVATED_HANDOFF_ARG
                     | NO_SHIFT_BYPASS_ARG
                     | ALLOW_MULTIPLE_ARG
                     | NATIVE_TASKMGR_ARG
+                    | IFEO_LAUNCHED_FLAG
+                    | ENABLE_IFEO_ARG
+                    | DISABLE_IFEO_ARG
+                    | FORCE_ARG
+                    | INSTALL_SERVICE_ARG
+                    | START_SERVICE_ARG
+                    | STOP_SERVICE_ARG
+                    | UNINSTALL_SERVICE_ARG
             ) {
                 continue;
             }
@@ -214,26 +266,56 @@ impl ActiveTab {
     }
 }
 
-/// Parsed CLI launch flags controlling startup behavior and UAC handoff.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Parsed CLI launch flags controlling startup behavior, IFEO interception, headless
+/// elevated trampolines, and UAC handoff.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LaunchOptions {
     pub initial_tab: ActiveTab,
     pub native_taskmgr: bool,
     pub no_shift_bypass: bool,
     pub allow_multiple: bool,
     pub elevated_handoff: bool,
+    pub ifeo_launched: bool,
+    pub headless: Option<HeadlessCommand>,
+    pub cleaned_args: Vec<String>,
 }
 
 impl LaunchOptions {
-    /// Parses CLI arguments and environment overrides into structured [`LaunchOptions`].
+    /// Parses raw CLI arguments (including Windows IFEO-injected `taskmgr.exe` tokens) and
+    /// environment overrides into structured [`LaunchOptions`].
     #[must_use]
     pub fn from_args(args: &[String], env_allow_multiple: bool) -> Self {
+        let ifeo_launched = is_ifeo_invocation(args);
+        let cleaned_args = strip_ifeo_args(args);
+        let has_flag = |flag: &str| cleaned_args.iter().any(|a| a.eq_ignore_ascii_case(flag));
+
+        let headless = if has_flag(ENABLE_IFEO_ARG) {
+            Some(HeadlessCommand::EnableIfeo)
+        } else if has_flag(DISABLE_IFEO_ARG) {
+            Some(HeadlessCommand::DisableIfeo {
+                force: has_flag(FORCE_ARG),
+            })
+        } else if has_flag(INSTALL_SERVICE_ARG) {
+            Some(HeadlessCommand::InstallService)
+        } else if has_flag(START_SERVICE_ARG) {
+            Some(HeadlessCommand::StartService)
+        } else if has_flag(STOP_SERVICE_ARG) {
+            Some(HeadlessCommand::StopService)
+        } else if has_flag(UNINSTALL_SERVICE_ARG) {
+            Some(HeadlessCommand::UninstallService)
+        } else {
+            None
+        };
+
         Self {
-            initial_tab: ActiveTab::from_cli_args(args).unwrap_or(ActiveTab::Processes),
-            native_taskmgr: args.iter().any(|a| a == NATIVE_TASKMGR_ARG),
-            no_shift_bypass: args.iter().any(|a| a == NO_SHIFT_BYPASS_ARG),
-            allow_multiple: env_allow_multiple || args.iter().any(|a| a == ALLOW_MULTIPLE_ARG),
-            elevated_handoff: args.iter().any(|a| a == ELEVATED_HANDOFF_ARG),
+            initial_tab: ActiveTab::from_cli_args(&cleaned_args).unwrap_or(ActiveTab::Processes),
+            native_taskmgr: has_flag(NATIVE_TASKMGR_ARG),
+            no_shift_bypass: has_flag(NO_SHIFT_BYPASS_ARG),
+            allow_multiple: env_allow_multiple || has_flag(ALLOW_MULTIPLE_ARG),
+            elevated_handoff: has_flag(ELEVATED_HANDOFF_ARG),
+            ifeo_launched,
+            headless,
+            cleaned_args,
         }
     }
 }
@@ -741,6 +823,14 @@ pub struct RustMgrApp {
     pub(crate) is_elevated: bool,
     pub(crate) allow_multiple: bool,
     pub(crate) elevation_in_progress: bool,
+
+    // Phase 4: System Integration (IFEO + optional rustmgr-svc helper service)
+    pub(crate) ifeo_status: Option<IfeoStatus>,
+    pub(crate) helper_service_info: Option<HelperServiceInfo>,
+    pub(crate) service_connected: bool,
+    pub(crate) system_integration_busy: bool,
+    system_integration_gen: u64,
+
     pub(crate) snapshot: Arc<SystemSnapshot>,
     pub(crate) last_tick_at: Instant,
     pub(crate) tick_interval_ms: f32,
@@ -953,6 +1043,11 @@ impl RustMgrApp {
             is_elevated,
             allow_multiple,
             elevation_in_progress: false,
+            ifeo_status: None,
+            helper_service_info: None,
+            service_connected: false,
+            system_integration_busy: false,
+            system_integration_gen: 0,
             snapshot: initial_snapshot,
             last_tick_at: now_init,
             tick_interval_ms: poll_ms as f32,
@@ -1024,6 +1119,9 @@ impl RustMgrApp {
         } else if initial_tab == ActiveTab::Services {
             app.refresh_services_list(cx);
         }
+        // Always probe IFEO & helper-service availability off-UI at startup so TitleBar
+        // status, transparent process/inspector fallbacks, and Settings are ready immediately.
+        app.refresh_system_integration_status(cx);
 
         app
     }
@@ -1369,6 +1467,8 @@ impl RustMgrApp {
                 self.refresh_startup_entries(cx);
             } else if tab == ActiveTab::Services && self.services_list.is_none() {
                 self.refresh_services_list(cx);
+            } else if tab == ActiveTab::Settings {
+                self.refresh_system_integration_status(cx);
             }
             cx.notify();
         }
@@ -1636,13 +1736,45 @@ impl RustMgrApp {
         let req_gen = self.inspector.next_overview_gen();
         self.inspector.peb = LoadState::Loading;
         self.inspector.token = LoadState::Loading;
+        let use_service = self.service_connected;
         cx.spawn(async move |this, cx| {
-            let (peb_res, tok_res) = cx
+            let (peb_res, tok_res, service_dropped) = cx
                 .background_executor()
-                .spawn(async move { (inspect_peb(pid), inspect_token(pid)) })
+                .spawn(async move {
+                    let mut peb_res = inspect_peb(pid);
+                    let mut tok_res = inspect_token(pid);
+                    let need_peb = matches!(&peb_res, Err(e) if e.is_access_denied());
+                    let need_tok = matches!(&tok_res, Err(e) if e.is_access_denied());
+                    let mut service_dropped = false;
+
+                    if use_service && (need_peb || need_tok) {
+                        match ServiceClient::new().inspect_process(pid) {
+                            Ok(elev) => {
+                                if need_peb && let Some(peb) = elev.peb {
+                                    peb_res = Ok(peb);
+                                }
+                                if need_tok && let Some(tok) = elev.token {
+                                    tok_res = Ok(tok);
+                                }
+                            }
+                            Err(err) if is_service_transport_error(&err) => {
+                                service_dropped = true;
+                            }
+                            Err(_) => {}
+                        }
+                    }
+
+                    (peb_res, tok_res, service_dropped)
+                })
                 .await;
             let _ = this.update(cx, |app, cx| {
+                if service_dropped {
+                    app.service_connected = false;
+                }
                 if app.inspector.overview_gen != req_gen {
+                    if service_dropped {
+                        cx.notify();
+                    }
                     return;
                 }
                 app.inspector.peb = map_sys_result(peb_res);
@@ -2116,30 +2248,46 @@ impl RustMgrApp {
         } else {
             Duration::from_millis(200)
         };
+        let use_service = self.service_connected;
 
         cx.spawn(async move |this, cx| {
-            let outcome: Result<String, String> = cx
+            let (outcome, service_dropped): (Result<String, String>, bool) = cx
                 .background_executor()
                 .spawn(async move {
-                    let res = if is_exp {
-                        restart_explorer(pid)
+                    if is_exp {
+                        (
+                            restart_explorer(pid)
+                                .map(|()| ok_msg)
+                                .map_err(|e| e.to_string()),
+                            false,
+                        )
                     } else {
-                        kill_process(pid)
-                    };
-                    res.map(|()| ok_msg).map_err(|e| e.to_string())
+                        let (res, dropped) = retry_via_service(
+                            use_service,
+                            || kill_process(pid),
+                            |client| client.terminate_process(pid, false),
+                        );
+                        (res.map(|()| ok_msg).map_err(|e| e.to_string()), dropped)
+                    }
                 })
                 .await;
 
             let succeeded = cx
                 .update_window(window_handle, |_, window, cx| {
                     let ok = outcome.is_ok();
-                    let _ = this.update(cx, |app, cx| match outcome {
-                        Ok(msg) => {
-                            app.poller.refresh_now();
-                            app.notify_info(msg, window, cx);
+                    let _ = this.update(cx, |app, cx| {
+                        if service_dropped {
+                            app.service_connected = false;
+                            cx.notify();
                         }
-                        Err(err) => {
-                            app.notify_error(format!("{label}: {err}"), window, cx);
+                        match outcome {
+                            Ok(msg) => {
+                                app.poller.refresh_now();
+                                app.notify_info(msg, window, cx);
+                            }
+                            Err(err) => {
+                                app.notify_error(format!("{label}: {err}"), window, cx);
+                            }
                         }
                     });
                     ok && !state_entity.read(cx).closed
@@ -2689,20 +2837,40 @@ impl RustMgrApp {
     ) where
         F: FnOnce() -> Result<String, String> + Send + 'static,
     {
+        self.run_process_action_checked(label, move || (action(), false), window, cx);
+    }
+
+    /// Runs a blocking Win32 action (with optional helper-service fallback) on the background
+    /// executor, marking `service_connected = false` if the helper pipe became unreachable.
+    fn run_process_action_checked<F>(
+        &mut self,
+        label: String,
+        action: F,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) where
+        F: FnOnce() -> (Result<String, String>, bool) + Send + 'static,
+    {
         let window_handle = window.window_handle();
         cx.spawn(async move |this, cx| {
-            let outcome = cx
+            let (outcome, service_dropped) = cx
                 .background_executor()
                 .spawn(async move { action() })
                 .await;
             let _ = cx.update_window(window_handle, |_, window, cx| {
-                let _ = this.update(cx, |app, cx| match outcome {
-                    Ok(ok_msg) => {
-                        app.poller.refresh_now();
-                        app.notify_info(ok_msg, window, cx);
+                let _ = this.update(cx, |app, cx| {
+                    if service_dropped {
+                        app.service_connected = false;
+                        cx.notify();
                     }
-                    Err(err_msg) => {
-                        app.notify_error(format!("{label}: {err_msg}"), window, cx);
+                    match outcome {
+                        Ok(ok_msg) => {
+                            app.poller.refresh_now();
+                            app.notify_info(ok_msg, window, cx);
+                        }
+                        Err(err_msg) => {
+                            app.notify_error(format!("{label}: {err_msg}"), window, cx);
+                        }
                     }
                 });
             });
@@ -2723,12 +2891,20 @@ impl RustMgrApp {
         }
         let s = tr(self.prefs.language);
         let ok_prefix = s.notif_terminated;
-        self.run_process_action(
+        let use_service = self.service_connected;
+        self.run_process_action_checked(
             format!("{} {name}", s.end_task),
             move || {
-                kill_process(pid)
-                    .map(|()| format!("{ok_prefix}: {name} (PID {pid})"))
-                    .map_err(|e| e.to_string())
+                let (res, dropped) = retry_via_service(
+                    use_service,
+                    || kill_process(pid),
+                    |client| client.terminate_process(pid, false),
+                );
+                (
+                    res.map(|()| format!("{ok_prefix}: {name} (PID {pid})"))
+                        .map_err(|e| e.to_string()),
+                    dropped,
+                )
             },
             window,
             cx,
@@ -2769,22 +2945,75 @@ impl RustMgrApp {
         let s = tr(self.prefs.language);
         let ok_prefix = s.notif_tree_terminated;
         let denied_word = s.notif_tree_denied_suffix;
-        self.run_process_action(
+        let use_service = self.service_connected;
+        self.run_process_action_checked(
             format!("{} ({name})", s.ctx_end_tree),
             move || {
-                kill_process_tree(pid)
-                    .map(|report| {
+                let mut service_dropped = false;
+                let res = match kill_process_tree(pid) {
+                    Ok(mut report) => {
+                        if use_service && !report.failed.is_empty() {
+                            let client = ServiceClient::new();
+                            if report.terminated.is_empty() {
+                                match client.terminate_process(pid, true) {
+                                    Ok(()) => {
+                                        let count = report.failed.len().max(1);
+                                        return (
+                                            Ok(format!("{ok_prefix}: {name} ({count})")),
+                                            false,
+                                        );
+                                    }
+                                    Err(svc_err) if is_service_transport_error(&svc_err) => {
+                                        service_dropped = true;
+                                    }
+                                    Err(svc_err) => {
+                                        return (Err(svc_err.to_string()), false);
+                                    }
+                                }
+                            } else {
+                                let prev_failed = std::mem::take(&mut report.failed);
+                                for (failed_pid, prev_err) in prev_failed {
+                                    if service_dropped {
+                                        report.failed.push((failed_pid, prev_err));
+                                        continue;
+                                    }
+                                    match client.terminate_process(failed_pid, false) {
+                                        Ok(()) => report.terminated.push(failed_pid),
+                                        Err(svc_err) if is_service_transport_error(&svc_err) => {
+                                            service_dropped = true;
+                                            report.failed.push((failed_pid, prev_err));
+                                        }
+                                        Err(svc_err) => {
+                                            report.failed.push((failed_pid, svc_err.to_string()));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
                         if report.failed.is_empty() {
-                            format!("{ok_prefix}: {name} ({})", report.terminated.len())
+                            Ok(format!("{ok_prefix}: {name} ({})", report.terminated.len()))
                         } else {
-                            format!(
+                            Ok(format!(
                                 "{ok_prefix}: {name} ({}, {} {denied_word})",
                                 report.terminated.len(),
                                 report.failed.len()
-                            )
+                            ))
                         }
-                    })
-                    .map_err(|e| e.to_string())
+                    }
+                    Err(err) if use_service && err.is_access_denied() => {
+                        match ServiceClient::new().terminate_process(pid, true) {
+                            Ok(()) => Ok(format!("{ok_prefix}: {name}")),
+                            Err(svc_err) if is_service_transport_error(&svc_err) => {
+                                service_dropped = true;
+                                Err(err.to_string())
+                            }
+                            Err(svc_err) => Err(svc_err.to_string()),
+                        }
+                    }
+                    Err(err) => Err(err.to_string()),
+                };
+                (res, service_dropped)
             },
             window,
             cx,
@@ -2800,26 +3029,41 @@ impl RustMgrApp {
         cx: &mut Context<Self>,
     ) {
         let s = tr(self.prefs.language);
+        let use_service = self.service_connected;
         if is_suspended {
             let ok_prefix = s.notif_resumed;
-            self.run_process_action(
+            self.run_process_action_checked(
                 format!("{} {name}", s.resume),
                 move || {
-                    resume_process(pid)
-                        .map(|()| format!("{ok_prefix}: {name} (PID {pid})"))
-                        .map_err(|e| e.to_string())
+                    let (res, dropped) = retry_via_service(
+                        use_service,
+                        || resume_process(pid),
+                        |client| client.resume_process(pid),
+                    );
+                    (
+                        res.map(|()| format!("{ok_prefix}: {name} (PID {pid})"))
+                            .map_err(|e| e.to_string()),
+                        dropped,
+                    )
                 },
                 window,
                 cx,
             );
         } else {
             let ok_prefix = s.notif_suspended;
-            self.run_process_action(
+            self.run_process_action_checked(
                 format!("{} {name}", s.pause),
                 move || {
-                    suspend_process(pid)
-                        .map(|()| format!("{ok_prefix}: {name} (PID {pid})"))
-                        .map_err(|e| e.to_string())
+                    let (res, dropped) = retry_via_service(
+                        use_service,
+                        || suspend_process(pid),
+                        |client| client.suspend_process(pid),
+                    );
+                    (
+                        res.map(|()| format!("{ok_prefix}: {name} (PID {pid})"))
+                            .map_err(|e| e.to_string()),
+                        dropped,
+                    )
                 },
                 window,
                 cx,
@@ -2842,12 +3086,20 @@ impl RustMgrApp {
         } else {
             s.notif_eco_disabled
         };
-        self.run_process_action(
+        let use_service = self.service_connected;
+        self.run_process_action_checked(
             format!("EcoQoS ({name})"),
             move || {
-                set_efficiency_mode(pid, target)
-                    .map(|()| format!("{ok_prefix}: {name} (PID {pid})"))
-                    .map_err(|e| e.to_string())
+                let (res, dropped) = retry_via_service(
+                    use_service,
+                    || set_efficiency_mode(pid, target),
+                    |client| client.set_eco_qos(pid, target),
+                );
+                (
+                    res.map(|()| format!("{ok_prefix}: {name} (PID {pid})"))
+                        .map_err(|e| e.to_string()),
+                    dropped,
+                )
             },
             window,
             cx,
@@ -2864,12 +3116,20 @@ impl RustMgrApp {
     ) {
         let s = tr(self.prefs.language);
         let lbl = priority_label_i18n(priority, self.prefs.language);
-        self.run_process_action(
+        let use_service = self.service_connected;
+        self.run_process_action_checked(
             format!("{} ({name})", s.col_priority),
             move || {
-                set_priority(pid, priority)
-                    .map(|()| format!("{name} (PID {pid}) → {lbl}"))
-                    .map_err(|e| e.to_string())
+                let (res, dropped) = retry_via_service(
+                    use_service,
+                    || set_priority(pid, priority),
+                    |client| client.set_priority(pid, priority),
+                );
+                (
+                    res.map(|()| format!("{name} (PID {pid}) → {lbl}"))
+                        .map_err(|e| e.to_string()),
+                    dropped,
+                )
             },
             window,
             cx,
@@ -3074,6 +3334,593 @@ impl RustMgrApp {
         .detach();
     }
 
+    // --- Phase 4: System Integration (IFEO Replacement & Optional Helper Service) ---
+
+    /// Applies a fresh off-UI System Integration status snapshot and re-loads any
+    /// `AccessDenied` inspector overview cards automatically when the helper service connects.
+    fn apply_system_integration_snapshot(
+        &mut self,
+        snap: SystemIntegrationSnapshot,
+        cx: &mut Context<Self>,
+    ) {
+        let became_connected = !self.service_connected && snap.service_connected;
+        self.ifeo_status = Some(snap.ifeo);
+        self.helper_service_info = Some(snap.service_info);
+        self.service_connected = snap.service_connected;
+
+        if became_connected
+            && self.prefs.show_process_inspector
+            && let Some(sel) = self.selected_process
+            && (matches!(self.inspector.peb, LoadState::AccessDenied)
+                || matches!(self.inspector.token, LoadState::AccessDenied))
+        {
+            self.load_inspector_overview(sel.pid, cx);
+        }
+    }
+
+    /// Queries IFEO registry status, `rustmgr-svc` SCM/binary status, and Named Pipe
+    /// connectivity off the UI thread, discarding stale overlapping probes.
+    pub(crate) fn refresh_system_integration_status(&mut self, cx: &mut Context<Self>) {
+        self.system_integration_gen = self.system_integration_gen.wrapping_add(1);
+        let req_gen = self.system_integration_gen;
+        cx.spawn(async move |this, cx| {
+            let snap = cx
+                .background_executor()
+                .spawn(async move { query_system_integration_snapshot() })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.system_integration_gen != req_gen {
+                    return;
+                }
+                app.apply_system_integration_snapshot(snap, cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Jumps straight to `Settings -> System` and refreshes IFEO/service status.
+    pub(crate) fn open_system_integration_settings(&mut self, cx: &mut Context<Self>) {
+        self.settings_category = SettingsCategory::System;
+        if self.active_tab == ActiveTab::Settings {
+            self.refresh_system_integration_status(cx);
+            cx.notify();
+        } else {
+            self.set_active_tab(ActiveTab::Settings, cx);
+        }
+    }
+
+    /// Enables reversible IFEO Task Manager replacement (`HKLM\...\taskmgr.exe\Debugger`).
+    ///
+    /// Routing order (100% off-UI):
+    /// 1. Direct registry write when already running elevated.
+    /// 2. UAC-free Named Pipe IPC via `rustmgr-svc` when connected.
+    /// 3. Elevated headless CLI trampoline (`rustmgr.exe --enable-ifeo --no-shift-bypass`)
+    ///    followed by bounded background status polling.
+    pub(crate) fn action_enable_ifeo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.system_integration_busy {
+            return;
+        }
+        self.system_integration_busy = true;
+        cx.notify();
+
+        let elevated = self.is_elevated;
+        let use_service = self.service_connected;
+        let window_handle = window.window_handle();
+
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    if elevated {
+                        return match std::env::current_exe()
+                            .map_err(sys_core::SysError::from)
+                            .and_then(|exe| enable_ifeo(&exe))
+                        {
+                            Ok(()) => IntegrationActionOutcome::Completed(
+                                query_system_integration_snapshot(),
+                            ),
+                            Err(err) => IntegrationActionOutcome::Failed {
+                                message: err.to_string(),
+                                snapshot: query_system_integration_snapshot(),
+                            },
+                        };
+                    }
+
+                    if use_service {
+                        match ServiceClient::new().enable_ifeo() {
+                            Ok(()) => {
+                                return IntegrationActionOutcome::Completed(
+                                    query_system_integration_snapshot(),
+                                );
+                            }
+                            Err(err) if is_service_transport_error(&err) => {
+                                // Service disappeared mid-flight; fall back cleanly to elevated trampoline.
+                            }
+                            Err(err) => {
+                                return IntegrationActionOutcome::Failed {
+                                    message: err.to_string(),
+                                    snapshot: query_system_integration_snapshot(),
+                                };
+                            }
+                        }
+                    }
+
+                    let trampoline_args =
+                        vec![ENABLE_IFEO_ARG.to_string(), NO_SHIFT_BYPASS_ARG.to_string()];
+                    match relaunch_current_exe_elevated(&trampoline_args) {
+                        Ok(ElevationOutcome::Launched) => {
+                            IntegrationActionOutcome::ElevatedTrampolineLaunched
+                        }
+                        Ok(ElevationOutcome::Cancelled) => IntegrationActionOutcome::Cancelled,
+                        Ok(ElevationOutcome::AlreadyElevated) => match std::env::current_exe()
+                            .map_err(sys_core::SysError::from)
+                            .and_then(|exe| enable_ifeo(&exe))
+                        {
+                            Ok(()) => IntegrationActionOutcome::Completed(
+                                query_system_integration_snapshot(),
+                            ),
+                            Err(err) => IntegrationActionOutcome::Failed {
+                                message: err.to_string(),
+                                snapshot: query_system_integration_snapshot(),
+                            },
+                        },
+                        Err(err) => IntegrationActionOutcome::Failed {
+                            message: err.to_string(),
+                            snapshot: query_system_integration_snapshot(),
+                        },
+                    }
+                })
+                .await;
+
+            let final_outcome = match outcome {
+                IntegrationActionOutcome::ElevatedTrampolineLaunched => {
+                    let mut latest = None;
+                    for _ in 0..12 {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(250))
+                            .await;
+                        let snap = cx
+                            .background_executor()
+                            .spawn(async move { query_system_integration_snapshot() })
+                            .await;
+                        let done = snap.ifeo.is_enabled_self();
+                        latest = Some(snap);
+                        if done {
+                            break;
+                        }
+                    }
+                    let snap = match latest {
+                        Some(s) => s,
+                        None => {
+                            cx.background_executor()
+                                .spawn(async move { query_system_integration_snapshot() })
+                                .await
+                        }
+                    };
+                    if snap.ifeo.is_enabled_self() {
+                        IntegrationActionOutcome::Completed(snap)
+                    } else {
+                        IntegrationActionOutcome::TrampolinePending(snap)
+                    }
+                }
+                other => other,
+            };
+
+            let _ = cx.update_window(window_handle, |_, window, cx| {
+                let _ = this.update(cx, |app, cx| {
+                    app.system_integration_busy = false;
+                    let s = tr(app.prefs.language);
+                    match final_outcome {
+                        IntegrationActionOutcome::Completed(snap) => {
+                            app.apply_system_integration_snapshot(snap, cx);
+                            app.notify_info(s.notif_ifeo_enabled, window, cx);
+                        }
+                        IntegrationActionOutcome::TrampolinePending(snap) => {
+                            app.apply_system_integration_snapshot(snap, cx);
+                            app.notify_subtle_info(s.notif_elevation_requested, window, cx);
+                        }
+                        IntegrationActionOutcome::Cancelled => {
+                            app.notify_subtle_info(s.notif_uac_cancelled, window, cx);
+                        }
+                        IntegrationActionOutcome::Failed { message, snapshot } => {
+                            app.apply_system_integration_snapshot(snapshot, cx);
+                            app.notify_error(
+                                format!("{}: {message}", s.notif_ifeo_failed),
+                                window,
+                                cx,
+                            );
+                        }
+                        IntegrationActionOutcome::ElevatedTrampolineLaunched
+                        | IntegrationActionOutcome::MissingServiceBinary => {}
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+    }
+
+    /// Disables IFEO Task Manager replacement. When `force` is `false`, only removes IFEO
+    /// when it points to this `rustmgr.exe`; when `force` is `true`, clears any debugger entry.
+    pub(crate) fn action_disable_ifeo(
+        &mut self,
+        force: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.system_integration_busy {
+            return;
+        }
+        self.system_integration_busy = true;
+        cx.notify();
+
+        let elevated = self.is_elevated;
+        let use_service = self.service_connected;
+        let window_handle = window.window_handle();
+
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    let run_direct = || {
+                        if force {
+                            disable_ifeo(None).map(|_| ())
+                        } else {
+                            std::env::current_exe()
+                                .map_err(sys_core::SysError::from)
+                                .and_then(|exe| disable_ifeo(Some(&exe)).map(|_| ()))
+                        }
+                    };
+
+                    if elevated {
+                        return match run_direct() {
+                            Ok(()) => IntegrationActionOutcome::Completed(
+                                query_system_integration_snapshot(),
+                            ),
+                            Err(err) => IntegrationActionOutcome::Failed {
+                                message: err.to_string(),
+                                snapshot: query_system_integration_snapshot(),
+                            },
+                        };
+                    }
+
+                    if use_service {
+                        match ServiceClient::new().disable_ifeo(force) {
+                            Ok(()) => {
+                                return IntegrationActionOutcome::Completed(
+                                    query_system_integration_snapshot(),
+                                );
+                            }
+                            Err(err) if is_service_transport_error(&err) => {
+                                // Service disconnected; fall through cleanly to elevated trampoline.
+                            }
+                            Err(err) => {
+                                return IntegrationActionOutcome::Failed {
+                                    message: err.to_string(),
+                                    snapshot: query_system_integration_snapshot(),
+                                };
+                            }
+                        }
+                    }
+
+                    let mut trampoline_args = vec![DISABLE_IFEO_ARG.to_string()];
+                    if force {
+                        trampoline_args.push(FORCE_ARG.to_string());
+                    }
+                    trampoline_args.push(NO_SHIFT_BYPASS_ARG.to_string());
+
+                    match relaunch_current_exe_elevated(&trampoline_args) {
+                        Ok(ElevationOutcome::Launched) => {
+                            IntegrationActionOutcome::ElevatedTrampolineLaunched
+                        }
+                        Ok(ElevationOutcome::Cancelled) => IntegrationActionOutcome::Cancelled,
+                        Ok(ElevationOutcome::AlreadyElevated) => match run_direct() {
+                            Ok(()) => IntegrationActionOutcome::Completed(
+                                query_system_integration_snapshot(),
+                            ),
+                            Err(err) => IntegrationActionOutcome::Failed {
+                                message: err.to_string(),
+                                snapshot: query_system_integration_snapshot(),
+                            },
+                        },
+                        Err(err) => IntegrationActionOutcome::Failed {
+                            message: err.to_string(),
+                            snapshot: query_system_integration_snapshot(),
+                        },
+                    }
+                })
+                .await;
+
+            let is_disabled_target = |ifeo: &IfeoStatus| {
+                if force {
+                    !ifeo.is_active()
+                } else {
+                    !ifeo.is_enabled_self()
+                }
+            };
+
+            let final_outcome = match outcome {
+                IntegrationActionOutcome::ElevatedTrampolineLaunched => {
+                    let mut latest = None;
+                    for _ in 0..12 {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(250))
+                            .await;
+                        let snap = cx
+                            .background_executor()
+                            .spawn(async move { query_system_integration_snapshot() })
+                            .await;
+                        let done = is_disabled_target(&snap.ifeo);
+                        latest = Some(snap);
+                        if done {
+                            break;
+                        }
+                    }
+                    let snap = match latest {
+                        Some(s) => s,
+                        None => {
+                            cx.background_executor()
+                                .spawn(async move { query_system_integration_snapshot() })
+                                .await
+                        }
+                    };
+                    if is_disabled_target(&snap.ifeo) {
+                        IntegrationActionOutcome::Completed(snap)
+                    } else {
+                        IntegrationActionOutcome::TrampolinePending(snap)
+                    }
+                }
+                other => other,
+            };
+
+            let _ = cx.update_window(window_handle, |_, window, cx| {
+                let _ = this.update(cx, |app, cx| {
+                    app.system_integration_busy = false;
+                    let s = tr(app.prefs.language);
+                    match final_outcome {
+                        IntegrationActionOutcome::Completed(snap) => {
+                            app.apply_system_integration_snapshot(snap, cx);
+                            app.notify_info(s.notif_ifeo_disabled, window, cx);
+                        }
+                        IntegrationActionOutcome::TrampolinePending(snap) => {
+                            app.apply_system_integration_snapshot(snap, cx);
+                            app.notify_subtle_info(s.notif_elevation_requested, window, cx);
+                        }
+                        IntegrationActionOutcome::Cancelled => {
+                            app.notify_subtle_info(s.notif_uac_cancelled, window, cx);
+                        }
+                        IntegrationActionOutcome::Failed { message, snapshot } => {
+                            app.apply_system_integration_snapshot(snapshot, cx);
+                            app.notify_error(
+                                format!("{}: {message}", s.notif_ifeo_failed),
+                                window,
+                                cx,
+                            );
+                        }
+                        IntegrationActionOutcome::ElevatedTrampolineLaunched
+                        | IntegrationActionOutcome::MissingServiceBinary => {}
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+    }
+
+    /// Installs, starts, stops, or uninstalls the optional `rustmgr-svc` helper service off-UI,
+    /// calling Windows SCM directly when elevated or invoking the corresponding elevated CLI
+    /// trampoline (`--install-service` / `--start-service` / `--stop-service` / `--uninstall-service`)
+    /// when running non-elevated.
+    pub(crate) fn action_helper_service(
+        &mut self,
+        op: HelperServiceOp,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.system_integration_busy {
+            return;
+        }
+        self.system_integration_busy = true;
+        cx.notify();
+
+        let elevated = self.is_elevated;
+        let window_handle = window.window_handle();
+
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    let resolve_svc_binary = || -> Option<PathBuf> {
+                        let exe = std::env::current_exe().ok()?;
+                        let svc = service_ipc::helper_service_exe_path(&exe)?;
+                        svc.is_file().then_some(svc)
+                    };
+
+                    if op == HelperServiceOp::InstallAndStart && resolve_svc_binary().is_none() {
+                        return IntegrationActionOutcome::MissingServiceBinary;
+                    }
+
+                    let run_direct = || -> sys_core::Result<()> {
+                        match op {
+                            HelperServiceOp::InstallAndStart => {
+                                let svc_exe = resolve_svc_binary().ok_or_else(|| {
+                                    sys_core::SysError::NotFound {
+                                        context: "sibling rustmgr-svc.exe not found".to_string(),
+                                    }
+                                })?;
+                                service_ipc::install_and_start_service(&svc_exe)
+                            }
+                            HelperServiceOp::Start => service_ipc::start_service(),
+                            HelperServiceOp::Stop => service_ipc::stop_service(),
+                            HelperServiceOp::Uninstall => service_ipc::uninstall_service(),
+                        }
+                    };
+
+                    if elevated {
+                        return match run_direct() {
+                            Ok(()) => IntegrationActionOutcome::Completed(
+                                query_system_integration_snapshot(),
+                            ),
+                            Err(err) => IntegrationActionOutcome::Failed {
+                                message: err.to_string(),
+                                snapshot: query_system_integration_snapshot(),
+                            },
+                        };
+                    }
+
+                    let flag = match op {
+                        HelperServiceOp::InstallAndStart => INSTALL_SERVICE_ARG,
+                        HelperServiceOp::Start => START_SERVICE_ARG,
+                        HelperServiceOp::Stop => STOP_SERVICE_ARG,
+                        HelperServiceOp::Uninstall => UNINSTALL_SERVICE_ARG,
+                    };
+                    let trampoline_args = vec![flag.to_string(), NO_SHIFT_BYPASS_ARG.to_string()];
+
+                    match relaunch_current_exe_elevated(&trampoline_args) {
+                        Ok(ElevationOutcome::Launched) => {
+                            IntegrationActionOutcome::ElevatedTrampolineLaunched
+                        }
+                        Ok(ElevationOutcome::Cancelled) => IntegrationActionOutcome::Cancelled,
+                        Ok(ElevationOutcome::AlreadyElevated) => match run_direct() {
+                            Ok(()) => IntegrationActionOutcome::Completed(
+                                query_system_integration_snapshot(),
+                            ),
+                            Err(err) => IntegrationActionOutcome::Failed {
+                                message: err.to_string(),
+                                snapshot: query_system_integration_snapshot(),
+                            },
+                        },
+                        Err(err) => IntegrationActionOutcome::Failed {
+                            message: err.to_string(),
+                            snapshot: query_system_integration_snapshot(),
+                        },
+                    }
+                })
+                .await;
+
+            let matches_target = |snap: &SystemIntegrationSnapshot, require_pipe: bool| match op {
+                HelperServiceOp::InstallAndStart | HelperServiceOp::Start => {
+                    snap.service_info.state == HelperServiceState::Running
+                        && (!require_pipe || snap.service_connected)
+                }
+                HelperServiceOp::Stop => {
+                    snap.service_info.state == HelperServiceState::Stopped
+                        && !snap.service_connected
+                }
+                HelperServiceOp::Uninstall => {
+                    snap.service_info.state == HelperServiceState::NotInstalled
+                        && !snap.service_connected
+                }
+            };
+
+            let final_outcome = match outcome {
+                IntegrationActionOutcome::Completed(mut snap) => {
+                    // When starting directly as Admin, give the Named Pipe server a brief moment
+                    // to bind so the TitleBar `Service` indicator updates immediately.
+                    if matches!(
+                        op,
+                        HelperServiceOp::InstallAndStart | HelperServiceOp::Start
+                    ) && !snap.service_connected
+                    {
+                        for _ in 0..5 {
+                            cx.background_executor()
+                                .timer(Duration::from_millis(200))
+                                .await;
+                            snap = cx
+                                .background_executor()
+                                .spawn(async move { query_system_integration_snapshot() })
+                                .await;
+                            if snap.service_connected {
+                                break;
+                            }
+                        }
+                    }
+                    IntegrationActionOutcome::Completed(snap)
+                }
+                IntegrationActionOutcome::ElevatedTrampolineLaunched => {
+                    let mut latest = None;
+                    for attempt in 0..24 {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(250))
+                            .await;
+                        let snap = cx
+                            .background_executor()
+                            .spawn(async move { query_system_integration_snapshot() })
+                            .await;
+                        let require_pipe = attempt < 16;
+                        let done = matches_target(&snap, require_pipe);
+                        latest = Some(snap);
+                        if done {
+                            break;
+                        }
+                    }
+                    let snap = match latest {
+                        Some(s) => s,
+                        None => {
+                            cx.background_executor()
+                                .spawn(async move { query_system_integration_snapshot() })
+                                .await
+                        }
+                    };
+                    if matches_target(&snap, false) {
+                        IntegrationActionOutcome::Completed(snap)
+                    } else {
+                        IntegrationActionOutcome::TrampolinePending(snap)
+                    }
+                }
+                other => other,
+            };
+
+            let _ = cx.update_window(window_handle, |_, window, cx| {
+                let _ = this.update(cx, |app, cx| {
+                    app.system_integration_busy = false;
+                    let s = tr(app.prefs.language);
+                    match final_outcome {
+                        IntegrationActionOutcome::Completed(snap) => {
+                            app.apply_system_integration_snapshot(snap, cx);
+                            if app.services_list.is_some() {
+                                app.refresh_services_list(cx);
+                            }
+                            let msg = match op {
+                                HelperServiceOp::InstallAndStart => s.notif_helper_svc_installed,
+                                HelperServiceOp::Start => s.notif_helper_svc_started,
+                                HelperServiceOp::Stop => s.notif_helper_svc_stopped,
+                                HelperServiceOp::Uninstall => s.notif_helper_svc_uninstalled,
+                            };
+                            app.notify_info(msg, window, cx);
+                        }
+                        IntegrationActionOutcome::TrampolinePending(snap) => {
+                            app.apply_system_integration_snapshot(snap, cx);
+                            if app.services_list.is_some() {
+                                app.refresh_services_list(cx);
+                            }
+                            app.notify_subtle_info(s.notif_elevation_requested, window, cx);
+                        }
+                        IntegrationActionOutcome::MissingServiceBinary => {
+                            app.refresh_system_integration_status(cx);
+                            app.notify_error(s.notif_helper_svc_no_binary, window, cx);
+                        }
+                        IntegrationActionOutcome::Cancelled => {
+                            app.notify_subtle_info(s.notif_uac_cancelled, window, cx);
+                        }
+                        IntegrationActionOutcome::Failed { message, snapshot } => {
+                            app.apply_system_integration_snapshot(snapshot, cx);
+                            app.notify_error(
+                                format!("{}: {message}", s.notif_helper_svc_failed),
+                                window,
+                                cx,
+                            );
+                        }
+                        IntegrationActionOutcome::ElevatedTrampolineLaunched => {}
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+    }
+
     pub(crate) fn open_affinity_dialog(
         &mut self,
         pid: u32,
@@ -3227,6 +4074,8 @@ impl RustMgrApp {
             self.refresh_startup_entries(cx);
         } else if self.active_tab == ActiveTab::Services {
             self.refresh_services_list(cx);
+        } else if self.active_tab == ActiveTab::Settings {
+            self.refresh_system_integration_status(cx);
         } else if self.active_tab == ActiveTab::Processes
             && self.prefs.show_process_inspector
             && self.selected_process.is_some()
@@ -3773,6 +4622,89 @@ impl Render for RustMgrApp {
     }
 }
 
+/// Snapshot of IFEO replacement and optional `rustmgr-svc` helper service status gathered off-UI.
+struct SystemIntegrationSnapshot {
+    ifeo: IfeoStatus,
+    service_info: HelperServiceInfo,
+    service_connected: bool,
+}
+
+enum IntegrationActionOutcome {
+    Completed(SystemIntegrationSnapshot),
+    ElevatedTrampolineLaunched,
+    TrampolinePending(SystemIntegrationSnapshot),
+    Cancelled,
+    MissingServiceBinary,
+    Failed {
+        message: String,
+        snapshot: SystemIntegrationSnapshot,
+    },
+}
+
+/// Queries IFEO status, SCM service installation state, sibling binary presence, and Named Pipe
+/// reachability. Blocking Win32 helper — MUST only be invoked on `cx.background_executor()`.
+fn query_system_integration_snapshot() -> SystemIntegrationSnapshot {
+    let current_exe = std::env::current_exe().ok();
+    let ifeo = current_exe
+        .as_deref()
+        .map(query_ifeo_status)
+        .unwrap_or_else(|| IfeoStatus::Error("unable to resolve current executable".to_string()));
+    let service_info = current_exe
+        .as_deref()
+        .map(service_ipc::query_service_info)
+        .unwrap_or(HelperServiceInfo {
+            state: HelperServiceState::Unknown(0),
+            binary_present: false,
+            binary_path: None,
+        });
+    let service_connected = service_ipc::is_service_reachable();
+    SystemIntegrationSnapshot {
+        ifeo,
+        service_info,
+        service_connected,
+    }
+}
+
+/// Returns `true` if `err` indicates the helper-service Named Pipe is unreachable or timed out
+/// (as opposed to a policy/permission rejection returned by a live service).
+fn is_service_transport_error(err: &sys_core::SysError) -> bool {
+    match err {
+        sys_core::SysError::Io(_) | sys_core::SysError::Timeout { .. } => true,
+        sys_core::SysError::NotFound { context } => {
+            context.contains("pipe")
+                || context.contains("CreateFileW")
+                || context.contains("WaitNamedPipeW")
+        }
+        _ => false,
+    }
+}
+
+/// Executes `direct` Win32 process control first; if it returns `AccessDenied` and the helper
+/// service is connected, transparently retries via [`ServiceClient`] on the same background thread.
+/// Returns `(result, service_dropped)`.
+fn retry_via_service<T, FDirect, FService>(
+    use_service: bool,
+    direct: FDirect,
+    via_service: FService,
+) -> (sys_core::Result<T>, bool)
+where
+    FDirect: FnOnce() -> sys_core::Result<T>,
+    FService: FnOnce(&ServiceClient) -> sys_core::Result<T>,
+{
+    match direct() {
+        Ok(val) => (Ok(val), false),
+        Err(err) if use_service && err.is_access_denied() => {
+            let client = ServiceClient::new();
+            match via_service(&client) {
+                Ok(val) => (Ok(val), false),
+                Err(svc_err) if is_service_transport_error(&svc_err) => (Err(err), true),
+                Err(svc_err) => (Err(svc_err), false),
+            }
+        }
+        Err(err) => (Err(err), false),
+    }
+}
+
 /// Converts a `sys_core::Result<T>` into a [`LoadState<T>`], distinguishing `AccessDenied`.
 fn map_sys_result<T>(res: sys_core::Result<T>) -> LoadState<T> {
     match res {
@@ -4052,6 +4984,141 @@ mod tests {
         let handoff_only = LaunchOptions::from_args(&[ELEVATED_HANDOFF_ARG.to_string()], false);
         assert_eq!(handoff_only.initial_tab, ActiveTab::Processes);
         assert!(handoff_only.elevated_handoff);
+        assert!(!handoff_only.ifeo_launched);
+        assert_eq!(handoff_only.headless, None);
+    }
+
+    #[test]
+    fn launch_options_strip_ifeo_args_and_preserve_tabs_and_escape_hatch() {
+        // Typical Windows Ctrl+Shift+Esc IFEO invocation with injected Taskmgr.exe path and /7.
+        let ctrl_shift_esc = LaunchOptions::from_args(
+            &[
+                IFEO_LAUNCHED_FLAG.to_string(),
+                r"C:\Windows\System32\Taskmgr.exe".to_string(),
+                "/7".to_string(),
+            ],
+            false,
+        );
+        assert!(ctrl_shift_esc.ifeo_launched);
+        assert_eq!(ctrl_shift_esc.initial_tab, ActiveTab::Processes);
+        assert_eq!(ctrl_shift_esc.headless, None);
+        assert!(!ctrl_shift_esc.native_taskmgr);
+        assert!(ctrl_shift_esc.cleaned_args.is_empty());
+
+        // Quoted taskmgr.exe path + /4 switch + explicit rustmgr tab flag.
+        let with_tab = LaunchOptions::from_args(
+            &[
+                IFEO_LAUNCHED_FLAG.to_string(),
+                r#""C:\Windows\System32\taskmgr.exe""#.to_string(),
+                "/4".to_string(),
+                "--tab=performance".to_string(),
+            ],
+            false,
+        );
+        assert!(with_tab.ifeo_launched);
+        assert_eq!(with_tab.initial_tab, ActiveTab::Performance);
+        assert_eq!(with_tab.cleaned_args, vec!["--tab=performance".to_string()]);
+        assert_eq!(
+            ActiveTab::from_cli_args(&[
+                IFEO_LAUNCHED_FLAG.to_string(),
+                r"C:\Windows\System32\taskmgr.exe".to_string(),
+                "/4".to_string(),
+                "--tab=services".to_string(),
+            ]),
+            Some(ActiveTab::Services)
+        );
+
+        // Native Task Manager escape-hatch CLI flag (also used by Tier 3 elevated trampoline).
+        let native = LaunchOptions::from_args(
+            &[
+                NATIVE_TASKMGR_ARG.to_string(),
+                NO_SHIFT_BYPASS_ARG.to_string(),
+            ],
+            false,
+        );
+        assert!(native.native_taskmgr);
+        assert!(native.no_shift_bypass);
+        assert_eq!(native.headless, None);
+        assert!(!native.ifeo_launched);
+    }
+
+    #[test]
+    fn launch_options_parse_all_headless_elevated_trampolines() {
+        let en = LaunchOptions::from_args(
+            &[ENABLE_IFEO_ARG.to_string(), NO_SHIFT_BYPASS_ARG.to_string()],
+            false,
+        );
+        assert_eq!(en.headless, Some(HeadlessCommand::EnableIfeo));
+        assert!(en.no_shift_bypass);
+        assert_eq!(en.initial_tab, ActiveTab::Processes);
+
+        let dis = LaunchOptions::from_args(&[DISABLE_IFEO_ARG.to_string()], false);
+        assert_eq!(
+            dis.headless,
+            Some(HeadlessCommand::DisableIfeo { force: false })
+        );
+
+        let dis_force = LaunchOptions::from_args(
+            &[
+                "--DISABLE-IFEO".to_string(),
+                "--FORCE".to_string(),
+                NO_SHIFT_BYPASS_ARG.to_string(),
+            ],
+            false,
+        );
+        assert_eq!(
+            dis_force.headless,
+            Some(HeadlessCommand::DisableIfeo { force: true })
+        );
+
+        let install = LaunchOptions::from_args(&[INSTALL_SERVICE_ARG.to_string()], false);
+        assert_eq!(install.headless, Some(HeadlessCommand::InstallService));
+
+        let start = LaunchOptions::from_args(&[START_SERVICE_ARG.to_string()], false);
+        assert_eq!(start.headless, Some(HeadlessCommand::StartService));
+
+        let stop = LaunchOptions::from_args(&[STOP_SERVICE_ARG.to_string()], false);
+        assert_eq!(stop.headless, Some(HeadlessCommand::StopService));
+
+        let uninstall = LaunchOptions::from_args(&[UNINSTALL_SERVICE_ARG.to_string()], false);
+        assert_eq!(uninstall.headless, Some(HeadlessCommand::UninstallService));
+
+        // None of the headless flags should be mistaken for tab slugs.
+        for flag in [
+            ENABLE_IFEO_ARG,
+            DISABLE_IFEO_ARG,
+            FORCE_ARG,
+            INSTALL_SERVICE_ARG,
+            START_SERVICE_ARG,
+            STOP_SERVICE_ARG,
+            UNINSTALL_SERVICE_ARG,
+        ] {
+            assert_eq!(ActiveTab::from_cli_args(&[flag.to_string()]), None);
+        }
+    }
+
+    #[test]
+    fn service_transport_error_distinguishes_pipe_failures_from_policy_denials() {
+        assert!(is_service_transport_error(&sys_core::SysError::NotFound {
+            context: r"CreateFileW('\\.\pipe\rustmgr_svc_v1')".to_string(),
+        }));
+        assert!(is_service_transport_error(&sys_core::SysError::Timeout {
+            context: "ReadFile(service pipe)".to_string(),
+        }));
+        assert!(is_service_transport_error(&sys_core::SysError::Io(
+            std::io::Error::new(std::io::ErrorKind::BrokenPipe, "closed"),
+        )));
+        assert!(!is_service_transport_error(
+            &sys_core::SysError::AccessDenied {
+                context: "protected system process".to_string(),
+            }
+        ));
+        assert!(!is_service_transport_error(&sys_core::SysError::NotFound {
+            context: "process 1234".to_string(),
+        }));
+        assert!(!is_service_transport_error(
+            &sys_core::SysError::InvalidInput("bad pid".to_string())
+        ));
     }
 
     #[test]
