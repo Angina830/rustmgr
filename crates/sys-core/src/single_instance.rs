@@ -2,12 +2,12 @@
 //!
 //! Ensures only one primary `rustmgr` instance runs per user session. When a second
 //! instance launches (for example via `Ctrl+Shift+Esc` or IFEO), it forwards its CLI
-//! arguments over a Named Pipe to the primary instance so the existing window can
-//! focus immediately without spawning a duplicate process.
+//! arguments over a session-scoped Named Pipe to the primary instance so the existing
+//! window can focus immediately without spawning a duplicate process.
 
 use std::ffi::c_void;
-use std::mem::size_of;
-use std::ptr::null_mut;
+use std::mem::{size_of, zeroed};
+use std::ptr::{null, null_mut};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
@@ -17,36 +17,63 @@ use crossbeam_channel::{Receiver, Sender, unbounded};
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
 use windows_sys::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_PIPE_CONNECTED, GetLastError,
-    INVALID_HANDLE_VALUE, LocalFree,
+    ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_IO_PENDING,
+    ERROR_MORE_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, GetLastError, INVALID_HANDLE_VALUE,
+    WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
 use windows_sys::Win32::Security::{
-    GetTokenInformation, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser,
+    GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, SECURITY_ATTRIBUTES,
+    TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER, TokenIntegrityLevel, TokenSessionId, TokenUser,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_WRITE, FlushFileBuffers, OPEN_EXISTING,
-    PIPE_ACCESS_INBOUND, ReadFile, WriteFile,
+    CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED,
+    FILE_GENERIC_WRITE, FlushFileBuffers, OPEN_EXISTING, PIPE_ACCESS_INBOUND, ReadFile, WriteFile,
 };
+use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_MESSAGE,
-    PIPE_TYPE_MESSAGE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT, WaitNamedPipeW,
+    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_MESSAGE, PIPE_WAIT, WaitNamedPipeW,
 };
-use windows_sys::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, OpenProcessToken};
+use windows_sys::Win32::System::SystemServices::SECURITY_MANDATORY_MEDIUM_RID;
+use windows_sys::Win32::System::Threading::{
+    CreateEventW, CreateMutexW, GetCurrentProcess, INFINITE, OpenProcessToken, ResetEvent,
+    SetEvent, WaitForMultipleObjects,
+};
 
 use crate::error::{Result, SysError};
-use crate::win32::handle::OwnedHandle;
+use crate::win32::handle::{OwnedHandle, OwnedLocalAlloc};
+use crate::win32::privilege::allow_any_set_foreground_window;
 use crate::win32::strings::{from_wide_ptr, to_wide_null};
 
-/// Default Named Mutex identifier for `rustmgr` single-instance locking.
+/// Default Named Mutex identifier for `rustmgr` single-instance locking (per-session via `Local\`).
 pub const DEFAULT_MUTEX_NAME: &str = r"Local\rustmgr_single_instance_v1";
-/// Default Named Pipe path for `rustmgr` single-instance activation forwarding.
+/// Default Named Pipe prefix for `rustmgr` single-instance activation forwarding.
 pub const DEFAULT_PIPE_NAME: &str = r"\\.\pipe\rustmgr_ipc_v1";
 
 /// Maximum IPC message payload size in bytes (64 KiB).
 const MAX_IPC_MESSAGE_BYTES: usize = 64 * 1024;
+
+/// Maximum time the IPC server waits for a connected client to finish writing a command payload.
+const CLIENT_READ_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Polling interval while waiting for an exiting non-elevated instance to release the
+/// single-instance mutex during a UAC elevation handoff.
+const HANDOFF_RETRY_INTERVAL: Duration = Duration::from_millis(25);
+
+/// Returns the current Windows session's isolated IPC pipe path (`\\.\pipe\rustmgr_ipc_v1_s{id}`).
+///
+/// Both non-elevated and UAC-elevated processes spawned for the same user desktop share the exact
+/// same Windows session ID, while other interactive / RDP sessions stay cleanly isolated.
+#[must_use]
+pub fn default_session_pipe_name() -> String {
+    match current_session_id() {
+        Some(sid) => format!("{DEFAULT_PIPE_NAME}_s{sid}"),
+        None => DEFAULT_PIPE_NAME.to_string(),
+    }
+}
 
 /// Command sent from a secondary instance to the primary running instance.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -67,24 +94,24 @@ pub enum SingleInstanceOutcome {
     ForwardedToExisting,
 }
 
-/// Active primary-instance guard holding the Named Mutex and IPC listener thread.
+/// Active primary-instance guard holding the Named Mutex and overlapped IPC listener thread.
 pub struct SingleInstanceGuard {
+    // Field declaration order matters: Rust runs `Drop::drop` first (signaling `shutdown_event`
+    // and joining `listener_thread`, which closes the pipe handle), and ONLY THEN drops `_mutex`,
+    // so a handoff successor waiting on the mutex never races an unclosed pipe handle.
     _mutex: OwnedHandle,
-    pipe_name: String,
     shutdown: Arc<AtomicBool>,
+    shutdown_event: Arc<OwnedHandle>,
     commands_rx: Receiver<IpcCommand>,
     listener_thread: Option<JoinHandle<()>>,
 }
 
-/// Polling interval while waiting for an exiting non-elevated instance to release the
-/// single-instance mutex during a UAC elevation handoff.
-const HANDOFF_RETRY_INTERVAL: Duration = Duration::from_millis(25);
-
 impl SingleInstanceGuard {
     /// Acquires the default `rustmgr` single-instance mutex or forwards `command`
-    /// to an already-running instance.
+    /// to an already-running instance in the current session.
     pub fn acquire_or_forward(command: IpcCommand) -> Result<SingleInstanceOutcome> {
-        Self::acquire_or_forward_named(DEFAULT_MUTEX_NAME, DEFAULT_PIPE_NAME, command)
+        let pipe_name = default_session_pipe_name();
+        Self::acquire_or_forward_named(DEFAULT_MUTEX_NAME, &pipe_name, command)
     }
 
     /// Acquires the default `rustmgr` single-instance mutex while waiting up to `wait_timeout`
@@ -95,12 +122,8 @@ impl SingleInstanceGuard {
         command: IpcCommand,
         wait_timeout: Duration,
     ) -> Result<SingleInstanceOutcome> {
-        Self::acquire_with_handoff_named(
-            DEFAULT_MUTEX_NAME,
-            DEFAULT_PIPE_NAME,
-            command,
-            wait_timeout,
-        )
+        let pipe_name = default_session_pipe_name();
+        Self::acquire_with_handoff_named(DEFAULT_MUTEX_NAME, &pipe_name, command, wait_timeout)
     }
 
     /// Acquires a custom-named single-instance mutex/pipe pair (useful for tests
@@ -130,7 +153,7 @@ impl SingleInstanceGuard {
         let sec_attrs = SameUserSecurityAttributes::for_current_user();
         let sa_ptr = sec_attrs
             .as_ref()
-            .map_or(std::ptr::null(), SameUserSecurityAttributes::as_ptr);
+            .map_or(null(), SameUserSecurityAttributes::as_ptr);
         let deadline = Instant::now() + wait_timeout;
 
         loop {
@@ -141,11 +164,17 @@ impl SingleInstanceGuard {
             let last_err = unsafe { GetLastError() };
 
             let Some(mutex) = OwnedHandle::new(raw_mutex) else {
-                // During over-the-shoulder UAC elevation, the departing non-elevated instance under
-                // another user account may still hold the mutex briefly; wait until it releases.
-                if last_err == ERROR_ACCESS_DENIED && Instant::now() < deadline {
-                    thread::sleep(HANDOFF_RETRY_INTERVAL);
-                    continue;
+                if last_err == ERROR_ACCESS_DENIED {
+                    // During over-the-shoulder UAC elevation or against an existing primary whose
+                    // mutex denies `MUTANT_ALL_ACCESS`, wait until `deadline` for handoff and then
+                    // try forwarding over the IPC pipe before reporting access denied.
+                    if Instant::now() < deadline {
+                        thread::sleep(HANDOFF_RETRY_INTERVAL);
+                        continue;
+                    }
+                    if send_command_to_pipe(pipe_name, &command, 2_000).is_ok() {
+                        return Ok(SingleInstanceOutcome::ForwardedToExisting);
+                    }
                 }
                 return Err(SysError::from_win32(last_err, "CreateMutexW"));
             };
@@ -161,11 +190,10 @@ impl SingleInstanceGuard {
                 return Ok(SingleInstanceOutcome::ForwardedToExisting);
             }
 
-            let pipe_name_owned = pipe_name.to_string();
-            // Create the first pipe instance synchronously before returning so any secondary
-            // instance connecting right away will not race with thread startup.
-            let initial_pipe = match create_pipe_instance(&pipe_name_owned) {
-                Ok(pipe) => pipe,
+            // Create the exclusive overlapped pipe instance synchronously before returning so any
+            // secondary instance connecting right away will not race with thread startup.
+            let pipe = match create_pipe_instance(pipe_name) {
+                Ok(p) => p,
                 Err(err) => {
                     drop(mutex);
                     if Instant::now() < deadline {
@@ -176,20 +204,22 @@ impl SingleInstanceGuard {
                 }
             };
 
-            let (tx, rx) = unbounded();
+            let shutdown_event = Arc::new(create_manual_reset_event()?);
             let shutdown = Arc::new(AtomicBool::new(false));
+            let (tx, rx) = unbounded();
+
             let shutdown_clone = Arc::clone(&shutdown);
-            let pipe_name_thread = pipe_name_owned.clone();
+            let shutdown_event_clone = Arc::clone(&shutdown_event);
             let listener_thread = thread::Builder::new()
                 .name("rustmgr-ipc-listener".to_string())
                 .spawn(move || {
-                    run_pipe_server(pipe_name_thread, initial_pipe, tx, shutdown_clone);
+                    run_pipe_server(pipe, tx, shutdown_clone, shutdown_event_clone);
                 })?;
 
             return Ok(SingleInstanceOutcome::Primary(Self {
                 _mutex: mutex,
-                pipe_name: pipe_name_owned,
                 shutdown,
+                shutdown_event,
                 commands_rx: rx,
                 listener_thread: Some(listener_thread),
             }));
@@ -206,21 +236,13 @@ impl SingleInstanceGuard {
 impl Drop for SingleInstanceGuard {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::SeqCst);
-        // Wake up any blocking `ConnectNamedPipe` by opening and immediately closing the pipe.
-        let wide_pipe = to_wide_null(&self.pipe_name);
-        // SAFETY: `wide_pipe` is NUL-terminated; brief open wakes our own server thread.
-        let wake_handle = unsafe {
-            CreateFileW(
-                wide_pipe.as_ptr(),
-                FILE_GENERIC_WRITE,
-                0,
-                null_mut(),
-                OPEN_EXISTING,
-                FILE_ATTRIBUTE_NORMAL,
-                null_mut(),
-            )
-        };
-        let _ = OwnedHandle::new(wake_handle);
+        // Signal the private Win32 shutdown Event so the overlapped pipe listener cancels any
+        // pending `ConnectNamedPipe` / `ReadFile` and exits cleanly without touching the global
+        // pipe namespace.
+        // SAFETY: `shutdown_event` is a valid owned manual-reset Win32 Event handle.
+        unsafe {
+            SetEvent(self.shutdown_event.raw());
+        }
 
         if let Some(handle) = self.listener_thread.take() {
             let _ = handle.join();
@@ -228,35 +250,31 @@ impl Drop for SingleInstanceGuard {
     }
 }
 
-struct LocalAllocGuard(*mut c_void);
-
-impl Drop for LocalAllocGuard {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            // SAFETY: Pointer was allocated by a Win32 `LocalAlloc`-family API (`Convert*`).
-            unsafe {
-                LocalFree(self.0);
-            }
-        }
-    }
+fn create_manual_reset_event() -> Result<OwnedHandle> {
+    // SAFETY: Creates an unnamed, initially non-signaled, manual-reset Win32 event.
+    let raw = unsafe { CreateEventW(null(), 1, 0, null()) };
+    OwnedHandle::new(raw).ok_or_else(|| SysError::last_win32("CreateEventW"))
 }
 
-/// Security attributes granting access to `SYSTEM`, `Administrators`, and the current user SID
-/// with a Medium mandatory integrity label (`S:(ML;;NW;;;ME)`).
+/// Security attributes granting access to `SYSTEM`, `Administrators`, and the current user SID,
+/// plus a Medium mandatory integrity label (`S:(ML;;NW;;;ME)`) whenever the current token runs at
+/// Medium integrity or higher.
 ///
 /// When an elevated (`High` IL) `rustmgr` instance owns the single-instance mutex and IPC pipe,
 /// a later non-elevated (`Medium` IL) launch by the same user can still detect the primary
 /// instance and forward `Activate` without spawning a duplicate window, while Low-IL /
 /// AppContainer sandboxes and other non-admin users remain blocked.
 struct SameUserSecurityAttributes {
-    _sd: LocalAllocGuard,
+    _sd: OwnedLocalAlloc,
     attrs: SECURITY_ATTRIBUTES,
 }
 
 impl SameUserSecurityAttributes {
     fn for_current_user() -> Option<Self> {
         let user_sid = current_user_sid_string()?;
-        let sddl = build_same_user_sddl(&user_sid);
+        let include_medium_label = current_token_integrity_rid()
+            .is_none_or(|rid| rid >= SECURITY_MANDATORY_MEDIUM_RID as u32);
+        let sddl = build_same_user_sddl(&user_sid, include_medium_label);
         let wide_sddl = to_wide_null(&sddl);
         let mut sd: *mut c_void = null_mut();
         // SAFETY: `wide_sddl` is NUL-terminated UTF-16; `sd` receives a LocalAlloc'd descriptor.
@@ -268,16 +286,17 @@ impl SameUserSecurityAttributes {
                 null_mut(),
             )
         };
-        if ok == 0 || sd.is_null() {
+        if ok == 0 {
             return None;
         }
+        let sd_guard = OwnedLocalAlloc::new(sd)?;
         Some(Self {
-            _sd: LocalAllocGuard(sd),
             attrs: SECURITY_ATTRIBUTES {
                 nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
                 lpSecurityDescriptor: sd,
                 bInheritHandle: 0,
             },
+            _sd: sd_guard,
         })
     }
 
@@ -286,17 +305,90 @@ impl SameUserSecurityAttributes {
     }
 }
 
-fn build_same_user_sddl(user_sid: &str) -> String {
-    format!("D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;{user_sid})S:(ML;;NW;;;ME)")
+fn build_same_user_sddl(user_sid: &str, include_medium_label: bool) -> String {
+    if include_medium_label {
+        format!("D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;{user_sid})S:(ML;;NW;;;ME)")
+    } else {
+        format!("D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;{user_sid})")
+    }
 }
 
-fn current_user_sid_string() -> Option<String> {
+fn open_current_process_query_token() -> Option<OwnedHandle> {
     let mut raw_token = null_mut();
     // SAFETY: `GetCurrentProcess` pseudo-handle is always valid.
     if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw_token) } == 0 {
         return None;
     }
-    let token = OwnedHandle::new(raw_token)?;
+    OwnedHandle::new(raw_token)
+}
+
+fn current_session_id() -> Option<u32> {
+    let token = open_current_process_query_token()?;
+    let mut session_id = 0u32;
+    let mut ret_len = 0u32;
+    // SAFETY: `session_id` matches `TokenSessionId` (`u32`) layout and size.
+    let ok = unsafe {
+        GetTokenInformation(
+            token.raw(),
+            TokenSessionId,
+            (&mut session_id as *mut u32).cast::<c_void>(),
+            size_of::<u32>() as u32,
+            &mut ret_len,
+        )
+    };
+    (ok != 0).then_some(session_id)
+}
+
+fn current_token_integrity_rid() -> Option<u32> {
+    let token = open_current_process_query_token()?;
+    let mut needed = 0u32;
+    // SAFETY: Queries required buffer size for `TokenIntegrityLevel`.
+    unsafe {
+        GetTokenInformation(token.raw(), TokenIntegrityLevel, null_mut(), 0, &mut needed);
+    }
+    if (needed as usize) < size_of::<TOKEN_MANDATORY_LABEL>() {
+        return None;
+    }
+    let mut buf = vec![0u64; (needed as usize).div_ceil(size_of::<u64>())];
+    // SAFETY: `buf` is 8-byte aligned and at least `needed` bytes long.
+    let ok = unsafe {
+        GetTokenInformation(
+            token.raw(),
+            TokenIntegrityLevel,
+            buf.as_mut_ptr().cast::<c_void>(),
+            needed,
+            &mut needed,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    // SAFETY: `buf` holds a Windows-populated `TOKEN_MANDATORY_LABEL`.
+    let sid = unsafe { (*(buf.as_ptr().cast::<TOKEN_MANDATORY_LABEL>())).Label.Sid };
+    if sid.is_null() {
+        return None;
+    }
+    // SAFETY: `sid` is a valid mandatory integrity SID inside `buf`.
+    let count_ptr = unsafe { GetSidSubAuthorityCount(sid) };
+    if count_ptr.is_null() {
+        return None;
+    }
+    // SAFETY: `count_ptr` points to the sub-authority count byte of `sid`.
+    let count = unsafe { *count_ptr };
+    if count == 0 {
+        return None;
+    }
+    // SAFETY: Last sub-authority of an integrity SID is its RID (e.g. 0x2000 for Medium).
+    let rid_ptr = unsafe { GetSidSubAuthority(sid, u32::from(count - 1)) };
+    if rid_ptr.is_null() {
+        return None;
+    }
+    // SAFETY: `rid_ptr` points to a valid `u32` sub-authority inside `sid`.
+    Some(unsafe { *rid_ptr })
+}
+
+fn current_user_sid_string() -> Option<String> {
+    let token = open_current_process_query_token()?;
 
     let mut needed = 0u32;
     // SAFETY: First call queries the required byte length for `TokenUser`.
@@ -330,10 +422,10 @@ fn current_user_sid_string() -> Option<String> {
 
     let mut wide_ptr: *mut u16 = null_mut();
     // SAFETY: `sid` points into `buf` and is a valid Win32 SID.
-    if unsafe { ConvertSidToStringSidW(sid, &mut wide_ptr) } == 0 || wide_ptr.is_null() {
+    if unsafe { ConvertSidToStringSidW(sid, &mut wide_ptr) } == 0 {
         return None;
     }
-    let _sid_guard = LocalAllocGuard(wide_ptr.cast::<c_void>());
+    let _sid_guard = OwnedLocalAlloc::new(wide_ptr.cast::<c_void>())?;
     // SAFETY: `wide_ptr` is a NUL-terminated UTF-16 string allocated by `ConvertSidToStringSidW`.
     let sid_str = unsafe { from_wide_ptr(wide_ptr) };
     (!sid_str.is_empty()).then_some(sid_str)
@@ -344,14 +436,17 @@ fn create_pipe_instance(pipe_name: &str) -> Result<OwnedHandle> {
     let sec_attrs = SameUserSecurityAttributes::for_current_user();
     let sa_ptr = sec_attrs
         .as_ref()
-        .map_or(std::ptr::null(), SameUserSecurityAttributes::as_ptr);
+        .map_or(null(), SameUserSecurityAttributes::as_ptr);
     // SAFETY: Valid NUL-terminated UTF-16 pipe name; `sa_ptr` stays valid for this call.
+    // `FILE_FLAG_FIRST_PIPE_INSTANCE` ensures no duplicate server can squat on the same name,
+    // `FILE_FLAG_OVERLAPPED` enables deterministic Event-based cancellation on shutdown, and
+    // `PIPE_REJECT_REMOTE_CLIENTS` restricts IPC strictly to the local machine.
     let raw = unsafe {
         CreateNamedPipeW(
             wide.as_ptr(),
-            PIPE_ACCESS_INBOUND,
-            PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
-            PIPE_UNLIMITED_INSTANCES,
+            PIPE_ACCESS_INBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED,
+            PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+            1,
             0,
             MAX_IPC_MESSAGE_BYTES as u32,
             0,
@@ -361,37 +456,166 @@ fn create_pipe_instance(pipe_name: &str) -> Result<OwnedHandle> {
     OwnedHandle::new(raw).ok_or_else(|| SysError::last_win32("CreateNamedPipeW"))
 }
 
-fn run_pipe_server(
-    pipe_name: String,
-    initial_pipe: OwnedHandle,
-    tx: Sender<IpcCommand>,
-    shutdown: Arc<AtomicBool>,
-) {
-    let mut current_pipe = Some(initial_pipe);
+fn cancel_and_drain_overlapped(pipe: &OwnedHandle, ov: &OVERLAPPED) {
+    // SAFETY: `pipe` is valid; `ov` remains alive on caller's stack until `GetOverlappedResult`
+    // confirms kernel I/O completion (`bWait = 1`).
+    unsafe {
+        let _ = CancelIoEx(pipe.raw(), ov);
+        let mut ignored = 0u32;
+        let _ = GetOverlappedResult(pipe.raw(), ov, &mut ignored, 1);
+    }
+}
+
+fn read_ipc_message(
+    pipe: &OwnedHandle,
+    io_event: &OwnedHandle,
+    shutdown_event: &OwnedHandle,
+    shutdown: &AtomicBool,
+) -> Option<Vec<u8>> {
+    let mut payload = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let deadline = Instant::now() + CLIENT_READ_TIMEOUT;
 
     while !shutdown.load(Ordering::SeqCst) {
-        let pipe = match current_pipe.take() {
-            Some(p) => p,
-            None => match create_pipe_instance(&pipe_name) {
-                Ok(p) => p,
-                Err(err) => {
-                    warn!(error = %err, "failed to create IPC named pipe instance");
-                    break;
-                }
-            },
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            debug!("IPC client read timed out");
+            return None;
         };
 
-        if shutdown.load(Ordering::SeqCst) {
-            break;
+        // SAFETY: `io_event` is a valid manual-reset Win32 Event handle.
+        unsafe {
+            ResetEvent(io_event.raw());
+        }
+        // SAFETY: Zero-initializing `OVERLAPPED` is valid for Win32 overlapped I/O.
+        let mut ov: OVERLAPPED = unsafe { zeroed() };
+        ov.hEvent = io_event.raw();
+        // SAFETY: `chunk` and `ov` stay valid until synchronous completion or `GetOverlappedResult`.
+        // Microsoft Docs require `lpNumberOfBytesRead = NULL` for overlapped `ReadFile` and reading
+        // the transferred byte count via `GetOverlappedResult` (especially on synchronous
+        // `ERROR_MORE_DATA` chunks).
+        let ok = unsafe {
+            ReadFile(
+                pipe.raw(),
+                chunk.as_mut_ptr(),
+                chunk.len() as u32,
+                null_mut(),
+                &mut ov,
+            )
+        };
+
+        let mut bytes_read = 0u32;
+        let mut more_data = false;
+        let mut message_complete = false;
+
+        if ok != 0 {
+            // SAFETY: Synchronous overlapped completion; `GetOverlappedResult` reads `InternalHigh`.
+            let _ = unsafe { GetOverlappedResult(pipe.raw(), &ov, &mut bytes_read, 0) };
+            message_complete = true;
+        } else {
+            // SAFETY: Reads thread-local Win32 error immediately after `ReadFile`.
+            let err = unsafe { GetLastError() };
+            if err == ERROR_IO_PENDING {
+                let handles = [io_event.raw(), shutdown_event.raw()];
+                let timeout_ms = remaining.as_millis().min(u128::from(u32::MAX - 1)) as u32;
+                // SAFETY: `handles` contains two valid kernel event handles.
+                let wait = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, timeout_ms) };
+                if wait != WAIT_OBJECT_0 {
+                    cancel_and_drain_overlapped(pipe, &ov);
+                    return None;
+                }
+                // SAFETY: `io_event` was signaled so overlapped read has completed.
+                let ov_ok = unsafe { GetOverlappedResult(pipe.raw(), &ov, &mut bytes_read, 0) };
+                if ov_ok != 0 {
+                    message_complete = true;
+                } else {
+                    // SAFETY: Reads immediate error from `GetOverlappedResult`.
+                    let ov_err = unsafe { GetLastError() };
+                    if ov_err == ERROR_MORE_DATA {
+                        more_data = true;
+                    } else {
+                        break;
+                    }
+                }
+            } else if err == ERROR_MORE_DATA {
+                // SAFETY: Synchronous partial message chunk; `GetOverlappedResult` populates
+                // `bytes_read` even though it returns `FALSE` with `ERROR_MORE_DATA`.
+                let _ = unsafe { GetOverlappedResult(pipe.raw(), &ov, &mut bytes_read, 0) };
+                more_data = true;
+            } else {
+                break;
+            }
         }
 
-        // SAFETY: `pipe.raw()` is a valid owned named pipe handle; overlapped is null (blocking).
-        let connected = unsafe { ConnectNamedPipe(pipe.raw(), null_mut()) };
-        // SAFETY: Captures immediate error after `ConnectNamedPipe`.
-        let err = unsafe { GetLastError() };
-        if connected == 0 && err != ERROR_PIPE_CONNECTED {
-            debug!(code = err, "ConnectNamedPipe ended without connection");
-            continue;
+        if bytes_read > 0 {
+            let space = MAX_IPC_MESSAGE_BYTES.saturating_sub(payload.len());
+            let take = (bytes_read as usize).min(space);
+            payload.extend_from_slice(&chunk[..take]);
+            if payload.len() >= MAX_IPC_MESSAGE_BYTES {
+                break;
+            }
+        }
+
+        if message_complete || !more_data {
+            break;
+        }
+    }
+
+    (!payload.is_empty()).then_some(payload)
+}
+
+fn run_pipe_server(
+    pipe: OwnedHandle,
+    tx: Sender<IpcCommand>,
+    shutdown: Arc<AtomicBool>,
+    shutdown_event: Arc<OwnedHandle>,
+) {
+    let io_event = match create_manual_reset_event() {
+        Ok(ev) => ev,
+        Err(err) => {
+            warn!(error = %err, "failed to create IPC overlapped event");
+            return;
+        }
+    };
+
+    while !shutdown.load(Ordering::SeqCst) {
+        // SAFETY: `io_event` is a valid manual-reset Win32 Event handle.
+        unsafe {
+            ResetEvent(io_event.raw());
+        }
+        // SAFETY: Zero-initializing `OVERLAPPED` is standard for Win32 overlapped I/O.
+        let mut ov: OVERLAPPED = unsafe { zeroed() };
+        ov.hEvent = io_event.raw();
+
+        // SAFETY: `pipe` is an owned overlapped named pipe handle; `ov` stays valid until wait completes.
+        let connected = unsafe { ConnectNamedPipe(pipe.raw(), &mut ov) };
+        if connected == 0 {
+            // SAFETY: Reads immediate thread-local error after `ConnectNamedPipe`.
+            let err = unsafe { GetLastError() };
+            match err {
+                ERROR_PIPE_CONNECTED => {}
+                ERROR_IO_PENDING => {
+                    let handles = [io_event.raw(), shutdown_event.raw()];
+                    // SAFETY: Both event handles remain valid for the duration of the wait.
+                    let wait = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) };
+                    if wait != WAIT_OBJECT_0 {
+                        cancel_and_drain_overlapped(&pipe, &ov);
+                        break;
+                    }
+                    let mut dummy = 0u32;
+                    // SAFETY: `io_event` signaled completion of `ConnectNamedPipe`.
+                    if unsafe { GetOverlappedResult(pipe.raw(), &ov, &mut dummy, 0) } == 0 {
+                        continue;
+                    }
+                }
+                _ => {
+                    debug!(code = err, "ConnectNamedPipe ended without connection");
+                    // SAFETY: Valid pipe handle.
+                    unsafe {
+                        DisconnectNamedPipe(pipe.raw());
+                    }
+                    continue;
+                }
+            }
         }
 
         if shutdown.load(Ordering::SeqCst) {
@@ -402,39 +626,7 @@ fn run_pipe_server(
             break;
         }
 
-        let mut payload = Vec::new();
-        let mut chunk = [0u8; 4096];
-        loop {
-            let mut bytes_read = 0u32;
-            // SAFETY: `chunk` is valid writable memory of size `chunk.len()`.
-            let ok = unsafe {
-                ReadFile(
-                    pipe.raw(),
-                    chunk.as_mut_ptr(),
-                    chunk.len() as u32,
-                    &mut bytes_read,
-                    null_mut(),
-                )
-            };
-            if bytes_read > 0 {
-                let remaining = MAX_IPC_MESSAGE_BYTES.saturating_sub(payload.len());
-                let take = (bytes_read as usize).min(remaining);
-                payload.extend_from_slice(&chunk[..take]);
-                if payload.len() >= MAX_IPC_MESSAGE_BYTES {
-                    break;
-                }
-            }
-            if ok == 0 || bytes_read == 0 {
-                break;
-            }
-        }
-
-        // SAFETY: Valid pipe handle.
-        unsafe {
-            DisconnectNamedPipe(pipe.raw());
-        }
-
-        if !payload.is_empty() {
+        if let Some(payload) = read_ipc_message(&pipe, &io_event, &shutdown_event, &shutdown) {
             match serde_json::from_slice::<IpcCommand>(&payload) {
                 Ok(cmd) => {
                     let _ = tx.send(cmd);
@@ -443,6 +635,13 @@ fn run_pipe_server(
                     warn!(error = %parse_err, "discarded malformed IPC command");
                 }
             }
+        }
+
+        // Disconnect client and immediately reuse the SAME pipe instance on the next iteration,
+        // eliminating any zero-instance window where concurrent clients could get ERROR_FILE_NOT_FOUND.
+        // SAFETY: Valid pipe handle.
+        unsafe {
+            DisconnectNamedPipe(pipe.raw());
         }
     }
 }
@@ -458,26 +657,55 @@ pub fn send_command_to_pipe(pipe_name: &str, command: &IpcCommand, timeout_ms: u
     }
 
     let wide_pipe = to_wide_null(pipe_name);
-    // Wait briefly in case the primary instance is cycling pipe instances.
-    // SAFETY: `wide_pipe` is NUL-terminated UTF-16.
-    let _ = unsafe { WaitNamedPipeW(wide_pipe.as_ptr(), timeout_ms) };
+    let deadline = Instant::now() + Duration::from_millis(u64::from(timeout_ms));
 
-    // SAFETY: `wide_pipe` is NUL-terminated UTF-16.
-    let raw = unsafe {
-        CreateFileW(
-            wide_pipe.as_ptr(),
-            FILE_GENERIC_WRITE,
-            0,
-            null_mut(),
-            OPEN_EXISTING,
-            FILE_ATTRIBUTE_NORMAL,
-            null_mut(),
-        )
+    let handle = loop {
+        // SAFETY: `wide_pipe` is NUL-terminated UTF-16.
+        let raw = unsafe {
+            CreateFileW(
+                wide_pipe.as_ptr(),
+                FILE_GENERIC_WRITE,
+                0,
+                null_mut(),
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                null_mut(),
+            )
+        };
+        if !raw.is_null() && raw != INVALID_HANDLE_VALUE {
+            break OwnedHandle::new(raw).ok_or_else(|| SysError::last_win32("pipe handle"))?;
+        }
+
+        // SAFETY: Reads immediate error from `CreateFileW`.
+        let err = unsafe { GetLastError() };
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return Err(SysError::from_win32(
+                err,
+                format!("CreateFileW({pipe_name})"),
+            ));
+        };
+        let remaining_ms = remaining.as_millis().clamp(1, u128::from(u32::MAX - 1)) as u32;
+
+        if err == ERROR_PIPE_BUSY {
+            // SAFETY: `wide_pipe` is NUL-terminated UTF-16; waits until the single server slot frees.
+            let _ = unsafe { WaitNamedPipeW(wide_pipe.as_ptr(), remaining_ms) };
+            continue;
+        }
+        if err == ERROR_FILE_NOT_FOUND {
+            thread::sleep(Duration::from_millis(15).min(remaining));
+            continue;
+        }
+        return Err(SysError::from_win32(
+            err,
+            format!("CreateFileW({pipe_name})"),
+        ));
     };
-    if raw.is_null() || raw == INVALID_HANDLE_VALUE {
-        return Err(SysError::last_win32(format!("CreateFileW({pipe_name})")));
+
+    if matches!(command, IpcCommand::Activate { .. }) {
+        // Grant the existing (potentially elevated) primary instance foreground activation permission
+        // before handing control over, preventing Windows taskbar flashing.
+        allow_any_set_foreground_window();
     }
-    let handle = OwnedHandle::new(raw).ok_or_else(|| SysError::last_win32("pipe handle"))?;
 
     let mut written = 0u32;
     // SAFETY: `payload` is valid readable memory of `payload.len()` bytes.
@@ -505,6 +733,10 @@ pub fn send_command_to_pipe(pipe_name: &str, command: &IpcCommand, timeout_ms: u
 mod tests {
     use super::*;
     use std::time::Duration;
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertSecurityDescriptorToStringSecurityDescriptorW, GetSecurityInfo, SE_KERNEL_OBJECT,
+    };
+    use windows_sys::Win32::Security::{DACL_SECURITY_INFORMATION, LABEL_SECURITY_INFORMATION};
 
     #[test]
     fn primary_receives_forwarded_command_and_shuts_down_cleanly() {
@@ -664,15 +896,225 @@ mod tests {
     }
 
     #[test]
-    fn same_user_security_descriptor_builds_valid_medium_il_sddl() {
+    fn concurrent_secondary_burst_forwards_every_command_without_pipe_race() {
+        let pid = std::process::id();
+        let mutex = format!(r"Local\rustmgr_test_mutex_{pid}_burst");
+        let pipe = format!(r"\\.\pipe\rustmgr_test_pipe_{pid}_burst");
+
+        let primary = match SingleInstanceGuard::acquire_or_forward_named(
+            &mutex,
+            &pipe,
+            IpcCommand::Activate { args: vec![] },
+        )
+        .expect("primary must acquire")
+        {
+            SingleInstanceOutcome::Primary(guard) => guard,
+            SingleInstanceOutcome::ForwardedToExisting => panic!("expected Primary"),
+        };
+
+        const CLIENT_COUNT: usize = 12;
+        let barrier = Arc::new(std::sync::Barrier::new(CLIENT_COUNT));
+        let mut handles = Vec::with_capacity(CLIENT_COUNT);
+        for i in 0..CLIENT_COUNT {
+            let m = mutex.clone();
+            let p = pipe.clone();
+            let b = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                b.wait();
+                let outcome = SingleInstanceGuard::acquire_or_forward_named(
+                    &m,
+                    &p,
+                    IpcCommand::Custom(format!("burst-{i}")),
+                )
+                .expect("concurrent secondary forward must never fail");
+                assert!(matches!(
+                    outcome,
+                    SingleInstanceOutcome::ForwardedToExisting
+                ));
+            }));
+        }
+
+        for h in handles {
+            h.join().expect("client thread must succeed");
+        }
+
+        let mut received = std::collections::HashSet::new();
+        for _ in 0..CLIENT_COUNT {
+            let cmd = primary
+                .commands()
+                .recv_timeout(Duration::from_secs(3))
+                .expect("primary must receive every concurrent command");
+            if let IpcCommand::Custom(tag) = cmd {
+                received.insert(tag);
+            }
+        }
+        assert_eq!(received.len(), CLIENT_COUNT);
+        drop(primary);
+    }
+
+    #[test]
+    fn large_ipc_message_over_4kib_transfers_without_truncation() {
+        let pid = std::process::id();
+        let mutex = format!(r"Local\rustmgr_test_mutex_{pid}_large");
+        let pipe = format!(r"\\.\pipe\rustmgr_test_pipe_{pid}_large");
+
+        let primary = match SingleInstanceGuard::acquire_or_forward_named(
+            &mutex,
+            &pipe,
+            IpcCommand::Activate { args: vec![] },
+        )
+        .expect("primary must acquire")
+        {
+            SingleInstanceOutcome::Primary(guard) => guard,
+            SingleInstanceOutcome::ForwardedToExisting => panic!("expected Primary"),
+        };
+
+        let big_arg = "x".repeat(16 * 1024);
+        let expected = IpcCommand::Activate {
+            args: vec!["--tab=services".to_string(), big_arg],
+        };
+        let outcome =
+            SingleInstanceGuard::acquire_or_forward_named(&mutex, &pipe, expected.clone())
+                .expect("16 KiB IPC message must forward cleanly");
+        assert!(matches!(
+            outcome,
+            SingleInstanceOutcome::ForwardedToExisting
+        ));
+
+        let received = primary
+            .commands()
+            .recv_timeout(Duration::from_secs(2))
+            .expect("primary must reassemble multi-chunk message");
+        assert_eq!(received, expected);
+        drop(primary);
+    }
+
+    #[test]
+    fn drop_unblocks_promptly_even_when_client_holds_pipe_open_without_writing() {
+        let pid = std::process::id();
+        let mutex = format!(r"Local\rustmgr_test_mutex_{pid}_stalled_client");
+        let pipe = format!(r"\\.\pipe\rustmgr_test_pipe_{pid}_stalled_client");
+
+        let primary = match SingleInstanceGuard::acquire_or_forward_named(
+            &mutex,
+            &pipe,
+            IpcCommand::Activate { args: vec![] },
+        )
+        .expect("primary must acquire")
+        {
+            SingleInstanceOutcome::Primary(guard) => guard,
+            SingleInstanceOutcome::ForwardedToExisting => panic!("expected Primary"),
+        };
+
+        // Connect to the pipe and deliberately keep it open without writing any bytes.
+        let wide_pipe = to_wide_null(&pipe);
+        // SAFETY: Opens our test pipe without writing.
+        let silent_client = OwnedHandle::new(unsafe {
+            CreateFileW(
+                wide_pipe.as_ptr(),
+                FILE_GENERIC_WRITE,
+                0,
+                null_mut(),
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                null_mut(),
+            )
+        })
+        .expect("silent client must connect to test pipe");
+
+        // Give the server thread a moment to enter `ReadFile` on the silent client.
+        thread::sleep(Duration::from_millis(50));
+
+        let start = Instant::now();
+        drop(primary);
+        assert!(
+            start.elapsed() < Duration::from_millis(500),
+            "SingleInstanceGuard::drop took {:?} — shutdown event failed to cancel stalled read",
+            start.elapsed()
+        );
+        drop(silent_client);
+    }
+
+    #[test]
+    fn access_denied_on_existing_mutex_still_forwards_to_pipe() {
+        let pid = std::process::id();
+        let mutex = format!(r"Local\rustmgr_test_mutex_{pid}_denied_forward");
+        let pipe = format!(r"\\.\pipe\rustmgr_test_pipe_{pid}_denied_forward");
+
+        // Create an existing mutex whose DACL denies `WRITE_DAC` / `MUTANT_ALL_ACCESS` to the
+        // current user, forcing a subsequent `CreateMutexW` call to fail with `ERROR_ACCESS_DENIED`.
+        let user_sid = current_user_sid_string().expect("current user SID must resolve");
+        let tight_sddl = format!("D:(D;;GA;;;{user_sid})(A;;GA;;;SY)");
+        let wide_sddl = to_wide_null(&tight_sddl);
+        let mut sd: *mut c_void = null_mut();
+        // SAFETY: Valid SDDL string.
+        assert_ne!(
+            unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    wide_sddl.as_ptr(),
+                    SDDL_REVISION_1,
+                    &mut sd,
+                    null_mut(),
+                )
+            },
+            0
+        );
+        let _sd_guard = OwnedLocalAlloc::new(sd).expect("SD must allocate");
+        let sa = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd,
+            bInheritHandle: 0,
+        };
+        let wide_mutex = to_wide_null(&mutex);
+        // SAFETY: Creates our test mutex with a restrictive DACL.
+        let tight_mutex = OwnedHandle::new(unsafe { CreateMutexW(&sa, 1, wide_mutex.as_ptr()) })
+            .expect("initial restrictive mutex must create");
+
+        // Spin up a real pipe server matching that mutex.
+        let pipe_handle = create_pipe_instance(&pipe).expect("test pipe must create");
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_event = Arc::new(create_manual_reset_event().expect("event"));
+        let (tx, rx) = unbounded();
+        let srv_shutdown = Arc::clone(&shutdown);
+        let srv_event = Arc::clone(&shutdown_event);
+        let srv_thread = thread::spawn(move || {
+            run_pipe_server(pipe_handle, tx, srv_shutdown, srv_event);
+        });
+
+        let expected = IpcCommand::Activate {
+            args: vec!["--tab=services".to_string()],
+        };
+        let outcome =
+            SingleInstanceGuard::acquire_or_forward_named(&mutex, &pipe, expected.clone())
+                .expect("ERROR_ACCESS_DENIED on mutex must still forward over IPC pipe");
+        assert!(matches!(
+            outcome,
+            SingleInstanceOutcome::ForwardedToExisting
+        ));
+        let received = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("pipe server must receive forwarded Activate command");
+        assert_eq!(received, expected);
+
+        shutdown.store(true, Ordering::SeqCst);
+        unsafe {
+            SetEvent(shutdown_event.raw());
+        }
+        srv_thread.join().expect("server thread must finish");
+        drop(tight_mutex);
+    }
+
+    #[test]
+    fn same_user_security_descriptor_builds_valid_medium_il_sddl_and_applies_to_kernel_objects() {
         let sid = current_user_sid_string().expect("current user SID must resolve on Windows");
         assert!(sid.starts_with("S-1-"), "unexpected SID format: {sid}");
 
-        let sddl = build_same_user_sddl(&sid);
+        let sddl = build_same_user_sddl(&sid, true);
         assert!(sddl.contains("(A;;GA;;;SY)"));
         assert!(sddl.contains("(A;;GA;;;BA)"));
         assert!(sddl.contains(&format!("(A;;GA;;;{sid})")));
         assert!(sddl.ends_with("S:(ML;;NW;;;ME)"));
+        assert!(!build_same_user_sddl(&sid, false).contains("S:(ML"));
 
         let attrs = SameUserSecurityAttributes::for_current_user()
             .expect("Medium-IL same-user security descriptor must compile cleanly");
@@ -681,5 +1123,75 @@ mod tests {
             attrs.attrs.nLength as usize,
             size_of::<SECURITY_ATTRIBUTES>()
         );
+
+        // Verify the live Windows kernel actually attaches the DACL + Medium-IL SACL to both a
+        // Named Mutex and a Named Pipe.
+        let pid = std::process::id();
+        let mutex_name = to_wide_null(format!(r"Local\rustmgr_test_sddl_mutex_{pid}"));
+        let pipe_name = format!(r"\\.\pipe\rustmgr_test_sddl_pipe_{pid}");
+        // SAFETY: Creates temporary test mutex with `attrs`.
+        let mutex =
+            OwnedHandle::new(unsafe { CreateMutexW(attrs.as_ptr(), 1, mutex_name.as_ptr()) })
+                .expect("mutex with Medium-IL SD must create");
+        let pipe = create_pipe_instance(&pipe_name).expect("pipe with Medium-IL SD must create");
+
+        for handle in [&mutex, &pipe] {
+            let mut sd: *mut c_void = null_mut();
+            // SAFETY: Queries DACL + Mandatory Label from our own live kernel object.
+            let rc = unsafe {
+                GetSecurityInfo(
+                    handle.raw(),
+                    SE_KERNEL_OBJECT,
+                    DACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION,
+                    null_mut(),
+                    null_mut(),
+                    null_mut(),
+                    null_mut(),
+                    &mut sd,
+                )
+            };
+            assert_eq!(rc, 0, "GetSecurityInfo must succeed on test object");
+            let _sd_guard = OwnedLocalAlloc::new(sd).expect("kernel SD must be non-null");
+
+            let mut wide_out: *mut u16 = null_mut();
+            // SAFETY: Converts queried SD back to SDDL string.
+            let ok = unsafe {
+                ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                    sd,
+                    SDDL_REVISION_1,
+                    DACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION,
+                    &mut wide_out,
+                    null_mut(),
+                )
+            };
+            assert_ne!(
+                ok, 0,
+                "ConvertSecurityDescriptorToStringSecurityDescriptorW"
+            );
+            let _str_guard =
+                OwnedLocalAlloc::new(wide_out.cast::<c_void>()).expect("SDDL string allocated");
+            // SAFETY: `wide_out` is a valid NUL-terminated UTF-16 string.
+            let kernel_sddl = unsafe { from_wide_ptr(wide_out) };
+            assert!(
+                kernel_sddl.contains(&sid),
+                "kernel DACL should contain current user SID: {kernel_sddl}"
+            );
+            assert!(
+                kernel_sddl.contains("ML;;NW;;;ME"),
+                "kernel SACL should carry Medium Mandatory Label (NO_WRITE_UP): {kernel_sddl}"
+            );
+        }
+    }
+
+    #[test]
+    fn default_session_pipe_name_is_session_scoped() {
+        let name = default_session_pipe_name();
+        assert!(
+            name.starts_with(DEFAULT_PIPE_NAME),
+            "unexpected session pipe name: {name}"
+        );
+        if let Some(sid) = current_session_id() {
+            assert_eq!(name, format!("{DEFAULT_PIPE_NAME}_s{sid}"));
+        }
     }
 }

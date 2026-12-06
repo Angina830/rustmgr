@@ -151,24 +151,45 @@ impl ActiveTab {
         }
     }
 
-    /// Parses an explicit `--tab=<slug>` or legacy tab keyword from CLI / IPC arguments.
+    fn parse_slug(slug: &str) -> Option<Self> {
+        match slug.to_ascii_lowercase().as_str() {
+            "processes" => Some(Self::Processes),
+            "performance" => Some(Self::Performance),
+            "history" | "app-history" | "apphistory" => Some(Self::AppHistory),
+            "startup" => Some(Self::Startup),
+            "users" => Some(Self::Users),
+            "details" => Some(Self::Details),
+            "services" => Some(Self::Services),
+            "settings" => Some(Self::Settings),
+            _ => None,
+        }
+    }
+
+    /// Parses an explicit `--tab=<slug>`, `--tab <slug>`, or standalone legacy tab flag
+    /// (such as `--performance` or `/services`) from CLI / IPC arguments without misclassifying
+    /// arbitrary file paths (for example IFEO paths containing `C:\Users\...`).
     #[must_use]
     pub fn from_cli_args(args: &[String]) -> Option<Self> {
-        for arg in args {
-            if let Some(slug) = arg.strip_prefix("--tab=") {
-                return match slug.to_ascii_lowercase().as_str() {
-                    "processes" => Some(Self::Processes),
-                    "performance" => Some(Self::Performance),
-                    "history" | "app-history" | "apphistory" => Some(Self::AppHistory),
-                    "startup" => Some(Self::Startup),
-                    "users" => Some(Self::Users),
-                    "details" => Some(Self::Details),
-                    "services" => Some(Self::Services),
-                    "settings" => Some(Self::Settings),
-                    _ => None,
-                };
+        let mut idx = 0;
+        while idx < args.len() {
+            let arg = &args[idx];
+            let lower = arg.to_ascii_lowercase();
+            if let Some(slug) = lower
+                .strip_prefix("--tab=")
+                .or_else(|| lower.strip_prefix("/tab="))
+            {
+                if let Some(tab) = Self::parse_slug(slug) {
+                    return Some(tab);
+                }
+            } else if matches!(lower.as_str(), "--tab" | "/tab")
+                && let Some(next) = args.get(idx + 1)
+                && let Some(tab) = Self::parse_slug(next)
+            {
+                return Some(tab);
             }
+            idx += 1;
         }
+
         for arg in args {
             if matches!(
                 arg.as_str(),
@@ -179,23 +200,14 @@ impl ActiveTab {
             ) {
                 continue;
             }
-            let lower = arg.to_ascii_lowercase();
-            if lower.contains("performance") {
-                return Some(Self::Performance);
-            } else if lower.contains("history") {
-                return Some(Self::AppHistory);
-            } else if lower.contains("startup") {
-                return Some(Self::Startup);
-            } else if lower.contains("users") {
-                return Some(Self::Users);
-            } else if lower.contains("details") {
-                return Some(Self::Details);
-            } else if lower.contains("services") {
-                return Some(Self::Services);
-            } else if lower.contains("settings") {
-                return Some(Self::Settings);
-            } else if lower.contains("processes") {
-                return Some(Self::Processes);
+            // Never mistake file paths (e.g. IFEO `C:\Users\alice\taskmgr.exe` or `/users/a`)
+            // for standalone tab flags.
+            if arg.contains('\\') || arg.contains(':') || arg.matches('/').count() > 1 {
+                continue;
+            }
+            let token = arg.trim_start_matches(['-', '/']);
+            if let Some(tab) = Self::parse_slug(token) {
+                return Some(tab);
             }
         }
         None
@@ -4015,8 +4027,27 @@ mod tests {
         let unknown = LaunchOptions::from_args(&["--tab=unknown".to_string()], false);
         assert_eq!(unknown.initial_tab, ActiveTab::Processes);
 
-        let upper = LaunchOptions::from_args(&["--tab=SERVICES".to_string()], false);
+        let upper = LaunchOptions::from_args(&["--TAB=SERVICES".to_string()], false);
         assert_eq!(upper.initial_tab, ActiveTab::Services);
+
+        let unknown_then_valid = LaunchOptions::from_args(
+            &["--tab=unknown".to_string(), "--tab=services".to_string()],
+            false,
+        );
+        assert_eq!(unknown_then_valid.initial_tab, ActiveTab::Services);
+
+        let spaced = LaunchOptions::from_args(&["--tab".to_string(), "details".to_string()], false);
+        assert_eq!(spaced.initial_tab, ActiveTab::Details);
+
+        // Windows file paths (e.g. IFEO `C:\Users\...\taskmgr.exe`) must never hijack tab selection.
+        assert_eq!(
+            ActiveTab::from_cli_args(&[r"C:\Users\alice\Desktop\services_tool.exe".to_string()]),
+            None
+        );
+        assert_eq!(
+            ActiveTab::from_cli_args(&[r"C:\Windows\System32\taskmgr.exe".to_string()]),
+            None
+        );
 
         let handoff_only = LaunchOptions::from_args(&[ELEVATED_HANDOFF_ARG.to_string()], false);
         assert_eq!(handoff_only.initial_tab, ActiveTab::Processes);

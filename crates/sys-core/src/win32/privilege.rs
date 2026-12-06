@@ -22,7 +22,9 @@ use windows_sys::Win32::UI::Shell::{
     SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GW_OWNER, GetWindow, GetWindowThreadProcessId, IsWindowVisible, SW_SHOWNORMAL,
+    ASFW_ANY, AllowSetForegroundWindow, EnumWindows, GW_OWNER, GWL_EXSTYLE, GetForegroundWindow,
+    GetWindow, GetWindowLongW, GetWindowTextLengthW, GetWindowThreadProcessId, IsWindowVisible,
+    SW_SHOWNORMAL, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 use windows_sys::core::BOOL;
 
@@ -265,13 +267,69 @@ fn classify_elevation_win32_error(code: u32, context: &str) -> Result<ElevationO
     }
 }
 
-/// Finds the primary visible, unowned top-level window belonging to the current process,
-/// or returns `null_mut()` when running headless. Used as `SHELLEXECUTEINFOW.hwnd` so the
-/// Windows UAC consent prompt appears centered and focused on the active monitor.
+/// Grants any process permission to call `SetForegroundWindow` (best-effort).
+///
+/// Called immediately before single-instance activation forwarding or UAC elevation handoff
+/// so Windows lets the target (often elevated) `rustmgr` window activate cleanly without
+/// flashing in the taskbar behind other apps.
+pub fn allow_any_set_foreground_window() {
+    // SAFETY: `AllowSetForegroundWindow(ASFW_ANY)` has no pointer or memory preconditions.
+    unsafe {
+        AllowSetForegroundWindow(ASFW_ANY);
+    }
+}
+
+/// Top-level window metadata used to pick the real application window over injected
+/// Windows TSF/IME overlay windows (such as `UAC_InputIndicatorOverlayWnd`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WindowCandidate {
+    hwnd: usize,
+    visible: bool,
+    has_owner: bool,
+    ex_style: u32,
+    has_title: bool,
+    is_foreground: bool,
+}
+
+/// Selects the best visible, unowned, activatable application window from `candidates`.
+///
+/// Rejects hidden, owned, `WS_EX_TOOLWINDOW`, and `WS_EX_NOACTIVATE` windows (which
+/// filters out Windows 11's visible unowned `UAC_InputIndicatorOverlayWnd` and
+/// `UAC Input Indicator` overlays that sit higher in Z-order than the app window).
+fn select_best_main_window(candidates: &[WindowCandidate]) -> Option<usize> {
+    let mut best: Option<(u8, usize)> = None;
+    for c in candidates {
+        if !c.visible
+            || c.has_owner
+            || (c.ex_style & WS_EX_TOOLWINDOW) != 0
+            || (c.ex_style & WS_EX_NOACTIVATE) != 0
+        {
+            continue;
+        }
+        let is_app_window = (c.ex_style & WS_EX_APPWINDOW) != 0;
+        let rank = match (c.is_foreground, is_app_window, c.has_title) {
+            (true, true, _) => 4,
+            (true, false, _) => 3,
+            (false, true, true) => 2,
+            (false, true, false) | (false, false, true) => 1,
+            (false, false, false) => 0,
+        };
+        if best.is_none_or(|(best_rank, _)| rank > best_rank) {
+            best = Some((rank, c.hwnd));
+        }
+    }
+    best.map(|(_, hwnd)| hwnd)
+}
+
+/// Finds the primary visible, unowned, activatable top-level application window belonging
+/// to the current process, or returns `null_mut()` when running headless. Used as
+/// `SHELLEXECUTEINFOW.hwnd` so the Windows UAC consent prompt appears centered and focused
+/// on the active monitor.
 fn find_current_process_main_window() -> HWND {
     struct EnumCtx {
         target_pid: u32,
-        found: HWND,
+        foreground: HWND,
+        candidates: Vec<WindowCandidate>,
     }
 
     unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -282,25 +340,35 @@ fn find_current_process_main_window() -> HWND {
         unsafe {
             GetWindowThreadProcessId(hwnd, &mut pid);
         }
-        if pid == ctx.target_pid
-            && unsafe { IsWindowVisible(hwnd) } != 0
-            && unsafe { GetWindow(hwnd, GW_OWNER) }.is_null()
-        {
-            ctx.found = hwnd;
-            return 0;
+        if pid == ctx.target_pid {
+            // SAFETY: Read-only Win32 window queries on our own process's window.
+            let visible = unsafe { IsWindowVisible(hwnd) } != 0;
+            let has_owner = !unsafe { GetWindow(hwnd, GW_OWNER) }.is_null();
+            let ex_style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
+            let has_title = unsafe { GetWindowTextLengthW(hwnd) } > 0;
+            ctx.candidates.push(WindowCandidate {
+                hwnd: hwnd as usize,
+                visible,
+                has_owner,
+                ex_style,
+                has_title,
+                is_foreground: hwnd == ctx.foreground,
+            });
         }
         1
     }
 
     let mut ctx = EnumCtx {
         target_pid: std::process::id(),
-        found: null_mut(),
+        // SAFETY: `GetForegroundWindow` has no preconditions.
+        foreground: unsafe { GetForegroundWindow() },
+        candidates: Vec::new(),
     };
     // SAFETY: Callback mutates `ctx` synchronously on this thread.
     unsafe {
         EnumWindows(Some(enum_cb), (&mut ctx as *mut EnumCtx) as LPARAM);
     }
-    ctx.found
+    select_best_main_window(&ctx.candidates).map_or(null_mut(), |addr| addr as HWND)
 }
 
 /// Relaunches the current executable with UAC Administrator elevation (`ShellExecuteExW` with
@@ -348,18 +416,28 @@ pub fn relaunch_current_exe_elevated(args: &[String]) -> Result<ElevationOutcome
     // SAFETY: `sei` is properly sized and initialized with valid NUL-terminated UTF-16 pointers.
     let ok = unsafe { ShellExecuteExW(&mut sei) };
     if ok != 0 {
+        allow_any_set_foreground_window();
         return Ok(ElevationOutcome::Launched);
     }
 
     // SAFETY: Reads immediate thread-local Win32 error after `ShellExecuteExW`.
-    let err = unsafe { GetLastError() };
+    let mut err = unsafe { GetLastError() };
+    if err == 0 {
+        let hinst = sei.hInstApp as usize;
+        if hinst > 0 && hinst <= 32 {
+            err = hinst as u32;
+        }
+    }
     classify_elevation_win32_error(err, "ShellExecuteExW(runas)")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::win32::handle::OwnedLocalAlloc;
+    use crate::win32::strings::from_wide_ptr;
     use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND};
+    use windows_sys::Win32::UI::Shell::CommandLineToArgvW;
 
     #[test]
     fn is_elevated_does_not_panic() {
@@ -442,5 +520,106 @@ mod tests {
                 .unwrap_err()
                 .is_not_found()
         );
+    }
+
+    #[test]
+    fn select_best_main_window_ignores_windows_ime_and_uac_overlay_windows() {
+        // Mirrors the exact live Windows 11 EnumWindows Z-order observed on rustmgr.exe:
+        // Windows TSF/Input Indicator overlays sit above `Zed::Window` with `visible=true`
+        // and `owner=null`, distinguished by `WS_EX_NOACTIVATE` (0x0800_0000).
+        let candidates = [
+            // Touch Tooltip Window (hidden, owned, toolwindow + noactivate)
+            WindowCandidate {
+                hwnd: 0x1001,
+                visible: false,
+                has_owner: true,
+                ex_style: 0x0828_00A8,
+                has_title: true,
+                is_foreground: false,
+            },
+            // UAC_InputIndicatorOverlayWnd (visible, unowned, WS_EX_NOACTIVATE | WS_EX_TOPMOST)
+            WindowCandidate {
+                hwnd: 0x1002,
+                visible: true,
+                has_owner: false,
+                ex_style: 0x0820_0008,
+                has_title: false,
+                is_foreground: false,
+            },
+            // UAC Input Indicator (visible, unowned, WS_EX_NOACTIVATE | WS_EX_TOPMOST)
+            WindowCandidate {
+                hwnd: 0x1003,
+                visible: true,
+                has_owner: false,
+                ex_style: 0x0808_0028,
+                has_title: false,
+                is_foreground: false,
+            },
+            // Real GPUI Zed::Window (visible, unowned, WS_EX_APPWINDOW, titled)
+            WindowCandidate {
+                hwnd: 0x2000,
+                visible: true,
+                has_owner: false,
+                ex_style: 0x0024_0100,
+                has_title: true,
+                is_foreground: false,
+            },
+        ];
+        assert_eq!(select_best_main_window(&candidates), Some(0x2000));
+
+        // Foreground window wins over non-foreground app window.
+        let with_fg = [
+            WindowCandidate {
+                hwnd: 0x2000,
+                visible: true,
+                has_owner: false,
+                ex_style: WS_EX_APPWINDOW,
+                has_title: true,
+                is_foreground: false,
+            },
+            WindowCandidate {
+                hwnd: 0x3000,
+                visible: true,
+                has_owner: false,
+                ex_style: WS_EX_APPWINDOW,
+                has_title: true,
+                is_foreground: true,
+            },
+        ];
+        assert_eq!(select_best_main_window(&with_fg), Some(0x3000));
+
+        // Only overlays/hidden/tool windows -> returns None cleanly.
+        assert_eq!(select_best_main_window(&candidates[..3]), None);
+    }
+
+    #[test]
+    fn format_windows_command_args_roundtrips_through_win32_command_line_to_argv() {
+        let original = vec![
+            "--elevated-handoff".to_string(),
+            "--no-shift-bypass".to_string(),
+            "--tab=services".to_string(),
+            "".to_string(),
+            "two words\twith tab".to_string(),
+            r"C:\Program Files\Папка\".to_string(),
+            r#"say "hello" \\"world\\""#.to_string(),
+            r"plain\trailing\slash\".to_string(),
+        ];
+        let cmdline = format!("rustmgr.exe {}", format_windows_command_args(&original));
+        let wide = to_wide_null(&cmdline);
+        let mut argc = 0i32;
+        // SAFETY: `wide` is NUL-terminated UTF-16; returned pointer is freed via `OwnedLocalAlloc`.
+        let argv = unsafe { CommandLineToArgvW(wide.as_ptr(), &mut argc) };
+        let _guard = OwnedLocalAlloc::new(argv.cast::<c_void>())
+            .expect("CommandLineToArgvW must return non-null argv");
+        assert_eq!(argc as usize, original.len() + 1);
+
+        let mut parsed = Vec::with_capacity(original.len());
+        for idx in 1..(argc as usize) {
+            // SAFETY: `idx < argc` is within the `CommandLineToArgvW` array bounds.
+            let ptr = unsafe { *argv.add(idx) };
+            // SAFETY: Each element is a NUL-terminated UTF-16 string.
+            parsed.push(unsafe { from_wide_ptr(ptr) });
+        }
+        assert_eq!(parsed, original);
     }
 }

@@ -25,8 +25,9 @@ use windows_sys::Win32::System::Threading::{
 };
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOPMOST, IsWindowVisible,
-    SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos,
+    EnumWindows, GW_OWNER, GWL_EXSTYLE, GetWindow, GetWindowLongW, GetWindowThreadProcessId,
+    HWND_NOTOPMOST, HWND_TOPMOST, IsWindowVisible, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SetWindowPos, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 use windows_sys::core::BOOL;
 
@@ -595,8 +596,14 @@ pub fn set_current_process_windows_topmost(topmost: bool) -> Result<()> {
         unsafe {
             GetWindowThreadProcessId(hwnd, &mut pid);
         }
-        if pid == ctx.target_pid && unsafe { IsWindowVisible(hwnd) } != 0 {
-            ctx.hwnds.push(hwnd);
+        if pid == ctx.target_pid
+            && unsafe { IsWindowVisible(hwnd) } != 0
+            && unsafe { GetWindow(hwnd, GW_OWNER) }.is_null()
+        {
+            let ex_style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
+            if (ex_style & (WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW)) == 0 {
+                ctx.hwnds.push(hwnd);
+            }
         }
         1
     }
