@@ -8,7 +8,7 @@ use std::cmp::Ordering;
 use rustc_hash::{FxHashMap, FxHashSet};
 use sys_core::process::{
     ProcessCategory, ProcessInfo, ProcessKey, ProcessSearcher, ProcessSortColumn, SearchMatchField,
-    SortDirection, build_flat_view, build_grouped_view, build_tree_view,
+    SortDirection, build_flat_view, build_grouped_view, build_tree_view, process_group_key,
 };
 
 use crate::i18n::{Language, tr};
@@ -626,15 +626,9 @@ pub fn find_target_row_index(
                         index,
                         parent_group: None,
                         ..
-                    } => processes.get(*index).is_some_and(|p| {
-                        let key = p
-                            .metadata
-                            .as_deref()
-                            .and_then(|m| m.exe_path.as_deref())
-                            .map(|ep| ep.to_string_lossy().to_ascii_lowercase())
-                            .unwrap_or_else(|| p.name.to_ascii_lowercase());
-                        key == *gk
-                    }),
+                    } => processes
+                        .get(*index)
+                        .is_some_and(|p| process_group_key(p) == *gk),
                     _ => false,
                 }),
                 PinnedTarget::Process(pk) => rows.iter().position(|row| match row {
@@ -1262,5 +1256,89 @@ mod tests {
             }
             other => panic!("expected Port-matched Process row, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn process_group_key_expands_exe_path_group_and_locates_child_row() {
+        use std::path::PathBuf;
+        use std::sync::Arc;
+        use sys_core::process::ProcessMetadata;
+
+        let meta = Arc::new(ProcessMetadata {
+            exe_path: Some(PathBuf::from(
+                r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+            )),
+            file_description: Some("Windows PowerShell".to_string()),
+            ..ProcessMetadata::default()
+        });
+        let mut p1 = mock_proc(100, 1, 10, "powershell.exe", ProcessCategory::App, 1.0);
+        p1.metadata = Some(Arc::clone(&meta));
+        let mut p2 = mock_proc(200, 1, 20, "powershell.exe", ProcessCategory::App, 0.5);
+        p2.metadata = Some(meta);
+        let procs = vec![p1, p2];
+
+        let gpu = FxHashMap::default();
+        let mut searcher = ProcessSearcher::new();
+        let anims = FxHashMap::default();
+        let collapsed = FxHashSet::default();
+        let target = PinnedTarget::Process(procs[1].key());
+
+        // Regression check: expanding by `name` alone fails when `exe_path` metadata is present!
+        let mut wrong_expanded = FxHashSet::default();
+        wrong_expanded.insert("powershell.exe".to_string());
+        let proj_wrong = project_process_rows(
+            ProcessProjectionInput {
+                processes: &procs,
+                per_process_gpu: &gpu,
+                view_mode: ProcessViewMode::Grouped,
+                sort_column: UiSortColumn::Core(ProcessSortColumn::Cpu),
+                sort_direction: SortDirection::Descending,
+                search_query: "",
+                port_match_pids: None,
+                expanded_groups: &wrong_expanded,
+                group_anim_progress: &anims,
+                collapsed_tree_nodes: &collapsed,
+                group_by_type: false,
+                exclude_idle_process: true,
+                pinned_anchor: None,
+            },
+            &mut searcher,
+        );
+        assert!(
+            find_target_row_index(&proj_wrong.rows, &procs, &target).is_none(),
+            "non-representative child stays hidden if expanded_groups uses raw image name"
+        );
+
+        // Expanding by canonical `process_group_key(&procs[1])` reveals and locates child PID 200!
+        let mut expanded = FxHashSet::default();
+        expanded.insert(process_group_key(&procs[1]));
+        let proj_ok = project_process_rows(
+            ProcessProjectionInput {
+                processes: &procs,
+                per_process_gpu: &gpu,
+                view_mode: ProcessViewMode::Grouped,
+                sort_column: UiSortColumn::Core(ProcessSortColumn::Cpu),
+                sort_direction: SortDirection::Descending,
+                search_query: "",
+                port_match_pids: None,
+                expanded_groups: &expanded,
+                group_anim_progress: &anims,
+                collapsed_tree_nodes: &collapsed,
+                group_by_type: false,
+                exclude_idle_process: true,
+                pinned_anchor: None,
+            },
+            &mut searcher,
+        );
+        let idx = find_target_row_index(&proj_ok.rows, &procs, &target)
+            .expect("canonical group key must expand group and reveal child PID 200");
+        assert!(matches!(
+            proj_ok.rows[idx],
+            ProcessDisplayRow::Process {
+                index: 1,
+                depth: 1,
+                ..
+            }
+        ));
     }
 }

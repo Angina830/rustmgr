@@ -69,6 +69,17 @@ pub fn build_flat_view(
     indices
 }
 
+/// Computes the canonical group key used by [`build_grouped_view`] (lowercase full executable path
+/// when metadata resolved, falling back to lowercase process image name).
+#[must_use]
+pub fn process_group_key(proc: &ProcessInfo) -> String {
+    proc.metadata
+        .as_deref()
+        .and_then(|m| m.exe_path.as_deref())
+        .map(|p| p.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_else(|| proc.name.to_ascii_lowercase())
+}
+
 /// Builds Task Manager–style grouped rows aggregated by executable path (or lowercase image name).
 #[must_use]
 pub fn build_grouped_view(
@@ -80,12 +91,7 @@ pub fn build_grouped_view(
     let mut groups: Vec<ProcessGroup> = Vec::new();
 
     for (idx, proc) in processes.iter().enumerate() {
-        let key = proc
-            .metadata
-            .as_deref()
-            .and_then(|m| m.exe_path.as_deref())
-            .map(|p| p.to_string_lossy().to_ascii_lowercase())
-            .unwrap_or_else(|| proc.name.to_ascii_lowercase());
+        let key = process_group_key(proc);
 
         if let Some(&g_idx) = map.get(&key) {
             let group = &mut groups[g_idx];

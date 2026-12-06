@@ -31,8 +31,9 @@ use sys_core::poller::{PollerConfig, TelemetryPoller};
 use sys_core::process::{
     ProcessInfo, ProcessKey, ProcessPriority, ProcessSearcher, ProcessSortColumn, SortDirection,
     get_affinity, get_priority, is_windows_explorer, kill_process, kill_process_tree,
-    open_file_location, restart_explorer, resume_process, run_new_task, set_affinity,
-    set_current_process_windows_topmost, set_efficiency_mode, set_priority, suspend_process,
+    open_file_location, process_group_key, restart_explorer, resume_process, run_new_task,
+    set_affinity, set_current_process_windows_topmost, set_efficiency_mode, set_priority,
+    suspend_process,
 };
 use sys_core::services::{
     ServiceInfo, enumerate_services, restart_service, start_service, stop_service,
@@ -662,6 +663,7 @@ pub struct RustMgrApp {
 
     run_task_sub: Option<Subscription>,
     file_lock_sub: Option<Subscription>,
+    active_file_lock_state: Option<Entity<FileLockFinderState>>,
     pub(crate) _subscriptions: Vec<Subscription>,
 }
 
@@ -867,6 +869,7 @@ impl RustMgrApp {
             services_scroll_handle: UniformListScrollHandle::new(),
             run_task_sub: None,
             file_lock_sub: None,
+            active_file_lock_state: None,
             _subscriptions: vec![search_sub, extra_search_sub],
         };
 
@@ -1714,24 +1717,13 @@ impl RustMgrApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.active_tab = ActiveTab::Processes;
-        if self.prefs.less_details {
-            self.prefs.less_details = false;
-            self.prefs.save();
-        }
-        if !self.prefs.show_process_inspector {
-            self.prefs.show_process_inspector = true;
-            self.prefs.save();
-        }
-        self.inspector.active_tab = InspectorTab::Handles;
-        // Force a fresh handle scan even when the target PID was already selected earlier.
-        self.inspector.handles = LoadState::Idle;
-
         // Pull latest snapshot if `pid` isn't in our current snapshot yet (e.g. just spawned).
         if !self.snapshot.processes.iter().any(|p| p.pid == pid) {
             self.snapshot = self.poller.snapshot();
         }
 
+        // Validate that `pid` is still alive BEFORE mutating active tab / inspector / handles
+        // state, so clicking Inspect on an already-exited locker never wipes the current view.
         let Some(proc_info) = self
             .snapshot
             .processes
@@ -1747,6 +1739,19 @@ impl RustMgrApp {
             return;
         };
 
+        self.active_tab = ActiveTab::Processes;
+        if self.prefs.less_details {
+            self.prefs.less_details = false;
+            self.prefs.save();
+        }
+        if !self.prefs.show_process_inspector {
+            self.prefs.show_process_inspector = true;
+            self.prefs.save();
+        }
+        self.inspector.active_tab = InspectorTab::Handles;
+        // Force a fresh handle scan even when the target PID was already selected earlier.
+        self.inspector.handles = LoadState::Idle;
+
         let key = proc_info.key();
 
         // Clear any active search filter so the inspected process is guaranteed visible.
@@ -1757,9 +1762,11 @@ impl RustMgrApp {
                 .update(cx, |inp, cx| inp.set_value("", window, cx));
         }
 
-        // Expand its executable group in Grouped mode so individual child rows are visible.
-        let group_key = proc_info.name.to_ascii_lowercase();
-        self.expanded_groups.insert(group_key);
+        // Expand its canonical executable group in Grouped mode (matching `build_grouped_view`'s
+        // `exe_path`-or-`name` key) and cancel any mid-collapse animation so child rows appear immediately.
+        let group_key = process_group_key(&proc_info);
+        self.expanded_groups.insert(group_key.clone());
+        self.group_anims.remove(&group_key);
 
         // Expand any collapsed tree ancestors in Tree mode.
         let mut cursor_ppid = proc_info.parent_pid;
@@ -1898,6 +1905,7 @@ impl RustMgrApp {
         let placeholder = tr(self.prefs.language).dlg_file_lock_placeholder;
         let path_input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
         let state_entity = cx.new(|_| FileLockFinderState::default());
+        self.active_file_lock_state = Some(state_entity.clone());
         let app_entity = cx.entity();
         let palette = self.palette.clone();
         let lang = self.prefs.language;
@@ -2232,6 +2240,7 @@ impl RustMgrApp {
             self.search_input
                 .update(cx, |input, cx| input.set_value("", window, cx));
             self.search_query = SharedString::default();
+            self.port_search_cache = None;
         }
         if self.view_mode != mode || cleared_search {
             self.view_mode = mode;
@@ -2730,6 +2739,9 @@ impl RustMgrApp {
     }
 
     pub(crate) fn open_run_task_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if window.has_active_dialog(cx) {
+            return;
+        }
         let placeholder = tr(self.prefs.language).dlg_run_placeholder;
         let cmd_input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
         let state_entity = cx.new(|_| RunTaskDialogState::default());
@@ -2817,6 +2829,9 @@ impl RustMgrApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if window.has_active_dialog(cx) {
+            return;
+        }
         let window_handle = window.window_handle();
         let app_entity = cx.entity();
         let palette = self.palette.clone();
@@ -2828,6 +2843,9 @@ impl RustMgrApp {
                 .await;
             let _ = cx.update_window(window_handle, |_, window, cx| match res {
                 Ok(aff) => {
+                    if window.has_active_dialog(cx) {
+                        return;
+                    }
                     let editor = cx.new(|_| AffinityEditorState {
                         pid,
                         process_name,
@@ -2923,6 +2941,11 @@ impl RustMgrApp {
         cx: &mut Context<Self>,
     ) {
         if window.has_active_dialog(cx) {
+            if let Some(st) = self.active_file_lock_state.take() {
+                st.update(cx, |state, _| {
+                    state.closed = true;
+                });
+            }
             window.close_dialog(cx);
             return;
         }
@@ -2930,6 +2953,7 @@ impl RustMgrApp {
             self.search_input
                 .update(cx, |input, cx| input.set_value("", window, cx));
             self.search_query = SharedString::default();
+            self.port_search_cache = None;
             self.projected_dirty = true;
             cx.notify();
             return;
@@ -2945,7 +2969,7 @@ impl RustMgrApp {
         cx.notify();
     }
 
-    fn on_refresh_now(&mut self, _: &RefreshNow, window: &mut Window, cx: &mut Context<Self>) {
+    fn refresh_current_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.poller.refresh_now();
         if self.active_tab == ActiveTab::Startup {
             self.refresh_startup_entries(cx);
@@ -2958,6 +2982,10 @@ impl RustMgrApp {
             self.refresh_active_inspector_tab(cx);
         }
         self.notify_info(tr(self.prefs.language).notif_refreshed, window, cx);
+    }
+
+    fn on_refresh_now(&mut self, _: &RefreshNow, window: &mut Window, cx: &mut Context<Self>) {
+        self.refresh_current_view(window, cx);
     }
 
     fn on_toggle_pause(&mut self, _: &TogglePause, _: &mut Window, cx: &mut Context<Self>) {
@@ -3236,17 +3264,7 @@ impl RustMgrApp {
                             .label(s.refresh)
                             .tooltip(s.refresh_tip)
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.poller.refresh_now();
-                                if this.active_tab == ActiveTab::Startup {
-                                    this.refresh_startup_entries(cx);
-                                } else if this.active_tab == ActiveTab::Services {
-                                    this.refresh_services_list(cx);
-                                }
-                                this.notify_info(
-                                    tr(this.prefs.language).notif_refreshed,
-                                    window,
-                                    cx,
-                                );
+                                this.refresh_current_view(window, cx);
                             })),
                     ),
             )

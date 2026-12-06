@@ -372,11 +372,22 @@ fn enumerate_via_psapi(pid: u32) -> Result<Vec<ModuleInfo>> {
 /// into standard Win32 paths so metadata & `WinVerifyTrust` lookups always succeed.
 fn normalize_module_path(raw: &str) -> PathBuf {
     let trimmed = raw.trim();
+    if trimmed
+        .as_bytes()
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case(br"\??\unc\"))
+    {
+        return PathBuf::from(format!(r"\\{}", &trimmed[8..]));
+    }
     if let Some(rest) = trimmed.strip_prefix(r"\??\") {
         return PathBuf::from(rest);
     }
-    if let Some(rest) = trimmed.strip_prefix(r"\\?\UNC\") {
-        return PathBuf::from(format!(r"\\{rest}"));
+    if trimmed
+        .as_bytes()
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case(br"\\?\unc\"))
+    {
+        return PathBuf::from(format!(r"\\{}", &trimmed[8..]));
     }
     if let Some(rest) = trimmed.strip_prefix(r"\\?\") {
         return PathBuf::from(rest);
@@ -862,6 +873,14 @@ mod tests {
         assert_eq!(
             normalize_module_path(r"\??\C:\Windows\System32\ntdll.dll"),
             PathBuf::from(r"C:\Windows\System32\ntdll.dll")
+        );
+        assert_eq!(
+            normalize_module_path(r"\??\UNC\srv\share\plugin.dll"),
+            PathBuf::from(r"\\srv\share\plugin.dll")
+        );
+        assert_eq!(
+            normalize_module_path(r"\\?\unc\srv\share\plugin.dll"),
+            PathBuf::from(r"\\srv\share\plugin.dll")
         );
         let sysroot = normalize_module_path(r"\SystemRoot\System32\ntdll.dll");
         assert!(

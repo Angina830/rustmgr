@@ -130,6 +130,10 @@ impl DosDeviceMapper {
                 }
             }
         }
+        // Handle `\??\UNC\server\share` -> `\\server\share` before generic `\??\` prefix.
+        if lower.starts_with(r"\??\unc\") {
+            return format!(r"\\{}", &nt_path[r"\??\unc\".len()..]);
+        }
         // Handle `\??\C:\...` Win32-in-NT prefix
         if let Some(stripped) = nt_path.strip_prefix(r"\??\") {
             return stripped.to_string();
@@ -137,6 +141,10 @@ impl DosDeviceMapper {
         // Handle `\Device\Mup\server\share` -> `\\server\share`
         if lower.starts_with(r"\device\mup\") {
             return format!(r"\\{}", &nt_path[r"\device\mup\".len()..]);
+        }
+        // Handle `\Device\NamedPipe\name` -> `\\.\pipe\name`
+        if lower.starts_with(r"\device\namedpipe\") {
+            return format!(r"\\.\pipe\{}", &nt_path[r"\device\namedpipe\".len()..]);
         }
         nt_path.to_string()
     }
@@ -232,5 +240,17 @@ mod tests {
             r"C:\Windows\notepad.exe"
         );
         assert_eq!(mapper.nt_to_dos(r"\??\E:\test.txt"), r"E:\test.txt");
+        assert_eq!(
+            mapper.nt_to_dos(r"\??\UNC\fileserver\share\doc.txt"),
+            r"\\fileserver\share\doc.txt"
+        );
+        assert_eq!(
+            mapper.nt_to_dos(r"\Device\Mup\fileserver\share\doc.txt"),
+            r"\\fileserver\share\doc.txt"
+        );
+        assert_eq!(
+            mapper.nt_to_dos(r"\Device\NamedPipe\rustmgr-pipe"),
+            r"\\.\pipe\rustmgr-pipe"
+        );
     }
 }

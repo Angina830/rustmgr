@@ -36,11 +36,9 @@ use crate::win32::ntapi::{
     OBJECT_NAME_INFORMATION_CLASS, OBJECT_TYPE_INFORMATION_CLASS, OBJECT_TYPES_INFORMATION_CLASS,
     ObjectNameInformation, ObjectTypeInformation, SYSTEM_EXTENDED_HANDLE_INFORMATION_CLASS,
     SystemHandleInformationExHeader, SystemHandleTableEntryInfoEx, SystemProcessInformation,
-    nt_success, ntapi,
+    UnicodeString, nt_success, ntapi,
 };
-use crate::win32::strings::{
-    DosDeviceMapper, from_unicode_string, from_wide_null, strip_verbatim_prefix, to_wide_null,
-};
+use crate::win32::strings::{DosDeviceMapper, from_wide_null, strip_verbatim_prefix, to_wide_null};
 
 /// Per-handle timeout for `NtQueryObject(ObjectNameInformation)` on `File` handles.
 const FILE_NAME_QUERY_TIMEOUT: Duration = Duration::from_millis(15);
@@ -50,12 +48,42 @@ const CANCEL_GRACE_TIMEOUT: Duration = Duration::from_millis(15);
 const MAX_ABANDONED_WORKERS: usize = 6;
 /// Separate cap for `FILE_TYPE_PIPE` workers so hung synchronous pipes never starve disk/registry handles.
 const MAX_ABANDONED_PIPE_WORKERS: usize = 4;
+/// Process-wide ceiling on simultaneously stuck non-pipe worker threads across repeated scans.
+const MAX_GLOBAL_ABANDONED_MAIN_WORKERS: usize = 16;
+/// Separate process-wide ceiling on stuck `FILE_TYPE_PIPE` workers so hung synchronous named pipes
+/// can NEVER exhaust or starve disk/registry/sync handle inspection across repeated scans.
+const MAX_GLOBAL_ABANDONED_PIPE_WORKERS: usize = 12;
 /// Maximum number of handles detailed in a single per-process inspection pass.
 const MAX_DISPLAY_HANDLES: usize = 1_500;
 /// Total wall-clock budget for a single process's handle scan.
 const PROCESS_HANDLE_SCAN_BUDGET: Duration = Duration::from_millis(1_500);
 /// Total wall-clock budget for a system-wide file-lock handle scan.
 const FILE_LOCK_HANDLE_SCAN_BUDGET: Duration = Duration::from_millis(3_500);
+
+static GLOBAL_STUCK_MAIN_WORKERS: AtomicUsize = AtomicUsize::new(0);
+static GLOBAL_STUCK_PIPE_WORKERS: AtomicUsize = AtomicUsize::new(0);
+
+/// Safely decodes a kernel [`UnicodeString`] only if its UTF-16 byte range lies strictly within `buf`.
+fn decode_unicode_string_in_buf(us: &UnicodeString, buf: &[u8]) -> String {
+    if us.buffer.is_null() || us.length < 2 {
+        return String::new();
+    }
+    let base = buf.as_ptr() as usize;
+    let end = base.saturating_add(buf.len());
+    let ptr = us.buffer as usize;
+    let byte_len = usize::from(us.length) & !1;
+    if byte_len == 0 || ptr < base || ptr.checked_add(byte_len).is_none_or(|e| e > end) {
+        return String::new();
+    }
+    let start_off = ptr - base;
+    let wide: Vec<u16> = buf[start_off..start_off + byte_len]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&pair| u16::from_le_bytes(pair))
+        .collect();
+    from_wide_null(&wide)
+}
 
 /// Global boot-stable cache mapping kernel `object_type_index` -> type name (e.g. `"File"`, `"Key"`).
 fn type_index_cache() -> &'static RwLock<FxHashMap<u16, String>> {
@@ -126,8 +154,7 @@ fn ensure_type_index_cache_populated() {
             let info = unsafe {
                 std::ptr::read_unaligned(buf.as_ptr().add(off).cast::<ObjectTypeInformation>())
             };
-            // SAFETY: `info.type_name.buffer` points within `buf` (kernel-populated `ObjectTypesInformation`).
-            let name = unsafe { from_unicode_string(&info.type_name) };
+            let name = decode_unicode_string_in_buf(&info.type_name, &buf[..valid_len]);
             if !name.is_empty() && info.type_index != 0 {
                 discovered.push((u16::from(info.type_index), name));
             }
@@ -230,16 +257,32 @@ struct ObjectNameWorker {
     worker_state: Option<Arc<AtomicU8>>,
     live_stuck: Arc<AtomicUsize>,
     max_abandoned: usize,
+    global_stuck: &'static AtomicUsize,
+    max_global_abandoned: usize,
 }
 
 impl ObjectNameWorker {
-    fn new_lazy(max_abandoned: usize) -> Self {
+    fn new_lazy_main(max_abandoned: usize) -> Self {
         Self {
             tx: None,
             thread_handle: None,
             worker_state: None,
             live_stuck: Arc::new(AtomicUsize::new(0)),
             max_abandoned,
+            global_stuck: &GLOBAL_STUCK_MAIN_WORKERS,
+            max_global_abandoned: MAX_GLOBAL_ABANDONED_MAIN_WORKERS,
+        }
+    }
+
+    fn new_lazy_pipe(max_abandoned: usize) -> Self {
+        Self {
+            tx: None,
+            thread_handle: None,
+            worker_state: None,
+            live_stuck: Arc::new(AtomicUsize::new(0)),
+            max_abandoned,
+            global_stuck: &GLOBAL_STUCK_PIPE_WORKERS,
+            max_global_abandoned: MAX_GLOBAL_ABANDONED_PIPE_WORKERS,
         }
     }
 
@@ -249,6 +292,7 @@ impl ObjectNameWorker {
         let state = Arc::new(AtomicU8::new(WORKER_ACTIVE));
         let state_worker = Arc::clone(&state);
         let live_stuck_worker = Arc::clone(&self.live_stuck);
+        let global_stuck_worker = self.global_stuck;
 
         let spawned = thread::Builder::new()
             .name("rustmgr-ntobj-query".to_string())
@@ -256,17 +300,20 @@ impl ObjectNameWorker {
                 struct ExitGuard {
                     state: Arc<AtomicU8>,
                     live_stuck: Arc<AtomicUsize>,
+                    global_stuck: &'static AtomicUsize,
                 }
                 impl Drop for ExitGuard {
                     fn drop(&mut self) {
                         if self.state.swap(WORKER_EXITED, Ordering::AcqRel) == WORKER_ABANDONED {
                             self.live_stuck.fetch_sub(1, Ordering::AcqRel);
+                            self.global_stuck.fetch_sub(1, Ordering::AcqRel);
                         }
                     }
                 }
                 let _exit_guard = ExitGuard {
                     state: state_worker,
                     live_stuck: live_stuck_worker,
+                    global_stuck: global_stuck_worker,
                 };
 
                 let real_thread = duplicate_current_thread_handle();
@@ -298,7 +345,9 @@ impl ObjectNameWorker {
     /// Queries `ObjectNameInformation` taking ownership of `handle` so a timed-out handle is
     /// never closed out from under a blocked kernel call.
     fn query_name(&mut self, handle: OwnedHandle, timeout: Duration) -> NameQueryOutcome {
-        if self.live_stuck.load(Ordering::Acquire) >= self.max_abandoned {
+        if self.live_stuck.load(Ordering::Acquire) >= self.max_abandoned
+            || self.global_stuck.load(Ordering::Acquire) >= self.max_global_abandoned
+        {
             return NameQueryOutcome::WorkerExhausted;
         }
         if self.tx.is_none() {
@@ -354,6 +403,7 @@ impl ObjectNameWorker {
                         .is_ok()
                 {
                     self.live_stuck.fetch_add(1, Ordering::AcqRel);
+                    self.global_stuck.fetch_add(1, Ordering::AcqRel);
                 }
                 self.tx = None;
                 self.thread_handle = None;
@@ -386,7 +436,7 @@ pub fn enumerate_process_handles(pid: u32) -> Result<HandleScanResult> {
     ensure_type_index_cache_populated();
     let entries = query_system_handles()?;
     let pid_usize = pid as usize;
-    let pid_entries: Vec<SystemHandleTableEntryInfoEx> = entries
+    let mut pid_entries: Vec<SystemHandleTableEntryInfoEx> = entries
         .into_iter()
         .filter(|e| e.unique_process_id == pid_usize)
         .collect();
@@ -394,6 +444,29 @@ pub fn enumerate_process_handles(pid: u32) -> Result<HandleScanResult> {
 
     if total_handles == 0 {
         return Ok(HandleScanResult::default());
+    }
+
+    // Prioritize high-value object types (`File`, `Key`, named IPC/sync objects) BEFORE applying
+    // `MAX_DISPLAY_HANDLES` or `PROCESS_HANDLE_SCAN_BUDGET`, so processes holding >1,500 handles
+    // never truncate away recently opened `File` or `Key` handles.
+    {
+        let cache = type_index_cache().read();
+        let entry_priority = |type_idx: u16| -> u8 {
+            match cache.get(&type_idx).map(String::as_str) {
+                Some("File") => 0,
+                Some("Key") => 1,
+                Some(
+                    "Section" | "Mutant" | "Event" | "Semaphore" | "Directory" | "SymbolicLink"
+                    | "ALPC Port" | "Job" | "Desktop" | "WindowStation" | "Process" | "Thread",
+                ) => 2,
+                _ => 3,
+            }
+        };
+        pid_entries.sort_unstable_by(|a, b| {
+            entry_priority(a.object_type_index)
+                .cmp(&entry_priority(b.object_type_index))
+                .then_with(|| a.handle_value.cmp(&b.handle_value))
+        });
     }
 
     // Open target process with `PROCESS_DUP_HANDLE` so we can duplicate & inspect objects.
@@ -405,8 +478,8 @@ pub fn enumerate_process_handles(pid: u32) -> Result<HandleScanResult> {
     let dos_mapper = DosDeviceMapper::capture();
     // Lazy workers: zero threads spawned when `access_denied == true`, and a separate pipe worker
     // guarantees hung synchronous named pipes can never starve disk/registry/sync handle names.
-    let mut main_worker = ObjectNameWorker::new_lazy(MAX_ABANDONED_WORKERS);
-    let mut pipe_worker = ObjectNameWorker::new_lazy(MAX_ABANDONED_PIPE_WORKERS);
+    let mut main_worker = ObjectNameWorker::new_lazy_main(MAX_ABANDONED_WORKERS);
+    let mut pipe_worker = ObjectNameWorker::new_lazy_pipe(MAX_ABANDONED_PIPE_WORKERS);
     let mut timed_out_objects: FxHashSet<usize> = FxHashSet::default();
     let mut scratch_buf = vec![0u8; 4096];
     let started = Instant::now();
@@ -556,13 +629,22 @@ pub fn find_file_lockers(path: &Path) -> Result<Vec<FileLockerInfo>> {
     }
 
     let raw_path = PathBuf::from(&cleaned_str);
-    let canonical = std::fs::canonicalize(&raw_path)
-        .map(|p| strip_verbatim_prefix(&p))
-        .unwrap_or(raw_path);
-    let is_dir = canonical.is_dir();
+    let cleaned_norm = normalize_path_for_match(&cleaned_str);
+    let is_pipe_query = cleaned_norm.starts_with(r"\\.\pipe\");
+    // Never call `std::fs::canonicalize` / `exists()` on a named pipe path — opening a live
+    // synchronous named pipe can connect or block indefinitely.
+    let (canonical, is_dir) = if is_pipe_query {
+        (raw_path, false)
+    } else {
+        let canon = std::fs::canonicalize(&raw_path)
+            .map(|p| strip_verbatim_prefix(&p))
+            .unwrap_or(raw_path);
+        let dir = canon.is_dir();
+        (canon, dir)
+    };
 
     // 1. Query Windows Restart Manager (fast, works without admin for regular files).
-    let rm_hits = if !is_dir && canonical.exists() {
+    let rm_hits = if !is_pipe_query && !is_dir && canonical.exists() {
         query_restart_manager_lockers(&canonical).unwrap_or_default()
     } else {
         Vec::new()
@@ -747,7 +829,11 @@ fn scan_handles_for_path(canonical: &Path, is_dir: bool) -> Result<Vec<(u32, u64
         by_pid.entry(pid).or_default().push(e);
     }
 
-    let mut worker = ObjectNameWorker::new_lazy(MAX_ABANDONED_WORKERS);
+    let mut worker = if is_pipe_target {
+        ObjectNameWorker::new_lazy_pipe(MAX_ABANDONED_PIPE_WORKERS)
+    } else {
+        ObjectNameWorker::new_lazy_main(MAX_ABANDONED_WORKERS)
+    };
     let mut bad_objects: FxHashSet<usize> = FxHashSet::default();
     let mut scratch_buf = vec![0u8; 4096];
     let started = Instant::now();
@@ -786,17 +872,20 @@ fn scan_handles_for_path(canonical: &Path, is_dir: bool) -> Result<Vec<(u32, u64
                 }
             }
 
-            // CRITICAL: Skip non-disk `File` handles (named pipes, consoles, AFD sockets, CNG)
+            // CRITICAL: Skip non-matching `File` handles (named pipes, consoles, AFD sockets, CNG)
             // before calling `NtQueryObject(ObjectNameInformation)`! On a real Windows desktop
             // there are 1,000+ named pipes; without this filter, 6 blocking synchronous named
             // pipes exhaust `MAX_ABANDONED_WORKERS` in ~300ms and silently blind the rest of the
             // system-wide handle scan. `GetFileType` queries `FileFsDeviceInformation` directly
             // without acquiring `FileObject->Lock` and never hangs on synchronous named pipes.
-            if !is_pipe_target {
-                // SAFETY: `dup` is a valid duplicated `File` handle.
-                if unsafe { GetFileType(dup.raw()) } != FILE_TYPE_DISK {
-                    continue;
-                }
+            let expected_file_type = if is_pipe_target {
+                FILE_TYPE_PIPE
+            } else {
+                FILE_TYPE_DISK
+            };
+            // SAFETY: `dup` is a valid duplicated `File` handle.
+            if unsafe { GetFileType(dup.raw()) } != expected_file_type {
+                continue;
             }
 
             match worker.query_name(dup, FILE_NAME_QUERY_TIMEOUT) {
@@ -882,20 +971,24 @@ fn discover_file_type_index(entries: &[SystemHandleTableEntryInfoEx]) -> Option<
 }
 
 fn normalize_path_for_match(path: &str) -> String {
-    let trimmed = path.trim();
-    let stripped = if let Some(rest) = trimmed.strip_prefix(r"\\?\UNC\") {
-        format!(r"\\{rest}")
-    } else if let Some(rest) = trimmed.strip_prefix(r"\\?\") {
-        rest.to_string()
-    } else {
-        trimmed.to_string()
-    };
+    let normalized_slashes = path.trim().replace('/', "\\");
     // NTFS paths are Unicode case-insensitive (not ASCII-only), so use `.to_lowercase()`
     // to match Cyrillic / non-ASCII filenames and directory names accurately.
-    stripped
-        .replace('/', "\\")
-        .trim_end_matches('\\')
-        .to_lowercase()
+    let lower = normalized_slashes.to_lowercase();
+    let stripped = if let Some(rest) = lower.strip_prefix(r"\\?\unc\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = lower.strip_prefix(r"\??\unc\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = lower.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else if let Some(rest) = lower.strip_prefix(r"\??\") {
+        rest.to_string()
+    } else if let Some(rest) = lower.strip_prefix(r"\device\namedpipe\") {
+        format!(r"\\.\pipe\{rest}")
+    } else {
+        lower
+    };
+    stripped.trim_end_matches('\\').to_string()
 }
 
 fn cached_type_name(idx: u16) -> Option<String> {
@@ -1018,10 +1111,14 @@ fn query_object_type_info_with_index(handle: HANDLE, buf: &mut Vec<u8>) -> Optio
     if !nt_success(status) || buf.len() < size_of::<ObjectTypeInformation>() {
         return None;
     }
+    let valid_len = if ret_len > 0 && (ret_len as usize) <= buf.len() {
+        ret_len as usize
+    } else {
+        buf.len()
+    };
     // SAFETY: `buf` begins with a kernel-populated `ObjectTypeInformation`.
     let info = unsafe { std::ptr::read_unaligned(buf.as_ptr().cast::<ObjectTypeInformation>()) };
-    // SAFETY: `info.type_name.buffer` points into `buf`.
-    let name = unsafe { from_unicode_string(&info.type_name) };
+    let name = decode_unicode_string_in_buf(&info.type_name, &buf[..valid_len]);
     if name.is_empty() {
         None
     } else {
@@ -1061,10 +1158,14 @@ fn query_object_name_raw(handle: HANDLE, buf: &mut Vec<u8>) -> Option<String> {
     if !nt_success(status) || buf.len() < size_of::<ObjectNameInformation>() {
         return None;
     }
+    let valid_len = if ret_len > 0 && (ret_len as usize) <= buf.len() {
+        ret_len as usize
+    } else {
+        buf.len()
+    };
     // SAFETY: `buf` begins with `ObjectNameInformation`.
     let oni = unsafe { std::ptr::read_unaligned(buf.as_ptr().cast::<ObjectNameInformation>()) };
-    // SAFETY: `oni.name.buffer` points inside `buf`.
-    let name = unsafe { from_unicode_string(&oni.name) };
+    let name = decode_unicode_string_in_buf(&oni.name, &buf[..valid_len]);
     if name.is_empty() { None } else { Some(name) }
 }
 
@@ -1087,8 +1188,7 @@ fn collect_pid_name_map() -> Result<FxHashMap<u32, String>> {
         let name = if pid == 0 {
             "System Idle Process".to_string()
         } else {
-            // SAFETY: `spi.image_name.buffer` points inside `buffer`.
-            unsafe { from_unicode_string(&spi.image_name) }
+            decode_unicode_string_in_buf(&spi.image_name, &buffer[..used_len])
         };
         if !name.is_empty() {
             map.insert(pid, name);
@@ -1335,5 +1435,166 @@ mod tests {
             "handle scan took too long ({elapsed:?}); suspected hang!"
         );
         assert!(scan.total_handles > 0);
+    }
+
+    #[test]
+    fn decode_unicode_string_in_buf_rejects_out_of_bounds_pointers() {
+        let mut buf = [0u8; 16];
+        let ok_wide: [u16; 4] = [b'F' as u16, b'i' as u16, b'l' as u16, b'e' as u16];
+        for (i, ch) in ok_wide.iter().enumerate() {
+            buf[i * 2..i * 2 + 2].copy_from_slice(&ch.to_le_bytes());
+        }
+        let valid = UnicodeString {
+            length: 8,
+            maximum_length: 8,
+            buffer: buf.as_mut_ptr().cast::<u16>(),
+        };
+        assert_eq!(decode_unicode_string_in_buf(&valid, &buf), "File");
+
+        // Length extends past buffer end -> safely rejected.
+        let too_long = UnicodeString {
+            length: 32,
+            maximum_length: 32,
+            buffer: buf.as_mut_ptr().cast::<u16>(),
+        };
+        assert_eq!(decode_unicode_string_in_buf(&too_long, &buf), "");
+
+        // Pointer before buffer start -> safely rejected.
+        let low_ptr = UnicodeString {
+            length: 4,
+            maximum_length: 4,
+            buffer: 0x10usize as *mut u16,
+        };
+        assert_eq!(decode_unicode_string_in_buf(&low_ptr, &buf), "");
+    }
+
+    #[test]
+    fn enumerate_process_handles_prioritizes_files_past_display_cap() {
+        use windows_sys::Win32::System::Threading::CreateEventW;
+
+        // Allocate > MAX_DISPLAY_HANDLES (1,500) Event handles BEFORE opening the temp file so
+        // the file receives a high handle value past the 1,500th slot in the process handle table.
+        let mut events = Vec::with_capacity(MAX_DISPLAY_HANDLES + 64);
+        for _ in 0..(MAX_DISPLAY_HANDLES + 64) {
+            let raw = unsafe { CreateEventW(null(), 0, 0, null()) };
+            if let Some(h) = OwnedHandle::new(raw) {
+                events.push(h);
+            }
+        }
+        assert!(events.len() > MAX_DISPLAY_HANDLES);
+
+        let tmp = std::env::temp_dir().join(format!(
+            "rustmgr_high_handle_slot_test_{}.tmp",
+            std::process::id()
+        ));
+        let f = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(true)
+            .open(&tmp)
+            .expect("open temp file at high handle slot");
+
+        let scan = enumerate_process_handles(std::process::id()).expect("enumerate own handles");
+        drop(f);
+        drop(events);
+        let _ = std::fs::remove_file(&tmp);
+
+        assert!(scan.total_handles > MAX_DISPLAY_HANDLES);
+        assert!(scan.truncated);
+        let expected = tmp
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .to_ascii_lowercase();
+        assert!(
+            scan.handles.iter().any(|h| {
+                h.object_type == "File"
+                    && h.name
+                        .as_deref()
+                        .is_some_and(|n| n.to_ascii_lowercase().contains(&expected))
+            }),
+            "File handle opened past MAX_DISPLAY_HANDLES slot must still be prioritized and returned"
+        );
+    }
+
+    #[test]
+    fn who_locks_file_detects_exclusive_lock_and_named_pipe() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+
+        // 1. Exclusive lock (`FILE_SHARE_NONE` = share_mode(0))
+        let excl_path = std::env::temp_dir().join(format!(
+            "rustmgr_exclusive_lock_test_{}.bin",
+            std::process::id()
+        ));
+        let excl_file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(true)
+            .share_mode(0)
+            .open(&excl_path)
+            .expect("open file exclusively with FILE_SHARE_NONE");
+
+        let my_pid = std::process::id();
+        let excl_lockers = find_file_lockers(&excl_path).expect("scan exclusively locked file");
+        drop(excl_file);
+        let _ = std::fs::remove_file(&excl_path);
+
+        assert!(
+            excl_lockers
+                .iter()
+                .any(|l| l.pid == my_pid && !l.matched_handles.is_empty()),
+            "must detect exclusively locked file (FILE_SHARE_NONE), got {excl_lockers:?}"
+        );
+
+        // 2. Named pipe path normalization (`\\.\pipe\...` <-> `\Device\NamedPipe\...`)
+        //    and per-process handle enumeration showing clean Win32 pipe names without hanging.
+        let pipe_suffix = format!("rustmgr_pipe_lock_finder_test_{}", std::process::id());
+        let dos_pipe = format!(r"\\.\pipe\{pipe_suffix}");
+        let nt_pipe = format!(r"\Device\NamedPipe\{pipe_suffix}");
+        assert_eq!(
+            normalize_path_for_match(&dos_pipe),
+            normalize_path_for_match(&nt_pipe)
+        );
+        assert_eq!(
+            normalize_path_for_match(r"\??\UNC\FileServer\Share\Кириллица.txt"),
+            r"\\fileserver\share\кириллица.txt"
+        );
+
+        let wide_pipe = to_wide_null(&dos_pipe);
+        let server_raw = unsafe {
+            CreateNamedPipeW(
+                wide_pipe.as_ptr(),
+                PIPE_ACCESS_DUPLEX,
+                PIPE_TYPE_BYTE | PIPE_WAIT,
+                1,
+                256,
+                256,
+                0,
+                null(),
+            )
+        };
+        let server = OwnedHandle::new(server_raw).expect("CreateNamedPipeW");
+        let own_handles =
+            enumerate_process_handles(my_pid).expect("enumerate own handles with live pipe");
+        let pipe_scan_start = Instant::now();
+        let _ = find_file_lockers(Path::new(&dos_pipe)).expect("named-pipe lock scan must not err");
+        let pipe_elapsed = pipe_scan_start.elapsed();
+        drop(server);
+
+        assert!(
+            pipe_elapsed < Duration::from_secs(4),
+            "named-pipe lock scan exceeded budget ({pipe_elapsed:?})"
+        );
+        assert!(
+            own_handles.handles.iter().any(|h| {
+                h.object_type == "File"
+                    && h.name
+                        .as_deref()
+                        .is_some_and(|n| n.eq_ignore_ascii_case(&dos_pipe))
+            }),
+            "own process handles must expose live named pipe translated to '{dos_pipe}'"
+        );
     }
 }

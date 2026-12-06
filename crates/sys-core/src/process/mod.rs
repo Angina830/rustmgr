@@ -25,5 +25,5 @@ pub use types::{
 };
 pub use view::{
     ProcessGroup, ProcessSortColumn, ProcessTreeRow, SortDirection, build_flat_view,
-    build_grouped_view, build_tree_view,
+    build_grouped_view, build_tree_view, process_group_key,
 };
