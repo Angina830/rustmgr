@@ -736,7 +736,65 @@ mod tests {
     use windows_sys::Win32::Security::Authorization::{
         ConvertSecurityDescriptorToStringSecurityDescriptorW, GetSecurityInfo, SE_KERNEL_OBJECT,
     };
-    use windows_sys::Win32::Security::{DACL_SECURITY_INFORMATION, LABEL_SECURITY_INFORMATION};
+    use windows_sys::Win32::Security::{
+        ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, AclSizeInformation,
+        DACL_SECURITY_INFORMATION, GetAce, GetAclInformation, GetSecurityDescriptorDacl,
+        LABEL_SECURITY_INFORMATION,
+    };
+    use windows_sys::Win32::System::SystemServices::ACCESS_ALLOWED_ACE_TYPE;
+
+    /// Extracts canonical `S-1-...` SID strings from every `ACCESS_ALLOWED_ACE` in `dacl`.
+    fn dacl_allowed_sid_strings(dacl: *const ACL) -> Vec<String> {
+        if dacl.is_null() {
+            return Vec::new();
+        }
+        let mut size_info = ACL_SIZE_INFORMATION {
+            AceCount: 0,
+            AclBytesInUse: 0,
+            AclBytesFree: 0,
+        };
+        // SAFETY: `dacl` is a valid Win32 ACL owned by the caller's security descriptor.
+        let ok = unsafe {
+            GetAclInformation(
+                dacl,
+                (&mut size_info as *mut ACL_SIZE_INFORMATION).cast::<c_void>(),
+                size_of::<ACL_SIZE_INFORMATION>() as u32,
+                AclSizeInformation,
+            )
+        };
+        if ok == 0 {
+            return Vec::new();
+        }
+        let mut sids = Vec::with_capacity(size_info.AceCount as usize);
+        for idx in 0..size_info.AceCount {
+            let mut ace_ptr: *mut c_void = null_mut();
+            // SAFETY: `idx < size_info.AceCount` and `dacl` is a valid Win32 ACL.
+            if unsafe { GetAce(dacl, idx, &mut ace_ptr) } == 0 || ace_ptr.is_null() {
+                continue;
+            }
+            // SAFETY: Every Win32 ACE begins with an `ACE_HEADER`.
+            let header = unsafe { &*(ace_ptr.cast::<ACE_HEADER>()) };
+            if header.AceType != ACCESS_ALLOWED_ACE_TYPE as u8 {
+                continue;
+            }
+            // SAFETY: `AceType == ACCESS_ALLOWED_ACE_TYPE`, so `ace_ptr` points to an
+            // `ACCESS_ALLOWED_ACE` whose `SidStart` field begins the embedded binary `SID`.
+            let ace = ace_ptr.cast::<ACCESS_ALLOWED_ACE>();
+            let sid_ptr = unsafe { std::ptr::addr_of!((*ace).SidStart).cast::<c_void>() };
+            let mut wide_sid: *mut u16 = null_mut();
+            // SAFETY: `sid_ptr` points to a valid binary Win32 `SID` embedded in the ACE.
+            if unsafe { ConvertSidToStringSidW(sid_ptr.cast_mut(), &mut wide_sid) } != 0
+                && let Some(_guard) = OwnedLocalAlloc::new(wide_sid.cast::<c_void>())
+            {
+                // SAFETY: `wide_sid` is a NUL-terminated UTF-16 string allocated by Windows.
+                let s = unsafe { from_wide_ptr(wide_sid) };
+                if !s.is_empty() {
+                    sids.push(s);
+                }
+            }
+        }
+        sids
+    }
 
     #[test]
     fn primary_receives_forwarded_command_and_shuts_down_cleanly() {
@@ -1136,6 +1194,7 @@ mod tests {
         let pipe = create_pipe_instance(&pipe_name).expect("pipe with Medium-IL SD must create");
 
         for handle in [&mutex, &pipe] {
+            let mut dacl: *mut ACL = null_mut();
             let mut sd: *mut c_void = null_mut();
             // SAFETY: Queries DACL + Mandatory Label from our own live kernel object.
             let rc = unsafe {
@@ -1145,13 +1204,32 @@ mod tests {
                     DACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION,
                     null_mut(),
                     null_mut(),
-                    null_mut(),
+                    &mut dacl,
                     null_mut(),
                     &mut sd,
                 )
             };
             assert_eq!(rc, 0, "GetSecurityInfo must succeed on test object");
             let _sd_guard = OwnedLocalAlloc::new(sd).expect("kernel SD must be non-null");
+
+            // Inspect the binary DACL ACEs directly rather than substring-matching the SDDL text:
+            // `ConvertSecurityDescriptorToStringSecurityDescriptorW` abbreviates built-in account
+            // SIDs (such as Local Administrator `S-1-5-21-...-500` on GitHub Actions runners) to
+            // two-letter SDDL aliases like `LA`, while `ConvertSidToStringSidW` on the ACE SID
+            // always returns the exact canonical `S-1-...` SID string.
+            let allowed_sids = dacl_allowed_sid_strings(dacl);
+            assert!(
+                allowed_sids.iter().any(|s| s == &sid),
+                "kernel DACL should contain ACCESS_ALLOWED_ACE for current user SID {sid}, found {allowed_sids:?}"
+            );
+            assert!(
+                allowed_sids.iter().any(|s| s == "S-1-5-18"),
+                "kernel DACL should allow LocalSystem (S-1-5-18), found {allowed_sids:?}"
+            );
+            assert!(
+                allowed_sids.iter().any(|s| s == "S-1-5-32-544"),
+                "kernel DACL should allow Builtin Administrators (S-1-5-32-544), found {allowed_sids:?}"
+            );
 
             let mut wide_out: *mut u16 = null_mut();
             // SAFETY: Converts queried SD back to SDDL string.
@@ -1173,14 +1251,51 @@ mod tests {
             // SAFETY: `wide_out` is a valid NUL-terminated UTF-16 string.
             let kernel_sddl = unsafe { from_wide_ptr(wide_out) };
             assert!(
-                kernel_sddl.contains(&sid),
-                "kernel DACL should contain current user SID: {kernel_sddl}"
-            );
-            assert!(
                 kernel_sddl.contains("ML;;NW;;;ME"),
                 "kernel SACL should carry Medium Mandatory Label (NO_WRITE_UP): {kernel_sddl}"
             );
         }
+    }
+
+    #[test]
+    fn binary_dacl_sid_extraction_resolves_sddl_local_admin_alias() {
+        let wide_sddl = to_wide_null("D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;LA)");
+        let mut sd: *mut c_void = null_mut();
+        // SAFETY: Valid SDDL string using well-known aliases (`SY`, `BA`, `LA`).
+        assert_ne!(
+            unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    wide_sddl.as_ptr(),
+                    SDDL_REVISION_1,
+                    &mut sd,
+                    null_mut(),
+                )
+            },
+            0
+        );
+        let _sd_guard = OwnedLocalAlloc::new(sd).expect("SD must allocate");
+
+        let mut dacl_present = 0i32;
+        let mut dacl: *mut ACL = null_mut();
+        let mut dacl_defaulted = 0i32;
+        // SAFETY: Queries DACL pointer from our valid self-relative SD.
+        assert_ne!(
+            unsafe {
+                GetSecurityDescriptorDacl(sd, &mut dacl_present, &mut dacl, &mut dacl_defaulted)
+            },
+            0
+        );
+        assert_ne!(dacl_present, 0);
+
+        let allowed = dacl_allowed_sid_strings(dacl);
+        assert!(allowed.iter().any(|s| s == "S-1-5-18"));
+        assert!(allowed.iter().any(|s| s == "S-1-5-32-544"));
+        assert!(
+            allowed
+                .iter()
+                .any(|s| s.starts_with("S-1-5-21-") && s.ends_with("-500")),
+            "LA alias must expand to built-in local Administrator RID -500 SID, got {allowed:?}"
+        );
     }
 
     #[test]

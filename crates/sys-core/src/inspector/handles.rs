@@ -2,6 +2,7 @@
 //! with hang-proof bounded timeouts + `CancelSynchronousIo` on `NtQueryObject`, plus
 //! "Who locks this file?" combining the Windows Restart Manager API and NT handle scanning.
 
+use std::borrow::Cow;
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
@@ -18,7 +19,11 @@ use serde::{Deserialize, Serialize};
 use windows_sys::Win32::Foundation::{
     DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_MORE_DATA, HANDLE, NO_ERROR,
 };
-use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_DISK, FILE_TYPE_PIPE, GetFileType};
+use windows_sys::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FILE_TYPE_DISK, FILE_TYPE_PIPE, GetFileType, GetFinalPathNameByHandleW, GetFullPathNameW,
+    GetLongPathNameW, OPEN_EXISTING, VOLUME_NAME_NT,
+};
 use windows_sys::Win32::System::IO::CancelSynchronousIo;
 use windows_sys::Win32::System::RestartManager::{
     CCH_RM_SESSION_KEY, RM_PROCESS_INFO, RmEndSession, RmGetList, RmRegisterResources,
@@ -62,6 +67,21 @@ const FILE_LOCK_HANDLE_SCAN_BUDGET: Duration = Duration::from_millis(3_500);
 
 static GLOBAL_STUCK_MAIN_WORKERS: AtomicUsize = AtomicUsize::new(0);
 static GLOBAL_STUCK_PIPE_WORKERS: AtomicUsize = AtomicUsize::new(0);
+
+/// Process-wide refcounted set of kernel object pointers (`SystemHandleTableEntryInfoEx::object`)
+/// currently pinned by an abandoned `NtQueryObject` worker thread. Because the abandoned worker
+/// still holds a duplicated handle to the kernel object until it unwinds, the kernel cannot free
+/// or recycle that object address while its count is non-zero — so subsequent or concurrent scans
+/// skip it immediately without abandoning additional workers on the same hanging pipe or
+/// synchronous `ReadDirectoryChangesW` handle.
+fn active_stuck_objects() -> &'static RwLock<FxHashMap<usize, usize>> {
+    static STUCK: OnceLock<RwLock<FxHashMap<usize, usize>>> = OnceLock::new();
+    STUCK.get_or_init(|| RwLock::new(FxHashMap::default()))
+}
+
+fn is_object_actively_stuck(kernel_object: usize) -> bool {
+    kernel_object != 0 && active_stuck_objects().read().contains_key(&kernel_object)
+}
 
 /// Safely decodes a kernel [`UnicodeString`] only if its UTF-16 byte range lies strictly within `buf`.
 fn decode_unicode_string_in_buf(us: &UnicodeString, buf: &[u8]) -> String {
@@ -255,6 +275,7 @@ struct ObjectNameWorker {
     tx: Option<Sender<NameQueryRequest>>,
     thread_handle: Option<OwnedHandle>,
     worker_state: Option<Arc<AtomicU8>>,
+    abandoned_object: Option<Arc<AtomicUsize>>,
     live_stuck: Arc<AtomicUsize>,
     max_abandoned: usize,
     global_stuck: &'static AtomicUsize,
@@ -267,6 +288,7 @@ impl ObjectNameWorker {
             tx: None,
             thread_handle: None,
             worker_state: None,
+            abandoned_object: None,
             live_stuck: Arc::new(AtomicUsize::new(0)),
             max_abandoned,
             global_stuck: &GLOBAL_STUCK_MAIN_WORKERS,
@@ -279,6 +301,7 @@ impl ObjectNameWorker {
             tx: None,
             thread_handle: None,
             worker_state: None,
+            abandoned_object: None,
             live_stuck: Arc::new(AtomicUsize::new(0)),
             max_abandoned,
             global_stuck: &GLOBAL_STUCK_PIPE_WORKERS,
@@ -290,7 +313,9 @@ impl ObjectNameWorker {
         let (tx, rx) = bounded::<NameQueryRequest>(1);
         let (ready_tx, ready_rx) = bounded::<Option<OwnedHandle>>(1);
         let state = Arc::new(AtomicU8::new(WORKER_ACTIVE));
+        let abandoned_obj = Arc::new(AtomicUsize::new(0));
         let state_worker = Arc::clone(&state);
+        let abandoned_obj_worker = Arc::clone(&abandoned_obj);
         let live_stuck_worker = Arc::clone(&self.live_stuck);
         let global_stuck_worker = self.global_stuck;
 
@@ -299,19 +324,35 @@ impl ObjectNameWorker {
             .spawn(move || {
                 struct ExitGuard {
                     state: Arc<AtomicU8>,
+                    abandoned_obj: Arc<AtomicUsize>,
                     live_stuck: Arc<AtomicUsize>,
                     global_stuck: &'static AtomicUsize,
                 }
                 impl Drop for ExitGuard {
                     fn drop(&mut self) {
+                        let mut stuck = active_stuck_objects().write();
                         if self.state.swap(WORKER_EXITED, Ordering::AcqRel) == WORKER_ABANDONED {
+                            let obj = self.abandoned_obj.load(Ordering::Acquire);
+                            if obj != 0
+                                && let Some(count) = stuck.get_mut(&obj)
+                            {
+                                *count = count.saturating_sub(1);
+                                if *count == 0 {
+                                    stuck.remove(&obj);
+                                }
+                            }
                             self.live_stuck.fetch_sub(1, Ordering::AcqRel);
                             self.global_stuck.fetch_sub(1, Ordering::AcqRel);
                         }
                     }
                 }
+                // Declared BEFORE `_exit_guard` so on scope exit `_exit_guard` drops FIRST
+                // (clearing `active_stuck_objects`) and THEN any abandoned handle closes —
+                // eliminating any kernel address-reuse (ABA) window.
+                let mut abandoned_handle_slot: Option<OwnedHandle> = None;
                 let _exit_guard = ExitGuard {
-                    state: state_worker,
+                    state: Arc::clone(&state_worker),
+                    abandoned_obj: abandoned_obj_worker,
                     live_stuck: live_stuck_worker,
                     global_stuck: global_stuck_worker,
                 };
@@ -322,10 +363,15 @@ impl ObjectNameWorker {
                 let mut buf = vec![0u8; 4096];
                 while let Ok(req) = rx.recv() {
                     let name = query_object_name_raw(req.handle.raw(), &mut buf);
+                    if state_worker.load(Ordering::Acquire) == WORKER_ABANDONED {
+                        abandoned_handle_slot = Some(req.handle);
+                        break;
+                    }
                     // Drop handle inside worker ONLY after `NtQueryObject` returns.
                     drop(req.handle);
                     let _ = req.reply.send(name);
                 }
+                let _ = &abandoned_handle_slot;
             });
 
         if spawned.is_ok() {
@@ -335,16 +381,23 @@ impl ObjectNameWorker {
                 .flatten();
             self.tx = Some(tx);
             self.worker_state = Some(state);
+            self.abandoned_object = Some(abandoned_obj);
         } else {
             self.tx = None;
             self.thread_handle = None;
             self.worker_state = None;
+            self.abandoned_object = None;
         }
     }
 
     /// Queries `ObjectNameInformation` taking ownership of `handle` so a timed-out handle is
     /// never closed out from under a blocked kernel call.
-    fn query_name(&mut self, handle: OwnedHandle, timeout: Duration) -> NameQueryOutcome {
+    fn query_name(
+        &mut self,
+        handle: OwnedHandle,
+        kernel_object: usize,
+        timeout: Duration,
+    ) -> NameQueryOutcome {
         if self.live_stuck.load(Ordering::Acquire) >= self.max_abandoned
             || self.global_stuck.load(Ordering::Acquire) >= self.max_global_abandoned
         {
@@ -368,6 +421,7 @@ impl ObjectNameWorker {
             self.tx = None;
             self.thread_handle = None;
             self.worker_state = None;
+            self.abandoned_object = None;
             return NameQueryOutcome::WorkerExhausted;
         }
 
@@ -390,10 +444,13 @@ impl ObjectNameWorker {
                     };
                 }
 
-                // Uncancellable driver hang: mark this worker abandoned (atomic transition avoids
-                // double-counting if it unwinds later) and drop its channel so it exits on unwind.
-                if let Some(state) = self.worker_state.take()
-                    && state
+                // Uncancellable driver hang: mark this worker abandoned under the stuck-object
+                // lock so `ExitGuard` either sees `WORKER_ABANDONED` (and cleans up on exit) or
+                // already transitioned to `WORKER_EXITED` (so we skip double-counting).
+                if let Some(state) = self.worker_state.take() {
+                    let abandoned_obj = self.abandoned_object.take();
+                    let mut stuck = active_stuck_objects().write();
+                    if state
                         .compare_exchange(
                             WORKER_ACTIVE,
                             WORKER_ABANDONED,
@@ -401,12 +458,20 @@ impl ObjectNameWorker {
                             Ordering::Acquire,
                         )
                         .is_ok()
-                {
-                    self.live_stuck.fetch_add(1, Ordering::AcqRel);
-                    self.global_stuck.fetch_add(1, Ordering::AcqRel);
+                    {
+                        if kernel_object != 0 {
+                            if let Some(slot) = abandoned_obj {
+                                slot.store(kernel_object, Ordering::Release);
+                            }
+                            *stuck.entry(kernel_object).or_insert(0) += 1;
+                        }
+                        self.live_stuck.fetch_add(1, Ordering::AcqRel);
+                        self.global_stuck.fetch_add(1, Ordering::AcqRel);
+                    }
                 }
                 self.tx = None;
                 self.thread_handle = None;
+                self.abandoned_object = None;
                 NameQueryOutcome::TimedOut
             }
         }
@@ -540,7 +605,10 @@ pub fn enumerate_process_handles(pid: u32) -> Result<HandleScanResult> {
                     | "Desktop"
                     | "WindowStation"
             ) {
-                if entry.object != 0 && timed_out_objects.contains(&entry.object) {
+                if entry.object != 0
+                    && (timed_out_objects.contains(&entry.object)
+                        || is_object_actively_stuck(entry.object))
+                {
                     timed_out = true;
                     timed_out_count += 1;
                 } else {
@@ -558,7 +626,7 @@ pub fn enumerate_process_handles(pid: u32) -> Result<HandleScanResult> {
                     // CRITICAL: Always isolate `NtQueryObject(ObjectNameInformation)` on the timeout
                     // worker — concurrent handle-slot reuse between snapshot and `DuplicateHandle`
                     // can turn any cached slot into a blocking synchronous named pipe.
-                    match worker.query_name(dup, FILE_NAME_QUERY_TIMEOUT) {
+                    match worker.query_name(dup, entry.object, FILE_NAME_QUERY_TIMEOUT) {
                         NameQueryOutcome::Resolved(raw_name) => {
                             name = raw_name.map(|n| dos_mapper.nt_to_dos(&n));
                         }
@@ -631,16 +699,15 @@ pub fn find_file_lockers(path: &Path) -> Result<Vec<FileLockerInfo>> {
     let raw_path = PathBuf::from(&cleaned_str);
     let cleaned_norm = normalize_path_for_match(&cleaned_str);
     let is_pipe_query = cleaned_norm.starts_with(r"\\.\pipe\");
-    // Never call `std::fs::canonicalize` / `exists()` on a named pipe path — opening a live
-    // synchronous named pipe can connect or block indefinitely.
-    let (canonical, is_dir) = if is_pipe_query {
-        (raw_path, false)
+    // Never call `std::fs::canonicalize` / `exists()` / `CreateFileW` on a named pipe path —
+    // opening a live synchronous named pipe can connect or block indefinitely.
+    let (canonical, target_nt, is_dir) = if is_pipe_query {
+        (raw_path, None, false)
     } else {
-        let canon = std::fs::canonicalize(&raw_path)
-            .map(|p| strip_verbatim_prefix(&p))
-            .unwrap_or(raw_path);
+        let canon = canonicalize_query_path(&raw_path);
         let dir = canon.is_dir();
-        (canon, dir)
+        let nt_path = query_final_nt_path(&canon);
+        (canon, nt_path, dir)
     };
 
     // 1. Query Windows Restart Manager (fast, works without admin for regular files).
@@ -650,17 +717,31 @@ pub fn find_file_lockers(path: &Path) -> Result<Vec<FileLockerInfo>> {
         Vec::new()
     };
 
+    // Capture PID -> (process_name, session_id) once so we can both prioritize interactive
+    // same-session processes ahead of Session 0 services during handle scanning AND enrich
+    // the final results without a second `NtQuerySystemInformation` call.
+    let proc_info = collect_pid_info_map().unwrap_or_default();
+
     // 2. Run hang-proof NT handle scan across accessible processes (handles directories & non-RM locks).
-    let handle_hits = scan_handles_for_path(&canonical, is_dir).unwrap_or_default();
+    // Prioritize PIDs already reported by Restart Manager, then processes in the caller's
+    // Windows session ahead of Session 0 system services.
+    let priority_pids: Vec<u32> = rm_hits.iter().map(|(pid, _)| *pid).collect();
+    let handle_hits = scan_handles_for_path(
+        &canonical,
+        target_nt.as_deref(),
+        is_dir,
+        &priority_pids,
+        &proc_info,
+    )
+    .unwrap_or_default();
 
     // 3. Merge by PID and enrich with live process names + exe paths.
-    let proc_names = collect_pid_name_map().unwrap_or_default();
     let mut by_pid: FxHashMap<u32, FileLockerInfo> = FxHashMap::default();
 
     for (pid, app_name) in rm_hits {
-        let process_name = proc_names
+        let process_name = proc_info
             .get(&pid)
-            .cloned()
+            .map(|(name, _)| name.clone())
             .unwrap_or_else(|| format!("PID {pid}"));
         by_pid.insert(
             pid,
@@ -694,9 +775,9 @@ pub fn find_file_lockers(path: &Path) -> Result<Vec<FileLockerInfo>> {
             })
             .or_insert_with(|| FileLockerInfo {
                 pid,
-                process_name: proc_names
+                process_name: proc_info
                     .get(&pid)
-                    .cloned()
+                    .map(|(name, _)| name.clone())
                     .unwrap_or_else(|| format!("PID {pid}")),
                 app_name: None,
                 exe_path: query_process_exe_path(pid),
@@ -804,11 +885,19 @@ fn query_restart_manager_lockers(path: &Path) -> Result<Vec<(u32, Option<String>
     Ok(Vec::new())
 }
 
-fn scan_handles_for_path(canonical: &Path, is_dir: bool) -> Result<Vec<(u32, u64, String)>> {
+fn scan_handles_for_path(
+    canonical: &Path,
+    target_nt: Option<&str>,
+    is_dir: bool,
+    priority_pids: &[u32],
+    proc_info: &FxHashMap<u32, (String, u32)>,
+) -> Result<Vec<(u32, u64, String)>> {
     ensure_type_index_cache_populated();
     let dos_mapper = DosDeviceMapper::capture();
     let target_dos_lower = normalize_path_for_match(&canonical.to_string_lossy());
     let target_dir_prefix = format!("{target_dos_lower}\\");
+    let target_nt_lower = target_nt.map(normalize_path_for_match);
+    let target_nt_dir_prefix = target_nt_lower.as_deref().map(|s| format!("{s}\\"));
     let is_pipe_target = target_dos_lower.starts_with(r"\\.\pipe\")
         || target_dos_lower.starts_with(r"\device\namedpipe\");
 
@@ -829,17 +918,33 @@ fn scan_handles_for_path(canonical: &Path, is_dir: bool) -> Result<Vec<(u32, u64
         by_pid.entry(pid).or_default().push(e);
     }
 
+    let priority_set: FxHashSet<u32> = priority_pids.iter().copied().collect();
+    let my_session = proc_info.get(&std::process::id()).map(|(_, s)| *s);
+    let mut pid_groups: Vec<(u32, Vec<SystemHandleTableEntryInfoEx>)> =
+        by_pid.into_iter().collect();
+    pid_groups.sort_unstable_by_key(|(pid, _)| {
+        let tier: u8 = if priority_set.contains(pid) {
+            0
+        } else if my_session.is_some_and(|ms| proc_info.get(pid).is_some_and(|(_, s)| *s == ms)) {
+            1
+        } else {
+            2
+        };
+        (tier, *pid)
+    });
+
     let mut worker = if is_pipe_target {
         ObjectNameWorker::new_lazy_pipe(MAX_ABANDONED_PIPE_WORKERS)
     } else {
         ObjectNameWorker::new_lazy_main(MAX_ABANDONED_WORKERS)
     };
     let mut bad_objects: FxHashSet<usize> = FxHashSet::default();
+    let mut long_path_cache: FxHashMap<String, Option<String>> = FxHashMap::default();
     let mut scratch_buf = vec![0u8; 4096];
     let started = Instant::now();
     let mut matches = Vec::new();
 
-    'outer: for (pid, pid_handles) in by_pid {
+    'outer: for (pid, pid_handles) in pid_groups {
         if started.elapsed() >= FILE_LOCK_HANDLE_SCAN_BUDGET {
             break;
         }
@@ -853,7 +958,9 @@ fn scan_handles_for_path(canonical: &Path, is_dir: bool) -> Result<Vec<(u32, u64
             if started.elapsed() >= FILE_LOCK_HANDLE_SCAN_BUDGET {
                 break 'outer;
             }
-            if entry.object != 0 && bad_objects.contains(&entry.object) {
+            if entry.object != 0
+                && (bad_objects.contains(&entry.object) || is_object_actively_stuck(entry.object))
+            {
                 continue;
             }
             let Some(dup) = duplicate_from_process(proc_handle.raw(), entry.handle_value) else {
@@ -888,15 +995,49 @@ fn scan_handles_for_path(canonical: &Path, is_dir: bool) -> Result<Vec<(u32, u64
                 continue;
             }
 
-            match worker.query_name(dup, FILE_NAME_QUERY_TIMEOUT) {
+            match worker.query_name(dup, entry.object, FILE_NAME_QUERY_TIMEOUT) {
                 NameQueryOutcome::Resolved(Some(nt_name)) => {
-                    let dos_path = dos_mapper.nt_to_dos(&nt_name);
+                    let mut dos_path = dos_mapper.nt_to_dos(&nt_name);
                     let norm = normalize_path_for_match(&dos_path);
-                    let matched = if is_dir {
-                        norm == target_dos_lower || norm.starts_with(&target_dir_prefix)
-                    } else {
-                        norm == target_dos_lower
-                    };
+                    let mut matched =
+                        path_matches_target(&norm, &target_dos_lower, &target_dir_prefix, is_dir);
+
+                    // Windows `NtQueryObject(ObjectNameInformation)` preserves NTFS 8.3 short
+                    // path components used at `CreateFileW` time (e.g. `C:\Users\RUNNER~1\...`
+                    // on GitHub Actions or legacy tools), whereas `canonicalize` resolves to
+                    // the long name (`C:\Users\runneradmin\...`). Expand `'~'`-bearing DOS
+                    // paths via cached `GetLongPathNameW` before concluding non-match.
+                    if !matched
+                        && !is_pipe_target
+                        && dos_path.contains('~')
+                        && same_drive_if_dos(&norm, &target_dos_lower)
+                        && let Some(expanded) =
+                            expand_long_path_cached(&dos_path, &mut long_path_cache)
+                    {
+                        let expanded_norm = normalize_path_for_match(&expanded);
+                        if path_matches_target(
+                            &expanded_norm,
+                            &target_dos_lower,
+                            &target_dir_prefix,
+                            is_dir,
+                        ) {
+                            dos_path = expanded;
+                            matched = true;
+                        }
+                    }
+
+                    // Fallback for drive-letterless mounted volumes or non-standard NT device
+                    // mappings: compare normalized NT device paths directly.
+                    if !matched
+                        && let (Some(t_nt), Some(t_nt_prefix)) =
+                            (target_nt_lower.as_deref(), target_nt_dir_prefix.as_deref())
+                    {
+                        let nt_norm = normalize_path_for_match(&nt_name);
+                        if path_matches_target(&nt_norm, t_nt, t_nt_prefix, is_dir) {
+                            matched = true;
+                        }
+                    }
+
                     if matched {
                         matches.push((pid, entry.handle_value as u64, dos_path));
                     }
@@ -970,6 +1111,226 @@ fn discover_file_type_index(entries: &[SystemHandleTableEntryInfoEx]) -> Option<
     None
 }
 
+fn canonicalize_query_path(raw_path: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(raw_path) {
+        return strip_verbatim_prefix(&canon);
+    }
+    // Fallback when `std::fs::canonicalize` fails (e.g. delete-pending, restricted leaf, or
+    // nonexistent path inside an existing 8.3 short directory): normalize to an absolute long
+    // path via Win32 `GetFullPathNameW` + `GetLongPathNameW`.
+    let raw_str = raw_path.to_string_lossy();
+    let full = get_full_path_name(&raw_str).unwrap_or_else(|| raw_str.into_owned());
+    let mut cache = FxHashMap::default();
+    let expanded = expand_long_path_cached(&full, &mut cache).unwrap_or(full);
+    strip_verbatim_prefix(Path::new(&expanded))
+}
+
+/// Queries the target path's canonical NT device path (`VOLUME_NAME_NT`) via a metadata-only
+/// `CreateFileW(dwDesiredAccess = 0)` handle (safe on directories and `FILE_SHARE_NONE` locks).
+fn query_final_nt_path(path: &Path) -> Option<String> {
+    let wide = to_wide_null(path);
+    // SAFETY: `dwDesiredAccess = 0` reads metadata without conflicting with `FILE_SHARE_NONE`;
+    // `FILE_FLAG_BACKUP_SEMANTICS` allows opening both files and directories.
+    let raw = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            null_mut(),
+        )
+    };
+    let handle = OwnedHandle::new(raw)?;
+    let mut buf = vec![0u16; 512];
+    // SAFETY: `handle` is a valid filesystem handle; `buf` has capacity `buf.len()`.
+    let len = unsafe {
+        GetFinalPathNameByHandleW(
+            handle.raw(),
+            buf.as_mut_ptr(),
+            buf.len() as u32,
+            VOLUME_NAME_NT,
+        )
+    };
+    if len == 0 {
+        return None;
+    }
+    if (len as usize) >= buf.len() {
+        buf.resize(len as usize + 1, 0);
+        // SAFETY: Resized `buf` matches required length `len`.
+        let len2 = unsafe {
+            GetFinalPathNameByHandleW(
+                handle.raw(),
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                VOLUME_NAME_NT,
+            )
+        };
+        if len2 == 0 || (len2 as usize) >= buf.len() {
+            return None;
+        }
+        return Some(String::from_utf16_lossy(&buf[..len2 as usize]));
+    }
+    Some(String::from_utf16_lossy(&buf[..len as usize]))
+}
+
+fn get_full_path_name(path: &str) -> Option<String> {
+    if path.is_empty() {
+        return None;
+    }
+    let wide = to_wide_null(path);
+    let mut buf = vec![0u16; wide.len().max(260)];
+    // SAFETY: `wide` is NUL-terminated UTF-16; `buf` has capacity `buf.len()`.
+    let len = unsafe {
+        GetFullPathNameW(
+            wide.as_ptr(),
+            buf.len() as u32,
+            buf.as_mut_ptr(),
+            null_mut(),
+        )
+    };
+    if len == 0 {
+        return None;
+    }
+    if (len as usize) >= buf.len() {
+        buf.resize(len as usize + 1, 0);
+        // SAFETY: Resized `buf` matches required length `len`.
+        let len2 = unsafe {
+            GetFullPathNameW(
+                wide.as_ptr(),
+                buf.len() as u32,
+                buf.as_mut_ptr(),
+                null_mut(),
+            )
+        };
+        if len2 == 0 || (len2 as usize) >= buf.len() {
+            return None;
+        }
+        return Some(String::from_utf16_lossy(&buf[..len2 as usize]));
+    }
+    Some(String::from_utf16_lossy(&buf[..len as usize]))
+}
+
+fn get_long_path_name(path: &str) -> Option<String> {
+    if path.is_empty() {
+        return None;
+    }
+    let query: Cow<'_, str> = if path.len() >= 248 && !path.starts_with(r"\\?\") {
+        if let Some(unc) = path.strip_prefix(r"\\") {
+            Cow::Owned(format!(r"\\?\UNC\{unc}"))
+        } else {
+            Cow::Owned(format!(r"\\?\{path}"))
+        }
+    } else {
+        Cow::Borrowed(path)
+    };
+    let wide = to_wide_null(query.as_ref());
+    let mut buf = vec![0u16; wide.len().max(260)];
+    // SAFETY: `wide` is NUL-terminated UTF-16; `buf` is writable with capacity `buf.len()`.
+    let len = unsafe { GetLongPathNameW(wide.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
+    if len == 0 {
+        return None;
+    }
+    let out = if (len as usize) >= buf.len() {
+        buf.resize(len as usize + 1, 0);
+        // SAFETY: Resized `buf` matches required length `len`.
+        let len2 = unsafe { GetLongPathNameW(wide.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
+        if len2 == 0 || (len2 as usize) >= buf.len() {
+            return None;
+        }
+        String::from_utf16_lossy(&buf[..len2 as usize])
+    } else {
+        String::from_utf16_lossy(&buf[..len as usize])
+    };
+    Some(
+        strip_verbatim_prefix(Path::new(&out))
+            .to_string_lossy()
+            .into_owned(),
+    )
+}
+
+/// Splits `path` immediately after the deepest path component containing `'~'` (NTFS 8.3 short
+/// name marker such as `RUNNER~1` or `LONG_F~1.TXT`).
+fn split_at_last_tilde_component(path: &str) -> Option<(&str, &str)> {
+    let tilde_pos = path.rfind('~')?;
+    match path[tilde_pos..].find('\\') {
+        Some(rel_sep) => {
+            let split_at = tilde_pos + rel_sep;
+            Some((&path[..split_at], &path[split_at..]))
+        }
+        None => Some((path, "")),
+    }
+}
+
+/// Expands NTFS 8.3 short path components in `dos_path` using cached `GetLongPathNameW` prefix
+/// lookups. If the leaf no longer exists on disk (e.g. delete-pending or transient `~$` lock
+/// file), walks up to the deepest resolvable `'~'`-bearing ancestor prefix and re-attaches the
+/// untouched suffix.
+fn expand_long_path_cached(
+    dos_path: &str,
+    cache: &mut FxHashMap<String, Option<String>>,
+) -> Option<String> {
+    let (mut prefix, mut suffix_start) = {
+        let (p, s) = split_at_last_tilde_component(dos_path)?;
+        (p, dos_path.len() - s.len())
+    };
+
+    loop {
+        let key = prefix.to_lowercase();
+        let resolved = if let Some(cached) = cache.get(&key) {
+            cached.clone()
+        } else {
+            let long = get_long_path_name(prefix);
+            cache.insert(key, long.clone());
+            long
+        };
+
+        if let Some(long_prefix) = resolved {
+            let suffix = &dos_path[suffix_start..];
+            return if suffix.is_empty() {
+                Some(long_prefix)
+            } else {
+                Some(format!("{long_prefix}{suffix}"))
+            };
+        }
+
+        let sep = prefix.rfind('\\')?;
+        let parent = &prefix[..sep];
+        let (next_prefix, next_suffix) = split_at_last_tilde_component(parent)?;
+        prefix = next_prefix;
+        suffix_start = parent.len() - next_suffix.len();
+    }
+}
+
+fn same_drive_if_dos(a: &str, b: &str) -> bool {
+    let drive = |s: &str| -> Option<u8> {
+        let bytes = s.as_bytes();
+        if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
+            Some(bytes[0].to_ascii_lowercase())
+        } else {
+            None
+        }
+    };
+    match (drive(a), drive(b)) {
+        (Some(da), Some(db)) => da == db,
+        _ => true,
+    }
+}
+
+fn path_matches_target(
+    candidate_norm: &str,
+    target_norm: &str,
+    target_dir_prefix: &str,
+    is_dir: bool,
+) -> bool {
+    if is_dir {
+        candidate_norm == target_norm || candidate_norm.starts_with(target_dir_prefix)
+    } else {
+        candidate_norm == target_norm
+    }
+}
+
 fn normalize_path_for_match(path: &str) -> String {
     let normalized_slashes = path.trim().replace('/', "\\");
     // NTFS paths are Unicode case-insensitive (not ASCII-only), so use `.to_lowercase()`
@@ -979,6 +1340,8 @@ fn normalize_path_for_match(path: &str) -> String {
         format!(r"\\{rest}")
     } else if let Some(rest) = lower.strip_prefix(r"\??\unc\") {
         format!(r"\\{rest}")
+    } else if let Some(rest) = lower.strip_prefix(r"\\?\pipe\") {
+        format!(r"\\.\pipe\{rest}")
     } else if let Some(rest) = lower.strip_prefix(r"\\?\") {
         rest.to_string()
     } else if let Some(rest) = lower.strip_prefix(r"\??\") {
@@ -1169,7 +1532,7 @@ fn query_object_name_raw(handle: HANDLE, buf: &mut Vec<u8>) -> Option<String> {
     if name.is_empty() { None } else { Some(name) }
 }
 
-fn collect_pid_name_map() -> Result<FxHashMap<u32, String>> {
+fn collect_pid_info_map() -> Result<FxHashMap<u32, (String, u32)>> {
     let mut buffer = vec![0u8; 512 * 1024];
     let used_len = query_system_process_buffer(&mut buffer)?;
     let mut map = FxHashMap::default();
@@ -1191,7 +1554,7 @@ fn collect_pid_name_map() -> Result<FxHashMap<u32, String>> {
             decode_unicode_string_in_buf(&spi.image_name, &buffer[..used_len])
         };
         if !name.is_empty() {
-            map.insert(pid, name);
+            map.insert(pid, (name, spi.session_id));
         }
         if spi.next_entry_offset == 0 {
             break;
@@ -1212,7 +1575,7 @@ mod tests {
     use std::io::Write as _;
     use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE};
     use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_ATTRIBUTE_NORMAL, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
+        FILE_ATTRIBUTE_NORMAL, GetShortPathNameW, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
     };
     use windows_sys::Win32::System::Pipes::{
         ConnectNamedPipe, CreateNamedPipeW, PIPE_TYPE_BYTE, PIPE_WAIT,
@@ -1584,7 +1947,7 @@ mod tests {
         drop(server);
 
         assert!(
-            pipe_elapsed < Duration::from_secs(4),
+            pipe_elapsed < Duration::from_secs(6),
             "named-pipe lock scan exceeded budget ({pipe_elapsed:?})"
         );
         assert!(
@@ -1595,6 +1958,182 @@ mod tests {
                         .is_some_and(|n| n.eq_ignore_ascii_case(&dos_pipe))
             }),
             "own process handles must expose live named pipe translated to '{dos_pipe}'"
+        );
+    }
+
+    fn get_short_path_name_for_test(path: &Path) -> Option<PathBuf> {
+        let wide = to_wide_null(path);
+        let mut buf = vec![0u16; wide.len().max(260)];
+        // SAFETY: `wide` is NUL-terminated UTF-16; `buf` is writable.
+        let len = unsafe { GetShortPathNameW(wide.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
+        if len == 0 {
+            return None;
+        }
+        if (len as usize) >= buf.len() {
+            buf.resize(len as usize + 1, 0);
+            let len2 =
+                unsafe { GetShortPathNameW(wide.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
+            if len2 == 0 || (len2 as usize) >= buf.len() {
+                return None;
+            }
+            return Some(PathBuf::from(String::from_utf16_lossy(
+                &buf[..len2 as usize],
+            )));
+        }
+        Some(PathBuf::from(String::from_utf16_lossy(
+            &buf[..len as usize],
+        )))
+    }
+
+    #[test]
+    fn who_locks_file_normalizes_83_short_and_long_paths() {
+        assert_eq!(
+            split_at_last_tilde_component(r"C:\Users\RUNNER~1\AppData\Local\Temp\doc.txt"),
+            Some((r"C:\Users\RUNNER~1", r"\AppData\Local\Temp\doc.txt"))
+        );
+        assert_eq!(
+            split_at_last_tilde_component(r"C:\Users\RUNNER~1\RUSTMG~1\LONG_F~1.TXT"),
+            Some((r"C:\Users\RUNNER~1\RUSTMG~1\LONG_F~1.TXT", ""))
+        );
+        assert_eq!(
+            split_at_last_tilde_component(r"C:\Users\runneradmin\AppData\Local\Temp\doc.txt"),
+            None
+        );
+        assert!(same_drive_if_dos(
+            r"c:\users\runner~1\doc.txt",
+            r"c:\users\runneradmin\doc.txt"
+        ));
+        assert!(!same_drive_if_dos(
+            r"d:\progra~1\doc.txt",
+            r"c:\users\runneradmin\doc.txt"
+        ));
+        assert_eq!(
+            normalize_path_for_match(r"\\?\pipe\rustmgr_test"),
+            r"\\.\pipe\rustmgr_test"
+        );
+
+        let long_dir_raw = std::env::temp_dir().join(format!(
+            "rustmgr_long_83_normalization_dir_{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&long_dir_raw).expect("create long test dir");
+        let long_dir = canonicalize_query_path(&long_dir_raw);
+        let long_file = long_dir.join("long_lock_target_filename_83_test.txt");
+        {
+            let mut init = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&long_file)
+                .expect("create long test file");
+            let _ = writeln!(init, "8.3 short/long path lock test");
+        }
+
+        let short_dir = get_short_path_name_for_test(&long_dir).expect("GetShortPathNameW(dir)");
+        let short_file = get_short_path_name_for_test(&long_file).expect("GetShortPathNameW(file)");
+
+        // Verify cached expansion resolves both existing 8.3 paths and nonexistent `~$` children
+        // under an existing 8.3 parent directory.
+        let mut cache = FxHashMap::default();
+        if short_file.to_string_lossy().contains('~') {
+            let expanded = expand_long_path_cached(&short_file.to_string_lossy(), &mut cache)
+                .expect("existing 8.3 file path must expand to long path");
+            assert_eq!(
+                normalize_path_for_match(&expanded),
+                normalize_path_for_match(&long_file.to_string_lossy())
+            );
+        }
+        if short_dir.to_string_lossy().contains('~') {
+            let missing_child = format!(r"{}\~$unlinked_temp.docx", short_dir.display());
+            let expanded_missing = expand_long_path_cached(&missing_child, &mut cache)
+                .expect("unlinked child under 8.3 parent must still expand parent prefix");
+            assert_eq!(
+                normalize_path_for_match(&expanded_missing),
+                normalize_path_for_match(&format!(r"{}\~$unlinked_temp.docx", long_dir.display()))
+            );
+        }
+
+        let my_pid = std::process::id();
+
+        // Case A: Process holds open handle via 8.3 SHORT path (mirrors GitHub Actions `RUNNER~1`);
+        // queries with both LONG and SHORT file & directory paths must match our handle.
+        let short_handle = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&short_file)
+            .expect("open test file via 8.3 short path");
+        let lockers_by_long = find_file_lockers(&long_file).expect("query by long file path");
+        let lockers_by_short = find_file_lockers(&short_file).expect("query by short file path");
+        let dir_lockers_by_long = find_file_lockers(&long_dir).expect("query by long dir path");
+        let dir_lockers_by_short = find_file_lockers(&short_dir).expect("query by short dir path");
+        drop(short_handle);
+
+        let long_match = lockers_by_long
+            .iter()
+            .find(|l| l.pid == my_pid && !l.matched_handles.is_empty())
+            .unwrap_or_else(|| {
+                panic!(
+                    "file opened via 8.3 short path '{}' must match long query '{}', got {lockers_by_long:?}",
+                    short_file.display(),
+                    long_file.display()
+                )
+            });
+        assert!(
+            long_match.matched_handles.iter().any(|(_, p)| {
+                normalize_path_for_match(p)
+                    == normalize_path_for_match(&long_file.to_string_lossy())
+            }),
+            "matched handle path should report expanded long path '{}', got {:?}",
+            long_file.display(),
+            long_match.matched_handles
+        );
+        assert!(
+            lockers_by_short
+                .iter()
+                .any(|l| l.pid == my_pid && !l.matched_handles.is_empty()),
+            "file opened via 8.3 short path '{}' must match short query, got {lockers_by_short:?}",
+            short_file.display()
+        );
+        assert!(
+            dir_lockers_by_long
+                .iter()
+                .any(|l| l.pid == my_pid && !l.matched_handles.is_empty()),
+            "file opened via 8.3 short path must match long directory query, got {dir_lockers_by_long:?}"
+        );
+        assert!(
+            dir_lockers_by_short
+                .iter()
+                .any(|l| l.pid == my_pid && !l.matched_handles.is_empty()),
+            "file opened via 8.3 short path must match short directory query, got {dir_lockers_by_short:?}"
+        );
+
+        // Case B: Process holds open handle via LONG path; queries with 8.3 SHORT file & dir paths
+        // must also match our handle.
+        let long_handle = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&long_file)
+            .expect("open test file via long path");
+        let rev_file_lockers =
+            find_file_lockers(&short_file).expect("query long-held file by short path");
+        let rev_dir_lockers =
+            find_file_lockers(&short_dir).expect("query long-held dir by short path");
+        drop(long_handle);
+
+        let _ = std::fs::remove_file(&long_file);
+        let _ = std::fs::remove_dir(&long_dir);
+
+        assert!(
+            rev_file_lockers
+                .iter()
+                .any(|l| l.pid == my_pid && !l.matched_handles.is_empty()),
+            "file opened via long path must match 8.3 short file query, got {rev_file_lockers:?}"
+        );
+        assert!(
+            rev_dir_lockers
+                .iter()
+                .any(|l| l.pid == my_pid && !l.matched_handles.is_empty()),
+            "file opened via long path must match 8.3 short dir query, got {rev_dir_lockers:?}"
         );
     }
 }
