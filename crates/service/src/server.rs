@@ -885,6 +885,7 @@ pub(crate) mod tests {
     use super::*;
     use std::path::PathBuf;
     use sys_core::service_ipc::{ServiceClient, ServiceResponse};
+    use windows_sys::Win32::Foundation::ERROR_PIPE_BUSY;
 
     /// In-memory mock registry backend for deterministic watchdog unit tests (never touches HKLM).
     pub(crate) struct MockIfeoBackend {
@@ -1210,10 +1211,20 @@ pub(crate) mod tests {
             ClientPolicy::for_test_exe(self_exe),
             make_wd(),
         );
+        // A duplicate `CreateNamedPipeW` on an existing name must always fail. The exact code
+        // depends on `nMaxInstances` and the caller's token: when the instance limit (1) is
+        // already reached Windows reports `ERROR_PIPE_BUSY` (231), which is what an elevated
+        // Administrator (e.g. the `windows-latest` CI runner) observes, while
+        // `FILE_FLAG_FIRST_PIPE_INSTANCE` collisions / DACL denials surface as
+        // `ERROR_ACCESS_DENIED` (5) for a standard user.
         match second {
             Err(err) => assert!(
-                err.is_access_denied(),
-                "expected AccessDenied on duplicate pipe instance, got {err:?}"
+                err.is_access_denied()
+                    || matches!(
+                        err,
+                        SysError::Win32 { code, .. } if code == ERROR_PIPE_BUSY
+                    ),
+                "expected AccessDenied or ERROR_PIPE_BUSY on duplicate pipe instance, got {err:?}"
             ),
             Ok(_) => {
                 panic!("duplicate pipe instance MUST fail due to FILE_FLAG_FIRST_PIPE_INSTANCE")
