@@ -20,7 +20,7 @@ use sys_core::process::{ProcessInfo, SortDirection, is_windows_explorer};
 use sys_core::services::{ServiceInfo, ServiceState};
 use sys_core::startup::StartupEntry;
 
-use crate::app::{AppHistorySort, DetailsSort, RustMgrApp, ServiceFilter};
+use crate::app::{AppHistorySort, DetailsSort, RustMgrApp, ScrollTarget, ServiceFilter};
 use crate::assets::{AppIcon, TabularStyled as _, tabular_font_features};
 use crate::components::ellipsis::ellipsis_text;
 use crate::format::{
@@ -193,6 +193,9 @@ pub fn render_app_history_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -
                 .min_h_0()
                 .w_full()
                 .overflow_hidden()
+                .on_scroll_wheel(cx.listener(|this, ev, window, cx| {
+                    this.handle_smooth_wheel(ScrollTarget::AppHistory, ev, window, cx);
+                }))
                 .child(
                     uniform_list(
                         "app-history-list",
@@ -449,6 +452,9 @@ pub fn render_startup_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> im
                 .min_h_0()
                 .w_full()
                 .overflow_hidden()
+                .on_scroll_wheel(cx.listener(|this, ev, window, cx| {
+                    this.handle_smooth_wheel(ScrollTarget::Startup, ev, window, cx);
+                }))
                 .child(
                     uniform_list(
                         "startup-list",
@@ -753,6 +759,9 @@ pub fn render_users_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> impl
                 .min_h_0()
                 .w_full()
                 .overflow_hidden()
+                .on_scroll_wheel(cx.listener(|this, ev, window, cx| {
+                    this.handle_smooth_wheel(ScrollTarget::Users, ev, window, cx);
+                }))
                 .child(
                     uniform_list(
                         "users-list",
@@ -882,13 +891,7 @@ pub fn render_users_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> impl
                                             .get(&pid)
                                             .copied()
                                             .unwrap_or(0.0);
-                                        let icon_img = proc
-                                            .metadata
-                                            .as_deref()
-                                            .and_then(|m| m.icon.as_ref())
-                                            .and_then(|ic| {
-                                                this.icon_cache.get_or_insert(ic, window)
-                                            });
+                                        let icon_img = this.resolve_process_icon(&proc, window);
                                         let cur_prio = this
                                             .selected_priority
                                             .filter(|(p, _)| *p == pid)
@@ -1247,6 +1250,9 @@ pub fn render_details_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> im
                 .min_h_0()
                 .w_full()
                 .overflow_hidden()
+                .on_scroll_wheel(cx.listener(|this, ev, window, cx| {
+                    this.handle_smooth_wheel(ScrollTarget::Details, ev, window, cx);
+                }))
                 .child(
                     uniform_list(
                         "details-list",
@@ -1265,11 +1271,7 @@ pub fn render_details_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> im
                                     let pkey = proc.key();
                                     let pid = proc.pid;
                                     let is_sel = this.selected_process == Some(pkey);
-                                    let icon_img = proc
-                                        .metadata
-                                        .as_deref()
-                                        .and_then(|m| m.icon.as_ref())
-                                        .and_then(|ic| this.icon_cache.get_or_insert(ic, window));
+                                    let icon_img = this.resolve_process_icon(&proc, window);
                                     let desc = proc
                                         .metadata
                                         .as_deref()
@@ -1589,6 +1591,9 @@ pub fn render_services_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> i
                 .min_h_0()
                 .w_full()
                 .overflow_hidden()
+                .on_scroll_wheel(cx.listener(|this, ev, window, cx| {
+                    this.handle_smooth_wheel(ScrollTarget::Services, ev, window, cx);
+                }))
                 .child(
                     uniform_list(
                         "services-list",
@@ -1815,12 +1820,15 @@ fn render_tab_header(
         .child(
             h_flex()
                 .w_full()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
-                .gap_3()
+                .gap_x_3()
+                .gap_y_2()
                 .child(
                     v_flex()
-                        .min_w_0()
+                        .flex_1()
+                        .min_w(px(180.0))
                         .gap(px(1.0))
                         .child(
                             h_flex()
@@ -1857,11 +1865,12 @@ fn render_tab_header(
                 )
                 .child(
                     h_flex()
+                        .flex_wrap()
                         .items_center()
                         .gap_2()
-                        .flex_shrink_0()
+                        .max_w_full()
                         .child(
-                            div().w(px(210.0)).child(
+                            div().w(px(196.0)).child(
                                 Input::new(&app.extra_search_input)
                                     .small()
                                     .cleanable(true)

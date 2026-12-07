@@ -12,6 +12,8 @@ mod process_model;
 mod theme;
 mod views;
 
+use std::ffi::c_void;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -24,7 +26,7 @@ use sys_core::failover::{
     FailoverConfig, default_crash_log_dir, handle_gpu_init_failure, install_panic_failover_hook,
     is_shift_held_at_startup, launch_native_taskmgr,
 };
-use sys_core::ifeo::{EmergencyUnhookOutcome, disable_ifeo, enable_ifeo};
+use sys_core::ifeo::{disable_ifeo, enable_ifeo};
 use sys_core::service_ipc::{
     helper_service_exe_path, install_and_start_service, start_service as start_helper_service,
     stop_service as stop_helper_service, uninstall_service as uninstall_helper_service,
@@ -36,11 +38,79 @@ use crate::app::{
     HeadlessCommand, LaunchOptions, RustMgrApp, bind_app_keys, window_title_for_elevation,
 };
 use crate::assets::{AppAssets, register_embedded_fonts};
+use crate::i18n::{Language, tr};
 use crate::theme::{AppPreferences, ThemePalette};
 
 /// Maximum time an elevated relaunch waits for the departing non-elevated instance to release
 /// its single-instance lock before falling back to activation forwarding.
 const ELEVATED_HANDOFF_TIMEOUT: Duration = Duration::from_secs(5);
+
+const MB_OK: u32 = 0x0000_0000;
+const MB_ICONWARNING: u32 = 0x0000_0030;
+const MB_SETFOREGROUND: u32 = 0x0001_0000;
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn MessageBoxW(hwnd: *mut c_void, text: *const u16, caption: *const u16, u_type: u32) -> i32;
+}
+
+/// Returns `true` when an error or panic message indicates a GPU, DirectX, DXGI, D3D,
+/// swap-chain, or display-driver failure (Safe Mode, driver crash/TDR, missing adapter).
+#[must_use]
+fn is_gpu_related_failure(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    const PATTERNS: [&str; 13] = [
+        "directx",
+        "dxgi",
+        "d3d11",
+        "d3d12",
+        "direct2d",
+        "direct3d",
+        "device removed",
+        "device hung",
+        "device reset",
+        "swap chain",
+        "swapchain",
+        "wgpu",
+        "gpu",
+    ];
+    PATTERNS.iter().any(|pat| lower.contains(pat))
+}
+
+/// Formats the localized zero-GPU warning dialog text shown if DirectX / GPUI window
+/// initialization fails at startup.
+#[must_use]
+fn format_gpu_failover_dialog_message(lang: Language, log_path: Option<&Path>) -> (String, String) {
+    let s = tr(lang);
+    let fallback_log = default_crash_log_dir().join("crash.log");
+    let resolved = log_path.unwrap_or(fallback_log.as_path());
+    let body = format!(
+        "{}\n\n{}\n{}",
+        s.gpu_failover_body,
+        s.gpu_failover_log_label,
+        resolved.display()
+    );
+    (s.gpu_failover_title.to_string(), body)
+}
+
+/// Displays a zero-GPU pure Win32 GDI/User32 `MessageBoxW` warning (safe even when DirectX /
+/// Direct2D / GPU drivers are unavailable or in Windows Safe Mode).
+fn show_gpu_failover_message_box(lang: Language, log_path: Option<&Path>) {
+    let (title, body) = format_gpu_failover_dialog_message(lang, log_path);
+    let mut wide_title: Vec<u16> = title.encode_utf16().collect();
+    wide_title.push(0);
+    let mut wide_body: Vec<u16> = body.encode_utf16().collect();
+    wide_body.push(0);
+    // SAFETY: Both pointers are valid NUL-terminated UTF-16 slices alive for the duration of the call.
+    unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            wide_body.as_ptr(),
+            wide_title.as_ptr(),
+            MB_OK | MB_ICONWARNING | MB_SETFOREGROUND,
+        );
+    }
+}
 
 /// Executes a headless elevated CLI trampoline command (`--enable-ifeo`, `--disable-ifeo`,
 /// `--install-service`, `--start-service`, `--stop-service`, `--uninstall-service`) without
@@ -108,13 +178,17 @@ fn main() {
     }
 
     // Panic & GPU-init failover always attempt emergency IFEO auto-unhook first (inside
-    // `sys_core::failover`). When launched via IFEO (`--ifeo-launched`), also automatically
-    // fall back to native Windows Task Manager so the user is never stranded.
+    // `sys_core::failover`). Automatically launch native Windows Task Manager whenever
+    // launched via IFEO (`--ifeo-launched`) OR when a GPU/DirectX/driver failure occurs so
+    // the user is never stranded (panic hook stays strictly non-blocking — no MessageBox here).
+    let ifeo_launched = launch.ifeo_launched;
     let failover_cfg = FailoverConfig {
         log_dir: default_crash_log_dir(),
-        auto_fallback_enabled: launch.ifeo_launched,
-        on_failover: Some(Arc::new(|_reason| {
-            let _ = launch_native_taskmgr();
+        auto_fallback_enabled: true,
+        on_failover: Some(Arc::new(move |reason| {
+            if ifeo_launched || is_gpu_related_failure(reason) {
+                let _ = launch_native_taskmgr();
+            }
         })),
     };
     install_panic_failover_hook(failover_cfg.clone());
@@ -168,13 +242,15 @@ fn main() {
             })
             .detach();
 
+            let lang = prefs.language;
             let bounds = Bounds::centered(None, size(px(1260.0), px(800.0)), cx);
             let mut titlebar: TitlebarOptions = TitleBar::title_bar_options();
-            titlebar.title = Some(window_title_for_elevation(elevated, prefs.language).into());
+            titlebar.title = Some(window_title_for_elevation(elevated, lang).into());
 
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(900.0), px(560.0))),
+                // Fits comfortably down to 1080p @ 200% DPI (960x540 logical / ~492px work area).
+                window_min_size: Some(size(px(860.0), px(460.0))),
                 window_background: initial_palette.window_background,
                 titlebar: Some(titlebar),
                 focus: true,
@@ -205,18 +281,54 @@ fn main() {
                 Err(err) => {
                     let reason = format!("GPUI window/DirectX initialization failed: {err:#}");
                     let report = handle_gpu_init_failure(&failover_cfg, &reason);
-                    if !report.fallback_invoked
-                        && matches!(
-                            report.ifeo_unhook,
-                            EmergencyUnhookOutcome::UnhookedDirectly
-                                | EmergencyUnhookOutcome::UnhookedViaService
-                        )
-                    {
+                    // ALWAYS launch native Task Manager on DirectX/GPU window init failure
+                    // regardless of whether launched directly or via IFEO.
+                    if !report.fallback_invoked {
                         let _ = launch_native_taskmgr();
                     }
                     eprintln!("{reason}");
+                    // Display zero-GPU pure Win32 GDI/User32 warning AFTER launching taskmgr.exe
+                    // so GUI-subsystem users never experience a silent exit.
+                    show_gpu_failover_message_box(lang, report.log_path.as_deref());
                     cx.quit();
                 }
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn gpu_related_failure_detector_matches_directx_and_driver_errors() {
+        assert!(is_gpu_related_failure(
+            "GPUI window/DirectX initialization failed"
+        ));
+        assert!(is_gpu_related_failure("DXGI_ERROR_DEVICE_REMOVED"));
+        assert!(is_gpu_related_failure("D3D11CreateDevice failed"));
+        assert!(is_gpu_related_failure("Direct2D render target lost"));
+        assert!(is_gpu_related_failure("swap chain creation error"));
+        assert!(is_gpu_related_failure("wgpu adapter not found"));
+        assert!(is_gpu_related_failure("GPU device hung during present"));
+
+        assert!(!is_gpu_related_failure("index out of bounds: len is 0"));
+        assert!(!is_gpu_related_failure("invalid UTF-8 sequence"));
+        assert!(!is_gpu_related_failure(""));
+    }
+
+    #[test]
+    fn gpu_failover_dialog_message_formats_localized_en_and_ru_with_log_path() {
+        let log = PathBuf::from(r"C:\Users\Alice\AppData\Local\rustmgr\crash.log");
+        let (title_en, body_en) = format_gpu_failover_dialog_message(Language::En, Some(&log));
+        assert!(title_en.contains("GPU"));
+        assert!(body_en.contains("Windows Task Manager"));
+        assert!(body_en.contains(r"crash.log"));
+
+        let (title_ru, body_ru) = format_gpu_failover_dialog_message(Language::Ru, Some(&log));
+        assert!(title_ru.contains("GPU"));
+        assert!(body_ru.contains("Диспетчер задач Windows"));
+        assert!(body_ru.contains(r"crash.log"));
+    }
 }

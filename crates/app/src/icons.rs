@@ -13,7 +13,57 @@ use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 use sys_core::process::IconImage;
 
-const MAX_CACHED_ICONS: usize = 512;
+const MAX_CACHED_ICONS: usize = 192;
+
+/// Pure bounded LRU key tracker keeping at most `capacity` icon content hashes.
+#[derive(Debug, Clone)]
+struct LruOrder {
+    capacity: usize,
+    order: VecDeque<u64>,
+}
+
+impl Default for LruOrder {
+    fn default() -> Self {
+        Self::with_capacity(MAX_CACHED_ICONS)
+    }
+}
+
+impl LruOrder {
+    fn with_capacity(capacity: usize) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            order: VecDeque::with_capacity(capacity.min(MAX_CACHED_ICONS)),
+        }
+    }
+
+    /// Marks an existing `key` as most-recently-used.
+    fn touch(&mut self, key: u64) {
+        if self.order.back().copied() == Some(key) {
+            return;
+        }
+        if let Some(pos) = self.order.iter().position(|&k| k == key) {
+            self.order.remove(pos);
+            self.order.push_back(key);
+        }
+    }
+
+    /// Inserts a new `key` as most-recently-used, returning the evicted least-recently-used key
+    /// if the cache was already at capacity.
+    fn insert(&mut self, key: u64) -> Option<u64> {
+        let evicted = if self.order.len() >= self.capacity {
+            self.order.pop_front()
+        } else {
+            None
+        };
+        self.order.push_back(key);
+        evicted
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.order.len()
+    }
+}
 
 /// Converts straight RGBA8 pixels from `sys-core` into GPUI's expected BGRA8 `RenderImage`.
 #[must_use]
@@ -49,11 +99,11 @@ struct CachedIcon {
 pub struct IconCache {
     entries: FxHashMap<u64, CachedIcon>,
     by_ptr: FxHashMap<usize, u64>,
-    order: VecDeque<u64>,
+    lru: LruOrder,
 }
 
 impl IconCache {
-    /// Creates an empty icon cache.
+    /// Creates an empty icon cache bounded to [`MAX_CACHED_ICONS`] GPU atlas textures.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
@@ -70,6 +120,7 @@ impl IconCache {
             && let Some(cached) = self.entries.get(&key)
             && Arc::ptr_eq(&cached.source, icon)
         {
+            self.lru.touch(key);
             return Some(Arc::clone(&cached.render));
         }
 
@@ -81,12 +132,12 @@ impl IconCache {
             }
             cached.source = Arc::clone(icon);
             self.by_ptr.insert(ptr, key);
+            self.lru.touch(key);
             return Some(Arc::clone(&cached.render));
         }
 
         let render = icon_to_render_image(icon)?;
-        if self.entries.len() >= MAX_CACHED_ICONS
-            && let Some(oldest_key) = self.order.pop_front()
+        if let Some(oldest_key) = self.lru.insert(key)
             && let Some(evicted) = self.entries.remove(&oldest_key)
         {
             let evicted_ptr = Arc::as_ptr(&evicted.source) as usize;
@@ -96,7 +147,6 @@ impl IconCache {
             let _ = window.drop_image(evicted.render);
         }
 
-        self.order.push_back(key);
         self.by_ptr.insert(ptr, key);
         self.entries.insert(
             key,
@@ -140,5 +190,23 @@ mod tests {
             rgba: vec![0; 10],
         };
         assert!(icon_to_render_image(&short_buf).is_none());
+    }
+
+    #[test]
+    fn lru_order_bounds_entries_and_evicts_least_recently_used() {
+        assert_eq!(MAX_CACHED_ICONS, 192);
+        let mut lru = LruOrder::with_capacity(3);
+        assert_eq!(lru.insert(1), None);
+        assert_eq!(lru.insert(2), None);
+        assert_eq!(lru.insert(3), None);
+        assert_eq!(lru.len(), 3);
+
+        // Touching 1 moves it to MRU, so 2 becomes LRU and gets evicted next.
+        lru.touch(1);
+        assert_eq!(lru.insert(4), Some(2));
+        assert_eq!(lru.len(), 3);
+        assert_eq!(lru.insert(5), Some(3));
+        assert_eq!(lru.insert(6), Some(1));
+        assert_eq!(lru.len(), 3);
     }
 }

@@ -6,11 +6,13 @@
 
 use std::time::Duration;
 
-use gpui::{Animation, AnimationExt as _, Context, Entity, Hsla, IntoElement, div, prelude::*, px};
+use gpui::{
+    Animation, AnimationExt as _, Context, Entity, Hsla, IntoElement, Window, div, prelude::*, px,
+};
 use gpui_component::animation::cubic_bezier;
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::divider::Divider;
-use gpui_component::scroll::ScrollableElement as _;
+use gpui_component::scroll::Scrollbar;
 use gpui_component::switch::Switch;
 use gpui_component::tab::{Tab, TabBar};
 use gpui_component::tooltip::Tooltip;
@@ -18,18 +20,51 @@ use gpui_component::{Disableable as _, Icon, IconName, Sizable as _, h_flex, v_f
 use sys_core::ifeo::{IfeoStatus, parse_debugger_exe};
 use sys_core::service_ipc::ServiceState as HelperServiceState;
 
-use crate::app::{HelperServiceOp, RustMgrApp, SettingsCategory, UPDATE_SPEEDS_MS};
+use crate::app::{HelperServiceOp, RustMgrApp, ScrollTarget, SettingsCategory, UPDATE_SPEEDS_MS};
 use crate::assets::AppIcon;
 use crate::components::ellipsis::ellipsis_text;
 use crate::i18n::{Language, Strings, tr};
 use crate::theme::{ColorMode, ThemeId, ThemePalette, ThemeStyle};
 
+/// Computes the uniform card column width and per-style-card width inside Settings so every
+/// section card aligns edge-to-edge regardless of text length or window size.
+fn settings_column_widths(viewport_w: f32, sidebar_w: f32) -> (f32, f32) {
+    let content_area_w = (viewport_w - sidebar_w).max(380.0);
+    // 32px left padding + 34px right padding (scrollbar clearance) = 66px.
+    let column_w = (content_area_w - 66.0).clamp(320.0, 740.0).floor();
+    // Inside `Appearance` card: 32px horizontal padding (`p_4`) + 12px gap (`gap_3`) = 44px.
+    let style_card_w = ((column_w - 44.0) * 0.5).floor().max(130.0);
+    (column_w, style_card_w)
+}
+
+/// Responsive column count for the Shortcuts card so narrow High-DPI (200%) panes
+/// never crush Russian shortcut descriptions against keycap badges.
+#[must_use]
+fn shortcuts_grid_cols(column_w: f32) -> u16 {
+    if column_w >= 540.0 { 2 } else { 1 }
+}
+
+/// Whether wide action rows (such as Escape Hatch with `(Ctrl+Shift+M)` button) should
+/// stack vertically beneath their description on narrow High-DPI viewports.
+#[must_use]
+fn stack_wide_setting_row(column_w: f32) -> bool {
+    column_w < 600.0
+}
+
 /// Renders the categorized Settings workspace.
-pub fn render_settings_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> impl IntoElement {
+pub fn render_settings_view(
+    app: &RustMgrApp,
+    window: &Window,
+    cx: &mut Context<RustMgrApp>,
+) -> impl IntoElement {
     let p = &app.palette;
     let lang = app.prefs.language;
     let s = tr(lang);
     let cat = app.settings_category;
+    let (column_w, style_card_w) = settings_column_widths(
+        f32::from(window.viewport_size().width),
+        app.animated_sidebar_width(),
+    );
 
     let entity_cat = cx.entity();
     let entity_style = cx.entity();
@@ -44,6 +79,7 @@ pub fn render_settings_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> i
     let entity_reset_cols = cx.entity();
     let entity_speed = cx.entity();
     let entity_pause = cx.entity();
+    let entity_eco_charts = cx.entity();
     let entity_topmost = cx.entity();
     let entity_sidebar = cx.entity();
     let entity_uac = cx.entity();
@@ -67,464 +103,572 @@ pub fn render_settings_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> i
     let show = |target: SettingsCategory| cat == SettingsCategory::All || cat == target;
 
     div()
-        .id("settings-scroll-container")
+        .relative()
         .size_full()
-        .overflow_y_scrollbar()
+        .min_w_0()
+        .overflow_hidden()
         .bg(p.panel_bg)
+        .on_scroll_wheel(cx.listener(|this, ev, window, cx| {
+            this.handle_smooth_wheel(ScrollTarget::Settings, ev, window, cx);
+        }))
         .child(
-            v_flex()
-                .w_full()
-                .max_w(px(780.0))
-                .mx_auto()
-                .pl_8()
-                .pr(px(34.0))
-                .pt_6()
-                .pb_12()
-                .gap_5()
-                // Header + category filter bar
+            div()
+                .id("settings-scroll-container")
+                .size_full()
+                .min_w_0()
+                .overflow_y_scroll()
+                .map(|mut el| {
+                    el.style().restrict_scroll_to_axis = Some(true);
+                    el
+                })
+                .track_scroll(&app.settings_scroll_handle)
                 .child(
-                    v_flex()
-                        .gap_3()
-                        .child(
-                            v_flex()
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .text_size(px(21.0))
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(p.text_primary)
-                                        .child(s.tab_settings),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(12.5))
-                                        .text_color(p.text_muted)
-                                        .child(s.settings_subtitle),
-                                ),
-                        )
-                        .child(
-                            TabBar::new("settings-cat-tabs")
-                                .segmented()
-                                .small()
-                                .selected_index(cat_idx)
-                                .child(Tab::new().label(s.settings_cat_all))
-                                .child(Tab::new().label(s.settings_cat_appearance))
-                                .child(Tab::new().label(s.settings_cat_processes))
-                                .child(Tab::new().label(s.settings_cat_telemetry))
-                                .child(Tab::new().label(s.settings_cat_system))
-                                .child(Tab::new().label(s.settings_cat_shortcuts))
-                                .on_click(move |&idx, _, cx| {
-                                    let next = match idx {
-                                        1 => SettingsCategory::Appearance,
-                                        2 => SettingsCategory::Processes,
-                                        3 => SettingsCategory::Telemetry,
-                                        4 => SettingsCategory::System,
-                                        5 => SettingsCategory::Shortcuts,
-                                        _ => SettingsCategory::All,
-                                    };
-                                    entity_cat.update(cx, |this, cx| {
-                                        this.settings_category = next;
-                                        if matches!(
-                                            next,
-                                            SettingsCategory::All | SettingsCategory::System
-                                        ) {
-                                            this.refresh_system_integration_status(cx);
-                                        }
-                                        cx.notify();
-                                    });
-                                }),
-                        ),
-                )
-                // Group 1: Appearance & Language
-                .when(show(SettingsCategory::Appearance), |el| {
-                    el.child(
-                        settings_group_card(
-                            s.settings_cat_appearance,
-                            s.settings_group_appearance_desc,
-                            Icon::new(IconName::Palette),
-                            p,
-                        )
-                        .child(
-                            v_flex()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .text_size(px(12.5))
-                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                        .text_color(p.text_primary)
-                                        .child(s.settings_visual_style),
-                                )
-                                .child(div().grid().grid_cols(2).gap_3().children(
-                                    ThemeStyle::ALL.into_iter().map(|style| {
-                                        render_style_preview_card(
-                                            app,
-                                            style,
-                                            p,
-                                            entity_style.clone(),
-                                        )
-                                    }),
-                                )),
-                        )
-                        .child(Divider::horizontal().color(p.divider))
-                        .child(setting_row(
-                            s.settings_color_mode,
-                            s.settings_color_mode_desc,
-                            p,
-                            h_flex()
-                                .p(px(2.0))
-                                .gap_1()
-                                .rounded(p.radius_control)
-                                .bg(p.input_bg)
-                                .border_1()
-                                .border_color(p.border_subtle)
-                                .child(
-                                    Button::new("settings-mode-dark")
-                                        .small()
-                                        .icon(Icon::new(IconName::Moon).xsmall())
-                                        .label(s.mode_dark)
-                                        .map(
-                                            |btn| if is_dark { btn.primary() } else { btn.ghost() },
-                                        )
-                                        .on_click(move |_, window, cx| {
-                                            entity_mode_dark.update(cx, |this, cx| {
-                                                this.set_color_mode(ColorMode::Dark, window, cx);
-                                            });
-                                        }),
-                                )
-                                .child(
-                                    Button::new("settings-mode-light")
-                                        .small()
-                                        .icon(Icon::new(IconName::Sun).xsmall())
-                                        .label(s.mode_light)
-                                        .map(
-                                            |btn| {
-                                                if !is_dark { btn.primary() } else { btn.ghost() }
-                                            },
-                                        )
-                                        .on_click(move |_, window, cx| {
-                                            entity_mode_light.update(cx, |this, cx| {
-                                                this.set_color_mode(ColorMode::Light, window, cx);
-                                            });
-                                        }),
-                                ),
-                        ))
-                        .child(Divider::horizontal().color(p.divider))
-                        .child(setting_row(
-                            s.settings_language,
-                            s.settings_language_desc,
-                            p,
-                            h_flex()
-                                .p(px(2.0))
-                                .gap_1()
-                                .rounded(p.radius_control)
-                                .bg(p.input_bg)
-                                .border_1()
-                                .border_color(p.border_subtle)
-                                .child(
-                                    Button::new("settings-lang-en")
-                                        .small()
-                                        .label(Language::En.label())
-                                        .map(|btn| {
-                                            if lang == Language::En {
-                                                btn.primary()
-                                            } else {
-                                                btn.ghost()
-                                            }
-                                        })
-                                        .on_click(move |_, window, cx| {
-                                            entity_lang_en.update(cx, |this, cx| {
-                                                this.set_language(Language::En, window, cx);
-                                            });
-                                        }),
-                                )
-                                .child(
-                                    Button::new("settings-lang-ru")
-                                        .small()
-                                        .label(Language::Ru.label())
-                                        .map(|btn| {
-                                            if lang == Language::Ru {
-                                                btn.primary()
-                                            } else {
-                                                btn.ghost()
-                                            }
-                                        })
-                                        .on_click(move |_, window, cx| {
-                                            entity_lang_ru.update(cx, |this, cx| {
-                                                this.set_language(Language::Ru, window, cx);
-                                            });
-                                        }),
-                                ),
-                        )),
-                    )
-                })
-                // Group 2: Processes
-                .when(show(SettingsCategory::Processes), |el| {
-                    el.child(
-                        settings_group_card(
-                            s.settings_cat_processes,
-                            s.settings_group_processes_desc,
-                            Icon::new(AppIcon::Layers),
-                            p,
-                        )
-                        .child(setting_row(
-                            s.settings_keep_selected,
-                            s.settings_keep_selected_desc,
-                            p,
-                            Switch::new("settings-keep-selected")
-                                .checked(app.prefs.keep_selected_in_place)
-                                .on_click(move |&checked, _, cx| {
-                                    entity_keep.update(cx, |this, cx| {
-                                        this.set_keep_selected_in_place(checked, cx);
-                                    });
-                                }),
-                        ))
-                        .child(Divider::horizontal().color(p.divider))
-                        .child(setting_row(
-                            s.group_by_type,
-                            s.settings_group_by_type_desc,
-                            p,
-                            Switch::new("settings-group-by-type")
-                                .checked(app.effective_group_by_type())
-                                .on_click(move |&checked, _, cx| {
-                                    entity_group.update(cx, |this, cx| {
-                                        this.set_group_by_type(checked, cx);
-                                    });
-                                }),
-                        ))
-                        .child(Divider::horizontal().color(p.divider))
-                        .child(setting_row(
-                            s.settings_show_inspector,
-                            s.settings_show_inspector_desc,
-                            p,
-                            Switch::new("settings-inspector-switch")
-                                .checked(app.prefs.show_process_inspector)
-                                .on_click(move |&checked, _, cx| {
-                                    entity_inspector.update(cx, |this, cx| {
-                                        this.set_show_inspector(checked, cx);
-                                    });
-                                }),
-                        ))
-                        .child(Divider::horizontal().color(p.divider))
-                        .child(setting_row(
-                            s.less_details,
-                            s.settings_less_details_desc,
-                            p,
-                            Switch::new("settings-less-details")
-                                .checked(app.prefs.less_details)
-                                .on_click(move |&checked, _, cx| {
-                                    entity_less.update(cx, |this, cx| {
-                                        this.set_less_details(checked, cx);
-                                    });
-                                }),
-                        ))
-                        .child(Divider::horizontal().color(p.divider))
-                        .child(setting_row(
-                            s.settings_reset_columns,
-                            s.settings_reset_columns_desc,
-                            p,
-                            Button::new("settings-reset-cols-btn")
-                                .ghost()
-                                .small()
-                                .icon(Icon::new(AppIcon::RefreshCw))
-                                .label(s.settings_reset_btn)
-                                .on_click(move |_, window, cx| {
-                                    entity_reset_cols.update(cx, |this, cx| {
-                                        this.reset_all_column_widths(window, cx);
-                                    });
-                                }),
-                        )),
-                    )
-                })
-                // Group 3: Telemetry
-                .when(show(SettingsCategory::Telemetry), |el| {
-                    el.child(
-                        settings_group_card(
-                            s.settings_cat_telemetry,
-                            s.settings_group_telemetry_desc,
-                            Icon::new(AppIcon::Activity),
-                            p,
-                        )
-                        .child(setting_row(
-                            s.settings_update_interval,
-                            s.settings_update_interval_desc,
-                            p,
-                            TabBar::new("settings-poll-speed")
-                                .segmented()
-                                .small()
-                                .selected_index(speed_idx)
-                                .children(
-                                    UPDATE_SPEEDS_MS
-                                        .iter()
-                                        .map(|&(_, label)| Tab::new().label(label)),
-                                )
-                                .on_click(move |&idx, window, cx| {
-                                    if let Some(&(ms, _)) = UPDATE_SPEEDS_MS.get(idx) {
-                                        entity_speed.update(cx, |this, cx| {
-                                            this.set_poll_interval(ms, window, cx);
-                                        });
-                                    }
-                                }),
-                        ))
-                        .child(Divider::horizontal().color(p.divider))
-                        .child(setting_row(
-                            s.settings_pause_updates,
-                            s.settings_pause_updates_desc,
-                            p,
-                            Switch::new("settings-pause-switch")
-                                .checked(app.is_paused)
-                                .on_click(move |&checked, _, cx| {
-                                    entity_pause.update(cx, |this, cx| {
-                                        this.set_paused(checked, cx);
-                                    });
-                                }),
-                        )),
-                    )
-                })
-                // Group 4: System & Window
-                .when(show(SettingsCategory::System), |el| {
-                    el.child(
-                        settings_group_card(
-                            s.settings_cat_system,
-                            s.settings_group_system_desc,
-                            Icon::new(AppIcon::Server),
-                            p,
-                        )
-                        .child(setting_row(
-                            s.always_on_top,
-                            s.settings_always_on_top_desc,
-                            p,
-                            Switch::new("settings-always-on-top")
-                                .checked(app.prefs.always_on_top)
-                                .on_click(move |&checked, window, cx| {
-                                    entity_topmost.update(cx, |this, cx| {
-                                        this.set_always_on_top(checked, window, cx);
-                                    });
-                                }),
-                        ))
-                        .child(Divider::horizontal().color(p.divider))
-                        .child(setting_row(
-                            s.settings_compact_sidebar,
-                            s.settings_compact_sidebar_desc,
-                            p,
-                            Switch::new("settings-sidebar-switch")
-                                .checked(app.prefs.sidebar_collapsed)
-                                .on_click(move |&checked, _, cx| {
-                                    entity_sidebar.update(cx, |this, cx| {
-                                        this.set_sidebar_collapsed(checked, cx);
-                                    });
-                                }),
-                        ))
-                        .child(Divider::horizontal().color(p.divider))
-                        .child(setting_row(
-                            s.settings_uac_title,
-                            if app.is_elevated {
-                                s.settings_uac_elevated_desc
-                            } else {
-                                s.settings_uac_desc
-                            },
-                            p,
-                            if app.is_elevated {
-                                h_flex()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .px_2p5()
-                                    .py_1()
-                                    .rounded(p.radius_control)
-                                    .bg(p.eco_soft)
-                                    .border_1()
-                                    .border_color(p.eco.alpha(0.35))
+                    div().w_full().pl_8().pr(px(34.0)).pt_6().pb_12().child(
+                        v_flex()
+                            .w(px(column_w))
+                            .mx_auto()
+                            .gap_5()
+                            // Header + category filter bar
+                            .child(
+                                v_flex()
+                                    .w(px(column_w))
+                                    .gap_3()
                                     .child(
-                                        Icon::new(AppIcon::ShieldCheck).xsmall().text_color(p.eco),
+                                        v_flex()
+                                            .w_full()
+                                            .min_w_0()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .text_size(px(21.0))
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .text_color(p.text_primary)
+                                                    .child(s.tab_settings),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.5))
+                                                    .text_color(p.text_muted)
+                                                    .child(s.settings_subtitle),
+                                            ),
+                                    )
+                                    .child(
+                                        TabBar::new("settings-cat-tabs")
+                                            .segmented()
+                                            .small()
+                                            .selected_index(cat_idx)
+                                            .child(Tab::new().label(s.settings_cat_all))
+                                            .child(Tab::new().label(s.settings_cat_appearance))
+                                            .child(Tab::new().label(s.settings_cat_processes))
+                                            .child(Tab::new().label(s.settings_cat_telemetry))
+                                            .child(Tab::new().label(s.settings_cat_system))
+                                            .child(Tab::new().label(s.settings_cat_shortcuts))
+                                            .on_click(move |&idx, _, cx| {
+                                                let next = match idx {
+                                                    1 => SettingsCategory::Appearance,
+                                                    2 => SettingsCategory::Processes,
+                                                    3 => SettingsCategory::Telemetry,
+                                                    4 => SettingsCategory::System,
+                                                    5 => SettingsCategory::Shortcuts,
+                                                    _ => SettingsCategory::All,
+                                                };
+                                                entity_cat.update(cx, |this, cx| {
+                                                    this.settings_category = next;
+                                                    this.reset_scroll_to_top(
+                                                        ScrollTarget::Settings,
+                                                    );
+                                                    if matches!(
+                                                        next,
+                                                        SettingsCategory::All
+                                                            | SettingsCategory::System
+                                                    ) {
+                                                        this.refresh_system_integration_status(cx);
+                                                    }
+                                                    cx.notify();
+                                                });
+                                            }),
+                                    ),
+                            )
+                            // Group 1: Appearance & Language
+                            .when(show(SettingsCategory::Appearance), |el| {
+                                el.child(
+                                    settings_group_card(
+                                        s.settings_cat_appearance,
+                                        s.settings_group_appearance_desc,
+                                        Icon::new(IconName::Palette),
+                                        column_w,
+                                        p,
+                                    )
+                                    .child(
+                                        v_flex()
+                                            .w_full()
+                                            .min_w_0()
+                                            .flex_shrink_0()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .min_w_0()
+                                                    .text_size(px(12.5))
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                                    .text_color(p.text_primary)
+                                                    .child(s.settings_visual_style),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .w_full()
+                                                    .min_w_0()
+                                                    .gap_3()
+                                                    .children(ThemeStyle::ALL.into_iter().map(
+                                                        |style| {
+                                                            render_style_preview_card(
+                                                                app,
+                                                                style,
+                                                                style_card_w,
+                                                                p,
+                                                                entity_style.clone(),
+                                                            )
+                                                        },
+                                                    )),
+                                            ),
+                                    )
+                                    .child(Divider::horizontal().color(p.divider))
+                                    .child(setting_row(
+                                        s.settings_color_mode,
+                                        s.settings_color_mode_desc,
+                                        p,
+                                        h_flex()
+                                            .p(px(2.0))
+                                            .gap_1()
+                                            .rounded(p.radius_control)
+                                            .bg(p.input_bg)
+                                            .border_1()
+                                            .border_color(p.border_subtle)
+                                            .child(
+                                                Button::new("settings-mode-dark")
+                                                    .small()
+                                                    .icon(Icon::new(IconName::Moon).xsmall())
+                                                    .label(s.mode_dark)
+                                                    .map(|btn| {
+                                                        if is_dark {
+                                                            btn.primary()
+                                                        } else {
+                                                            btn.ghost()
+                                                        }
+                                                    })
+                                                    .on_click(move |_, window, cx| {
+                                                        entity_mode_dark.update(cx, |this, cx| {
+                                                            this.set_color_mode(
+                                                                ColorMode::Dark,
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        });
+                                                    }),
+                                            )
+                                            .child(
+                                                Button::new("settings-mode-light")
+                                                    .small()
+                                                    .icon(Icon::new(IconName::Sun).xsmall())
+                                                    .label(s.mode_light)
+                                                    .map(|btn| {
+                                                        if !is_dark {
+                                                            btn.primary()
+                                                        } else {
+                                                            btn.ghost()
+                                                        }
+                                                    })
+                                                    .on_click(move |_, window, cx| {
+                                                        entity_mode_light.update(cx, |this, cx| {
+                                                            this.set_color_mode(
+                                                                ColorMode::Light,
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        });
+                                                    }),
+                                            ),
+                                    ))
+                                    .child(Divider::horizontal().color(p.divider))
+                                    .child(setting_row(
+                                        s.settings_language,
+                                        s.settings_language_desc,
+                                        p,
+                                        h_flex()
+                                            .p(px(2.0))
+                                            .gap_1()
+                                            .rounded(p.radius_control)
+                                            .bg(p.input_bg)
+                                            .border_1()
+                                            .border_color(p.border_subtle)
+                                            .child(
+                                                Button::new("settings-lang-en")
+                                                    .small()
+                                                    .label(Language::En.label())
+                                                    .map(|btn| {
+                                                        if lang == Language::En {
+                                                            btn.primary()
+                                                        } else {
+                                                            btn.ghost()
+                                                        }
+                                                    })
+                                                    .on_click(move |_, window, cx| {
+                                                        entity_lang_en.update(cx, |this, cx| {
+                                                            this.set_language(
+                                                                Language::En,
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        });
+                                                    }),
+                                            )
+                                            .child(
+                                                Button::new("settings-lang-ru")
+                                                    .small()
+                                                    .label(Language::Ru.label())
+                                                    .map(|btn| {
+                                                        if lang == Language::Ru {
+                                                            btn.primary()
+                                                        } else {
+                                                            btn.ghost()
+                                                        }
+                                                    })
+                                                    .on_click(move |_, window, cx| {
+                                                        entity_lang_ru.update(cx, |this, cx| {
+                                                            this.set_language(
+                                                                Language::Ru,
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        });
+                                                    }),
+                                            ),
+                                    )),
+                                )
+                            })
+                            // Group 2: Processes
+                            .when(show(SettingsCategory::Processes), |el| {
+                                el.child(
+                                    settings_group_card(
+                                        s.settings_cat_processes,
+                                        s.settings_group_processes_desc,
+                                        Icon::new(AppIcon::Layers),
+                                        column_w,
+                                        p,
+                                    )
+                                    .child(setting_row(
+                                        s.settings_keep_selected,
+                                        s.settings_keep_selected_desc,
+                                        p,
+                                        Switch::new("settings-keep-selected")
+                                            .checked(app.prefs.keep_selected_in_place)
+                                            .on_click(move |&checked, _, cx| {
+                                                entity_keep.update(cx, |this, cx| {
+                                                    this.set_keep_selected_in_place(checked, cx);
+                                                });
+                                            }),
+                                    ))
+                                    .child(Divider::horizontal().color(p.divider))
+                                    .child(setting_row(
+                                        s.group_by_type,
+                                        s.settings_group_by_type_desc,
+                                        p,
+                                        Switch::new("settings-group-by-type")
+                                            .checked(app.effective_group_by_type())
+                                            .on_click(move |&checked, _, cx| {
+                                                entity_group.update(cx, |this, cx| {
+                                                    this.set_group_by_type(checked, cx);
+                                                });
+                                            }),
+                                    ))
+                                    .child(Divider::horizontal().color(p.divider))
+                                    .child(setting_row(
+                                        s.settings_show_inspector,
+                                        s.settings_show_inspector_desc,
+                                        p,
+                                        Switch::new("settings-inspector-switch")
+                                            .checked(app.prefs.show_process_inspector)
+                                            .on_click(move |&checked, _, cx| {
+                                                entity_inspector.update(cx, |this, cx| {
+                                                    this.set_show_inspector(checked, cx);
+                                                });
+                                            }),
+                                    ))
+                                    .child(Divider::horizontal().color(p.divider))
+                                    .child(setting_row(
+                                        s.less_details,
+                                        s.settings_less_details_desc,
+                                        p,
+                                        Switch::new("settings-less-details")
+                                            .checked(app.prefs.less_details)
+                                            .on_click(move |&checked, _, cx| {
+                                                entity_less.update(cx, |this, cx| {
+                                                    this.set_less_details(checked, cx);
+                                                });
+                                            }),
+                                    ))
+                                    .child(Divider::horizontal().color(p.divider))
+                                    .child(setting_row(
+                                        s.settings_reset_columns,
+                                        s.settings_reset_columns_desc,
+                                        p,
+                                        Button::new("settings-reset-cols-btn")
+                                            .ghost()
+                                            .small()
+                                            .icon(Icon::new(AppIcon::RefreshCw))
+                                            .label(s.settings_reset_btn)
+                                            .on_click(move |_, window, cx| {
+                                                entity_reset_cols.update(cx, |this, cx| {
+                                                    this.reset_all_column_widths(window, cx);
+                                                });
+                                            }),
+                                    )),
+                                )
+                            })
+                            // Group 3: Telemetry
+                            .when(show(SettingsCategory::Telemetry), |el| {
+                                el.child(
+                                    settings_group_card(
+                                        s.settings_cat_telemetry,
+                                        s.settings_group_telemetry_desc,
+                                        Icon::new(AppIcon::Activity),
+                                        column_w,
+                                        p,
+                                    )
+                                    .child(setting_row(
+                                        s.settings_update_interval,
+                                        s.settings_update_interval_desc,
+                                        p,
+                                        TabBar::new("settings-poll-speed")
+                                            .segmented()
+                                            .small()
+                                            .selected_index(speed_idx)
+                                            .children(
+                                                UPDATE_SPEEDS_MS
+                                                    .iter()
+                                                    .map(|&(_, label)| Tab::new().label(label)),
+                                            )
+                                            .on_click(move |&idx, window, cx| {
+                                                if let Some(&(ms, _)) = UPDATE_SPEEDS_MS.get(idx) {
+                                                    entity_speed.update(cx, |this, cx| {
+                                                        this.set_poll_interval(ms, window, cx);
+                                                    });
+                                                }
+                                            }),
+                                    ))
+                                    .child(Divider::horizontal().color(p.divider))
+                                    .child(setting_row(
+                                        s.settings_pause_updates,
+                                        s.settings_pause_updates_desc,
+                                        p,
+                                        Switch::new("settings-pause-switch")
+                                            .checked(app.is_paused)
+                                            .on_click(move |&checked, _, cx| {
+                                                entity_pause.update(cx, |this, cx| {
+                                                    this.set_paused(checked, cx);
+                                                });
+                                            }),
+                                    ))
+                                    .child(Divider::horizontal().color(p.divider))
+                                    .child(setting_row(
+                                        s.settings_eco_charts_1fps,
+                                        s.settings_eco_charts_1fps_desc,
+                                        p,
+                                        Switch::new("settings-eco-charts-switch")
+                                            .checked(app.prefs.eco_charts_1fps)
+                                            .on_click(move |&checked, _, cx| {
+                                                entity_eco_charts.update(cx, |this, cx| {
+                                                    this.set_eco_charts_1fps(checked, cx);
+                                                });
+                                            }),
+                                    )),
+                                )
+                            })
+                            // Group 4: System & Window
+                            .when(show(SettingsCategory::System), |el| {
+                                el.child(
+                                    settings_group_card(
+                                        s.settings_cat_system,
+                                        s.settings_group_system_desc,
+                                        Icon::new(AppIcon::Server),
+                                        column_w,
+                                        p,
+                                    )
+                                    .child(setting_row(
+                                        s.always_on_top,
+                                        s.settings_always_on_top_desc,
+                                        p,
+                                        Switch::new("settings-always-on-top")
+                                            .checked(app.prefs.always_on_top)
+                                            .on_click(move |&checked, window, cx| {
+                                                entity_topmost.update(cx, |this, cx| {
+                                                    this.set_always_on_top(checked, window, cx);
+                                                });
+                                            }),
+                                    ))
+                                    .child(Divider::horizontal().color(p.divider))
+                                    .child(setting_row(
+                                        s.settings_compact_sidebar,
+                                        s.settings_compact_sidebar_desc,
+                                        p,
+                                        Switch::new("settings-sidebar-switch")
+                                            .checked(app.prefs.sidebar_collapsed)
+                                            .on_click(move |&checked, _, cx| {
+                                                entity_sidebar.update(cx, |this, cx| {
+                                                    this.set_sidebar_collapsed(checked, cx);
+                                                });
+                                            }),
+                                    ))
+                                    .child(Divider::horizontal().color(p.divider))
+                                    .child(setting_row(
+                                        s.settings_uac_title,
+                                        if app.is_elevated {
+                                            s.settings_uac_elevated_desc
+                                        } else {
+                                            s.settings_uac_desc
+                                        },
+                                        p,
+                                        if app.is_elevated {
+                                            h_flex()
+                                                .items_center()
+                                                .gap_1p5()
+                                                .px_2p5()
+                                                .py_1()
+                                                .rounded(p.radius_control)
+                                                .bg(p.eco_soft)
+                                                .border_1()
+                                                .border_color(p.eco.alpha(0.35))
+                                                .child(
+                                                    Icon::new(AppIcon::ShieldCheck)
+                                                        .xsmall()
+                                                        .text_color(p.eco),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(12.0))
+                                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                                        .text_color(p.eco)
+                                                        .whitespace_nowrap()
+                                                        .child(s.settings_uac_elevated_badge),
+                                                )
+                                                .into_any_element()
+                                        } else {
+                                            let elevating = app.elevation_in_progress;
+                                            Button::new("settings-uac-elevate-btn")
+                                                .outline()
+                                                .small()
+                                                .disabled(elevating)
+                                                .icon(
+                                                    Icon::new(AppIcon::ShieldUac)
+                                                        .text_color(p.warning),
+                                                )
+                                                .label(s.settings_uac_restart_btn)
+                                                .tooltip(if elevating {
+                                                    s.uac_elevating_tip
+                                                } else {
+                                                    s.uac_elevate_tip
+                                                })
+                                                .on_click(move |_, window, cx| {
+                                                    entity_uac.update(cx, |this, cx| {
+                                                        this.action_restart_as_admin(window, cx);
+                                                    });
+                                                })
+                                                .into_any_element()
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    render_system_integration_card(
+                                        app,
+                                        s,
+                                        column_w,
+                                        p,
+                                        entity_integration.clone(),
+                                    ),
+                                )
+                            })
+                            // Group 5: Keyboard Shortcuts
+                            .when(show(SettingsCategory::Shortcuts), |el| {
+                                el.child(
+                                    settings_group_card(
+                                        s.settings_cat_shortcuts,
+                                        s.settings_group_shortcuts_desc,
+                                        Icon::new(AppIcon::Terminal),
+                                        column_w,
+                                        p,
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(12.0))
-                                            .font_weight(gpui::FontWeight::MEDIUM)
-                                            .text_color(p.eco)
-                                            .whitespace_nowrap()
-                                            .child(s.settings_uac_elevated_badge),
-                                    )
-                                    .into_any_element()
-                            } else {
-                                let elevating = app.elevation_in_progress;
-                                Button::new("settings-uac-elevate-btn")
-                                    .outline()
-                                    .small()
-                                    .disabled(elevating)
-                                    .icon(Icon::new(AppIcon::ShieldUac).text_color(p.warning))
-                                    .label(s.settings_uac_restart_btn)
-                                    .tooltip(if elevating {
-                                        s.uac_elevating_tip
-                                    } else {
-                                        s.uac_elevate_tip
-                                    })
-                                    .on_click(move |_, window, cx| {
-                                        entity_uac.update(cx, |this, cx| {
-                                            this.action_restart_as_admin(window, cx);
-                                        });
-                                    })
-                                    .into_any_element()
-                            },
-                        )),
-                    )
-                    .child(render_system_integration_card(
-                        app,
-                        s,
-                        p,
-                        entity_integration.clone(),
-                    ))
-                })
-                // Group 5: Keyboard Shortcuts
-                .when(show(SettingsCategory::Shortcuts), |el| {
-                    el.child(
-                        settings_group_card(
-                            s.settings_cat_shortcuts,
-                            s.settings_group_shortcuts_desc,
-                            Icon::new(AppIcon::Terminal),
-                            p,
-                        )
-                        .child(
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .grid()
-                                .grid_cols(2)
-                                .gap_x_8()
-                                .gap_y_2()
-                                .child(shortcut_row(s.sc_search, "Ctrl + F", p))
-                                .child(shortcut_row(s.sc_run_task, "Ctrl + N", p))
-                                .child(shortcut_row(s.sc_file_lock, "Ctrl + Shift + L", p))
-                                .child(shortcut_row(s.sc_uac_elevate, "Ctrl + Shift + U", p))
-                                .child(shortcut_row(s.sc_native_taskmgr, "Ctrl + Shift + M", p))
-                                .child(shortcut_row(s.sc_always_on_top, "Ctrl + T", p))
-                                .child(shortcut_row(s.sc_switch_tabs, "Ctrl + 1..7", p))
-                                .child(shortcut_row(s.sc_open_settings, "Ctrl + ,", p))
-                                .child(shortcut_row(s.sc_toggle_sidebar, "Ctrl + B", p))
-                                .child(shortcut_row(s.sc_pause, "Ctrl + P", p))
-                                .child(shortcut_row(s.sc_refresh, "F5", p))
-                                .child(shortcut_row(s.sc_kill, "Delete", p))
-                                .child(shortcut_row(s.sc_cycle_theme, "Ctrl + Shift + T", p))
-                                .child(shortcut_row(s.sc_toggle_mode, "Ctrl + Shift + D", p)),
-                        ),
-                    )
-                })
-                .with_animation(
-                    ("settings-enter", cat as usize),
-                    Animation::new(Duration::from_millis(180))
-                        .with_easing(cubic_bezier(0.22, 1.0, 0.36, 1.0)),
-                    |el, delta| el.opacity(0.6 + 0.4 * delta).mt(px((1.0 - delta) * 6.0)),
+                                            .w_full()
+                                            .min_w_0()
+                                            .grid()
+                                            .grid_cols(shortcuts_grid_cols(column_w))
+                                            .gap_x_6()
+                                            .gap_y_2()
+                                            .child(shortcut_row(s.sc_search, "Ctrl + F", p))
+                                            .child(shortcut_row(s.sc_run_task, "Ctrl + N", p))
+                                            .child(shortcut_row(
+                                                s.sc_file_lock,
+                                                "Ctrl + Shift + L",
+                                                p,
+                                            ))
+                                            .child(shortcut_row(
+                                                s.sc_uac_elevate,
+                                                "Ctrl + Shift + U",
+                                                p,
+                                            ))
+                                            .child(shortcut_row(
+                                                s.sc_native_taskmgr,
+                                                "Ctrl + Shift + M",
+                                                p,
+                                            ))
+                                            .child(shortcut_row(s.sc_always_on_top, "Ctrl + T", p))
+                                            .child(shortcut_row(s.sc_switch_tabs, "Ctrl + 1..7", p))
+                                            .child(shortcut_row(s.sc_open_settings, "Ctrl + ,", p))
+                                            .child(shortcut_row(s.sc_toggle_sidebar, "Ctrl + B", p))
+                                            .child(shortcut_row(s.sc_pause, "Ctrl + P", p))
+                                            .child(shortcut_row(s.sc_refresh, "F5", p))
+                                            .child(shortcut_row(s.sc_kill, "Delete", p))
+                                            .child(shortcut_row(
+                                                s.sc_cycle_theme,
+                                                "Ctrl + Shift + T",
+                                                p,
+                                            ))
+                                            .child(shortcut_row(
+                                                s.sc_toggle_mode,
+                                                "Ctrl + Shift + D",
+                                                p,
+                                            )),
+                                    ),
+                                )
+                            })
+                            .with_animation(
+                                ("settings-enter", cat as usize),
+                                Animation::new(Duration::from_millis(180))
+                                    .with_easing(cubic_bezier(0.22, 1.0, 0.36, 1.0)),
+                                |el, delta| {
+                                    el.opacity(0.6 + 0.4 * delta).mt(px((1.0 - delta) * 6.0))
+                                },
+                            ),
+                    ),
                 ),
         )
+        .child(Scrollbar::vertical(&app.settings_scroll_handle))
 }
 
 fn settings_group_card(
     title: &'static str,
     subtitle: &'static str,
     icon: Icon,
+    column_w: f32,
     p: &ThemePalette,
 ) -> gpui::Div {
     v_flex()
-        .w_full()
+        .w(px(column_w))
+        .min_w_0()
+        .flex_shrink_0()
         .p_4()
         .gap_3p5()
         .rounded(p.radius_surface)
@@ -533,11 +677,14 @@ fn settings_group_card(
         .border_color(p.border_subtle)
         .child(
             h_flex()
+                .w_full()
+                .min_w_0()
                 .items_center()
                 .gap_2p5()
                 .child(
                     div()
                         .size(px(28.0))
+                        .flex_shrink_0()
                         .rounded(p.radius_control)
                         .bg(p.accent_soft)
                         .border_1()
@@ -549,9 +696,13 @@ fn settings_group_card(
                 )
                 .child(
                     v_flex()
+                        .flex_1()
+                        .min_w_0()
                         .gap(px(1.0))
                         .child(
                             div()
+                                .w_full()
+                                .min_w_0()
                                 .text_size(px(13.5))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(p.text_primary)
@@ -559,6 +710,8 @@ fn settings_group_card(
                         )
                         .child(
                             div()
+                                .w_full()
+                                .min_w_0()
                                 .text_size(px(11.5))
                                 .text_color(p.text_muted)
                                 .child(subtitle),
@@ -571,6 +724,7 @@ fn settings_group_card(
 fn render_system_integration_card(
     app: &RustMgrApp,
     s: &'static Strings,
+    column_w: f32,
     p: &ThemePalette,
     app_entity: Entity<RustMgrApp>,
 ) -> impl IntoElement {
@@ -870,7 +1024,9 @@ fn render_system_integration_card(
     };
 
     v_flex()
-        .w_full()
+        .w(px(column_w))
+        .min_w_0()
+        .flex_shrink_0()
         .p_4()
         .gap_3p5()
         .rounded(p.radius_surface)
@@ -881,6 +1037,7 @@ fn render_system_integration_card(
         .child(
             h_flex()
                 .w_full()
+                .min_w_0()
                 .items_center()
                 .justify_between()
                 .gap_3()
@@ -914,6 +1071,8 @@ fn render_system_integration_card(
                                 .gap(px(1.0))
                                 .child(
                                     div()
+                                        .w_full()
+                                        .min_w_0()
                                         .text_size(px(13.5))
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .text_color(p.text_primary)
@@ -921,6 +1080,8 @@ fn render_system_integration_card(
                                 )
                                 .child(
                                     div()
+                                        .w_full()
+                                        .min_w_0()
                                         .text_size(px(11.5))
                                         .text_color(p.text_muted)
                                         .child(s.settings_group_integration_desc),
@@ -946,16 +1107,19 @@ fn render_system_integration_card(
         .child(
             v_flex()
                 .w_full()
+                .min_w_0()
                 .gap_2()
                 .child(
                     h_flex()
                         .w_full()
+                        .min_w_0()
                         .items_center()
                         .justify_between()
                         .gap_3()
                         .child(
                             div()
-                                .flex_shrink_0()
+                                .flex_1()
+                                .min_w_0()
                                 .text_size(px(13.0))
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .text_color(p.text_primary)
@@ -973,6 +1137,8 @@ fn render_system_integration_card(
                 )
                 .child(
                     div()
+                        .w_full()
+                        .min_w_0()
                         .text_size(px(11.5))
                         .text_color(p.text_muted)
                         .child(s.settings_ifeo_desc),
@@ -980,6 +1146,7 @@ fn render_system_integration_card(
                 .child(
                     h_flex()
                         .w_full()
+                        .min_w_0()
                         .items_start()
                         .gap_2()
                         .px_2p5()
@@ -1004,15 +1171,12 @@ fn render_system_integration_card(
                                 .child(s.settings_ifeo_safety_caption),
                         ),
                 )
-                .child(div().pt_0p5().child(ifeo_actions)),
+                .child(div().w_full().min_w_0().pt_0p5().child(ifeo_actions)),
         )
         .child(Divider::horizontal().color(p.divider))
         // Section B: Escape Hatch — Native Task Manager
-        .child(setting_row(
-            s.settings_escape_hatch_title,
-            s.settings_escape_hatch_desc,
-            p,
-            Button::new("settings-open-taskmgr-btn")
+        .child({
+            let open_btn = Button::new("settings-open-taskmgr-btn")
                 .outline()
                 .small()
                 .icon(Icon::new(AppIcon::AppWindow))
@@ -1021,23 +1185,61 @@ fn render_system_integration_card(
                     entity_taskmgr.update(cx, |this, cx| {
                         this.action_launch_native_taskmgr(window, cx);
                     });
-                }),
-        ))
+                });
+            if stack_wide_setting_row(column_w) {
+                v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap_2()
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .min_w_0()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(p.text_primary)
+                                    .child(s.settings_escape_hatch_title),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(p.text_muted)
+                                    .child(s.settings_escape_hatch_desc),
+                            ),
+                    )
+                    .child(div().pt_0p5().child(open_btn))
+                    .into_any_element()
+            } else {
+                setting_row(
+                    s.settings_escape_hatch_title,
+                    s.settings_escape_hatch_desc,
+                    p,
+                    open_btn,
+                )
+                .into_any_element()
+            }
+        })
         .child(Divider::horizontal().color(p.divider))
         // Section C: Optional Helper Service (`rustmgr-svc`)
         .child(
             v_flex()
                 .w_full()
+                .min_w_0()
                 .gap_2()
                 .child(
                     h_flex()
                         .w_full()
+                        .min_w_0()
                         .items_center()
                         .justify_between()
                         .gap_3()
                         .child(
                             div()
-                                .flex_shrink_0()
+                                .flex_1()
+                                .min_w_0()
                                 .text_size(px(13.0))
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .text_color(p.text_primary)
@@ -1055,6 +1257,8 @@ fn render_system_integration_card(
                 )
                 .child(
                     div()
+                        .w_full()
+                        .min_w_0()
                         .text_size(px(11.5))
                         .text_color(p.text_muted)
                         .child(s.settings_helper_svc_desc),
@@ -1103,6 +1307,7 @@ fn integration_status_pill(
 ) -> impl IntoElement {
     h_flex()
         .id(id)
+        .flex_shrink_0()
         .min_w_0()
         .max_w(px(300.0))
         .overflow_hidden()
@@ -1132,6 +1337,7 @@ fn integration_status_pill(
 fn render_style_preview_card(
     app: &RustMgrApp,
     style: ThemeStyle,
+    card_w: f32,
     active_palette: &ThemePalette,
     app_entity: Entity<RustMgrApp>,
 ) -> impl IntoElement {
@@ -1148,6 +1354,9 @@ fn render_style_preview_card(
 
     v_flex()
         .id(id)
+        .w(px(card_w))
+        .flex_shrink_0()
+        .min_w_0()
         .p_3()
         .gap_2p5()
         .rounded(active_palette.radius_surface)
@@ -1181,6 +1390,7 @@ fn render_style_preview_card(
             h_flex()
                 .h(px(64.0))
                 .w_full()
+                .flex_shrink_0()
                 .rounded(preview.radius_control)
                 .bg(preview.canvas_bg)
                 .border_1()
@@ -1284,9 +1494,13 @@ fn render_style_preview_card(
         )
         .child(
             v_flex()
+                .w_full()
+                .min_w_0()
                 .gap(px(2.0))
                 .child(
                     h_flex()
+                        .w_full()
+                        .min_w_0()
                         .items_center()
                         .justify_between()
                         .child(
@@ -1306,6 +1520,8 @@ fn render_style_preview_card(
                 )
                 .child(
                     div()
+                        .w_full()
+                        .min_w_0()
                         .text_size(px(11.5))
                         .text_color(active_palette.text_muted)
                         .child(style.description_i18n(lang)),
@@ -1321,9 +1537,10 @@ fn setting_row(
 ) -> impl IntoElement {
     h_flex()
         .w_full()
+        .min_w_0()
         .items_center()
         .justify_between()
-        .gap_6()
+        .gap_4()
         .child(
             v_flex()
                 .flex_1()
@@ -1331,6 +1548,8 @@ fn setting_row(
                 .gap(px(2.0))
                 .child(
                     div()
+                        .w_full()
+                        .min_w_0()
                         .text_size(px(13.0))
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(p.text_primary)
@@ -1338,6 +1557,8 @@ fn setting_row(
                 )
                 .child(
                     div()
+                        .w_full()
+                        .min_w_0()
                         .text_size(px(11.5))
                         .text_color(p.text_muted)
                         .child(subtitle),
@@ -1377,4 +1598,37 @@ fn shortcut_row(action: &'static str, keys: &'static str, p: &ThemePalette) -> i
                 .text_color(p.text_secondary)
                 .child(keys),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_column_widths_fit_two_style_cards_within_uniform_column() {
+        for (viewport_w, sidebar_w) in [
+            (720.0, 52.0),
+            (860.0, 228.0), // Minimum High-DPI window with expanded sidebar
+            (960.0, 228.0), // 1080p @ 200% DPI with expanded sidebar
+            (960.0, 52.0),  // 1080p @ 200% DPI with collapsed sidebar
+            (1080.0, 212.0),
+            (1280.0, 228.0), // 1080p @ 150% DPI with expanded sidebar
+            (1920.0, 212.0),
+        ] {
+            let (col_w, style_w) = settings_column_widths(viewport_w, sidebar_w);
+            assert!((320.0..=740.0).contains(&col_w));
+            // Two style cards + 12px gap + 32px card horizontal padding must never exceed `col_w`.
+            assert!(
+                style_w * 2.0 + 44.0 <= col_w + 0.01,
+                "style cards ({style_w}*2 + 44) overflowed uniform column ({col_w}) at viewport {viewport_w}"
+            );
+            assert!(col_w + 66.0 <= (viewport_w - sidebar_w).max(380.0) + 0.01);
+        }
+
+        // Shortcuts grid and wide Escape Hatch row adapt on narrow High-DPI columns.
+        assert_eq!(shortcuts_grid_cols(500.0), 1);
+        assert_eq!(shortcuts_grid_cols(540.0), 2);
+        assert!(stack_wide_setting_row(566.0));
+        assert!(!stack_wide_setting_row(666.0));
+    }
 }

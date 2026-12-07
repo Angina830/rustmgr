@@ -12,12 +12,12 @@ use gpui::{
 use gpui_component::animation::cubic_bezier;
 use gpui_component::divider::Divider;
 use gpui_component::progress::Progress;
-use gpui_component::scroll::ScrollableElement as _;
+use gpui_component::scroll::Scrollbar;
 use gpui_component::tab::{Tab, TabBar};
 use gpui_component::{Sizable as _, h_flex, v_flex};
 use sys_core::telemetry::{DEFAULT_HISTORY_CAPACITY, PhysicalDiskTelemetry};
 
-use crate::app::{CpuChartView, PerfResource, RustMgrApp};
+use crate::app::{CpuChartView, PerfResource, RustMgrApp, ScrollTarget};
 use crate::assets::{TabularStyled as _, tabular_font_features};
 use crate::components::charts::{
     ChartConfig, ChartValueFormatter, area_chart, auto_scale_max, sparkline,
@@ -72,8 +72,21 @@ fn disk_drive_letters(disk_name: &str) -> Vec<char> {
         .collect()
 }
 
-const PERF_RAIL_WIDTH: f32 = 252.0;
+const PERF_RAIL_WIDTH_WIDE: f32 = 252.0;
+const PERF_RAIL_WIDTH_COMPACT: f32 = 204.0;
 const PERF_DETAIL_HPAD: f32 = 52.0; // pl_6 (24px) + pr(28px)
+
+/// Responsive width for the left Performance resource rail so 1080p @ 200% DPI (`960×540`)
+/// reclaims extra horizontal room for charts and grids while desktop widths keep full 252px.
+#[must_use]
+fn perf_rail_width(viewport_w: f32, sidebar_w: f32) -> f32 {
+    let content_w = (viewport_w - sidebar_w).max(320.0);
+    if content_w < 780.0 {
+        PERF_RAIL_WIDTH_COMPACT
+    } else {
+        PERF_RAIL_WIDTH_WIDE
+    }
+}
 
 /// Responsive column count for the 5 GPU engine meters so Russian & English labels
 /// (`Копирование`, `Декод видео`, `Кодир. видео`, `Вычисления`) never truncate to 4-letter stubs.
@@ -132,54 +145,72 @@ pub fn render_performance_view(
     let p = &app.palette;
     let resource = app.perf_resource.clone();
     let res_key = resource.anim_key();
-    let detail_w = (f32::from(window.viewport_size().width)
-        - app.animated_sidebar_width()
-        - PERF_RAIL_WIDTH
-        - PERF_DETAIL_HPAD)
-        .max(240.0);
+    let viewport_w = f32::from(window.viewport_size().width);
+    let sidebar_w = app.animated_sidebar_width();
+    let rail_w = perf_rail_width(viewport_w, sidebar_w);
+    let detail_w = (viewport_w - sidebar_w - rail_w - PERF_DETAIL_HPAD).max(240.0);
 
     h_flex()
         .size_full()
         .bg(p.panel_bg)
         .overflow_hidden()
-        .child(render_resource_rail(app, p, cx))
+        .child(render_resource_rail(app, rail_w, p, cx))
         .child(
             div()
-                .id(("perf-detail-scroll", res_key))
+                .relative()
                 .flex_1()
                 .min_w_0()
                 .h_full()
-                .overflow_y_scrollbar()
+                .overflow_hidden()
+                .on_scroll_wheel(cx.listener(|this, ev, window, cx| {
+                    this.handle_smooth_wheel(ScrollTarget::PerfDetail, ev, window, cx);
+                }))
                 .child(
                     div()
-                        .w_full()
-                        .pl_6()
-                        .pr(px(28.0))
-                        .py_5()
-                        .child(match &resource {
-                            PerfResource::Cpu => {
-                                render_cpu_detail(app, detail_w, p, cx).into_any_element()
-                            }
-                            PerfResource::Memory => {
-                                render_memory_detail(app, detail_w, p).into_any_element()
-                            }
-                            PerfResource::Disk(name) => {
-                                render_disk_detail(app, name, detail_w, p).into_any_element()
-                            }
-                            PerfResource::Network(luid) => {
-                                render_network_detail(app, *luid, detail_w, p).into_any_element()
-                            }
-                            PerfResource::Gpu(idx) => {
-                                render_gpu_detail(app, *idx, detail_w, p).into_any_element()
-                            }
+                        .id(("perf-detail-scroll", res_key))
+                        .size_full()
+                        .overflow_y_scroll()
+                        .map(|mut el| {
+                            el.style().restrict_scroll_to_axis = Some(true);
+                            el
                         })
-                        .with_animation(
-                            ("perf-pane-enter", res_key),
-                            Animation::new(Duration::from_millis(160))
-                                .with_easing(cubic_bezier(0.22, 1.0, 0.36, 1.0)),
-                            |el, delta| el.opacity(0.65 + 0.35 * delta).mt(px((1.0 - delta) * 5.0)),
+                        .track_scroll(&app.perf_detail_scroll_handle)
+                        .child(
+                            div()
+                                .w_full()
+                                .pl_6()
+                                .pr(px(28.0))
+                                .py_5()
+                                .child(match &resource {
+                                    PerfResource::Cpu => {
+                                        render_cpu_detail(app, detail_w, p, cx).into_any_element()
+                                    }
+                                    PerfResource::Memory => {
+                                        render_memory_detail(app, detail_w, p).into_any_element()
+                                    }
+                                    PerfResource::Disk(name) => {
+                                        render_disk_detail(app, name, detail_w, p)
+                                            .into_any_element()
+                                    }
+                                    PerfResource::Network(luid) => {
+                                        render_network_detail(app, *luid, detail_w, p)
+                                            .into_any_element()
+                                    }
+                                    PerfResource::Gpu(idx) => {
+                                        render_gpu_detail(app, *idx, detail_w, p).into_any_element()
+                                    }
+                                })
+                                .with_animation(
+                                    ("perf-pane-enter", res_key),
+                                    Animation::new(Duration::from_millis(160))
+                                        .with_easing(cubic_bezier(0.22, 1.0, 0.36, 1.0)),
+                                    |el, delta| {
+                                        el.opacity(0.65 + 0.35 * delta).mt(px((1.0 - delta) * 5.0))
+                                    },
+                                ),
                         ),
-                ),
+                )
+                .child(Scrollbar::vertical(&app.perf_detail_scroll_handle)),
         )
 }
 
@@ -259,7 +290,10 @@ fn render_rail_item(
         .cursor_pointer()
         .hover(|s| if active { s } else { s.bg(p.row_hover_bg) })
         .on_click(cx.listener(move |this, _, _, cx| {
-            this.perf_resource = resource.clone();
+            if this.perf_resource != resource {
+                this.perf_resource = resource.clone();
+                this.reset_scroll_to_top(ScrollTarget::PerfDetail);
+            }
             cx.notify();
         }))
         .when(active && p.use_left_nav_pill, |el| {
@@ -330,6 +364,7 @@ fn render_rail_item(
 
 fn render_resource_rail(
     app: &RustMgrApp,
+    rail_w: f32,
     p: &ThemePalette,
     cx: &mut Context<RustMgrApp>,
 ) -> impl IntoElement {
@@ -601,15 +636,30 @@ fn render_resource_rail(
     }
 
     div()
-        .id("perf-resource-rail")
-        .w(px(PERF_RAIL_WIDTH))
+        .relative()
+        .w(px(rail_w))
         .flex_shrink_0()
         .h_full()
         .bg(p.sidebar_bg.alpha(0.65))
         .border_r_1()
         .border_color(p.border_subtle)
-        .overflow_y_scrollbar()
-        .child(list)
+        .overflow_hidden()
+        .on_scroll_wheel(cx.listener(|this, ev, window, cx| {
+            this.handle_smooth_wheel(ScrollTarget::PerfRail, ev, window, cx);
+        }))
+        .child(
+            div()
+                .id("perf-resource-rail")
+                .size_full()
+                .overflow_y_scroll()
+                .map(|mut el| {
+                    el.style().restrict_scroll_to_axis = Some(true);
+                    el
+                })
+                .track_scroll(&app.perf_rail_scroll_handle)
+                .child(list),
+        )
+        .child(Scrollbar::vertical(&app.perf_rail_scroll_handle))
 }
 
 fn render_cpu_detail(
@@ -2074,5 +2124,10 @@ mod tests {
         assert_eq!(per_core_grid_cols(24, 368.0), 3);
         assert_eq!(per_core_grid_cols(24, 904.0), 6);
         assert_eq!(per_core_grid_cols(4, 904.0), 2);
+
+        // High-DPI (1080p @ 200% = 960px logical, 1080p @ 150% = 1280px logical) rail width
+        assert_eq!(perf_rail_width(960.0, 228.0), PERF_RAIL_WIDTH_COMPACT);
+        assert_eq!(perf_rail_width(960.0, 52.0), PERF_RAIL_WIDTH_WIDE);
+        assert_eq!(perf_rail_width(1280.0, 228.0), PERF_RAIL_WIDTH_WIDE);
     }
 }

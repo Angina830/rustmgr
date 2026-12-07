@@ -25,13 +25,15 @@ use sys_core::ifeo::{
     is_ifeo_invocation, query_ifeo_status, strip_ifeo_args,
 };
 use sys_core::inspector::{
-    FileLockerInfo, HandleScanResult, ModuleInfo, PebInfo, SignatureStatus, SocketEntry,
-    ThreadCpuSample, ThreadInfo, TokenInfo, enumerate_process_handles, enumerate_process_modules,
-    enumerate_process_sockets, enumerate_process_threads, find_file_lockers, find_sockets_by_port,
-    global_signature_cache, inspect_peb, inspect_token, parse_port_query, resume_thread,
-    suspend_thread, terminate_thread,
+    DumpKind, FileLockerInfo, HandleScanResult, MemoryMapResult, ModuleInfo, PebInfo,
+    SignatureStatus, SocketEntry, ThreadCpuSample, ThreadInfo, TokenInfo, default_dump_path,
+    enumerate_process_handles, enumerate_process_modules, enumerate_process_sockets,
+    enumerate_process_threads, find_file_lockers, find_sockets_by_port, global_signature_cache,
+    inspect_memory_map, inspect_peb, inspect_token, parse_port_query, resume_thread,
+    suspend_thread, terminate_thread, write_process_minidump,
 };
 use sys_core::poller::{PollerConfig, TelemetryPoller};
+use sys_core::process::metadata::{get_or_request_icon_for_path, set_icon_ready_callback};
 use sys_core::process::{
     ProcessInfo, ProcessKey, ProcessPriority, ProcessSearcher, ProcessSortColumn, SortDirection,
     get_affinity, get_priority, is_windows_explorer, kill_process, kill_process_tree,
@@ -53,7 +55,7 @@ use sys_core::startup::{
 use sys_core::win32::privilege::{ElevationOutcome, relaunch_current_exe_elevated};
 
 use crate::assets::{AppIcon, TabularStyled as _, tabular_font_features};
-use crate::format::{format_count, format_percent_int, format_uptime};
+use crate::format::{format_bytes, format_count, format_percent_int, format_uptime};
 use crate::i18n::{Language, priority_label_i18n, tr};
 use crate::icons::IconCache;
 use crate::process_model::{
@@ -463,6 +465,7 @@ pub enum InspectorTab {
     Modules,
     Network,
     Handles,
+    Memory,
 }
 
 /// Object type filter chips inside the Inspector Handles tab.
@@ -474,6 +477,18 @@ pub enum HandleTypeFilter {
     Key,
     Sync,
     Other,
+}
+
+/// Region category filter chips inside the Inspector Memory Map tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum MemoryRegionFilter {
+    #[default]
+    All,
+    /// Suspicious `RWX` or unbacked executable pages.
+    Alerts,
+    Image,
+    Private,
+    Mapped,
 }
 
 /// Asynchronous loading state for each section of the Deep Process Inspector.
@@ -497,6 +512,7 @@ pub struct InspectorState {
     pub modules_gen: u64,
     pub sockets_gen: u64,
     pub handles_gen: u64,
+    pub memory_gen: u64,
     pub peb: LoadState<PebInfo>,
     pub token: LoadState<TokenInfo>,
     pub threads: LoadState<Vec<ThreadInfo>>,
@@ -506,19 +522,22 @@ pub struct InspectorState {
     pub sockets: LoadState<Vec<SocketEntry>>,
     pub handles: LoadState<HandleScanResult>,
     pub handle_filter: HandleTypeFilter,
+    pub memory_map: LoadState<MemoryMapResult>,
+    pub memory_filter: MemoryRegionFilter,
     pub env_expanded: bool,
     pub privs_expanded: bool,
 }
 
 impl InspectorState {
     /// Resets per-process payload data for a newly selected process while preserving the
-    /// user's chosen inspector tab and handle filter, invalidating all in-flight per-tab loads.
+    /// user's chosen inspector tab and filter chips, invalidating all in-flight per-tab loads.
     pub fn reset_for_target(&mut self, key: Option<ProcessKey>) {
         self.overview_gen = self.overview_gen.wrapping_add(1);
         self.threads_gen = self.threads_gen.wrapping_add(1);
         self.modules_gen = self.modules_gen.wrapping_add(1);
         self.sockets_gen = self.sockets_gen.wrapping_add(1);
         self.handles_gen = self.handles_gen.wrapping_add(1);
+        self.memory_gen = self.memory_gen.wrapping_add(1);
         self.target_key = key;
         self.peb = LoadState::Idle;
         self.token = LoadState::Idle;
@@ -528,8 +547,39 @@ impl InspectorState {
         self.modules_sig_verifying = false;
         self.sockets = LoadState::Idle;
         self.handles = LoadState::Idle;
+        self.memory_map = LoadState::Idle;
         self.env_expanded = false;
         self.privs_expanded = false;
+    }
+
+    /// Releases heavy per-tab payloads (`threads`, `modules`, `sockets`, `handles`, `memory_map`)
+    /// back to `LoadState::Idle` and invalidates in-flight background requests so closing the
+    /// inspector promptly frees memory instead of pinning large lists in RAM.
+    pub fn release_heavy_payloads(&mut self) {
+        self.threads_gen = self.threads_gen.wrapping_add(1);
+        self.modules_gen = self.modules_gen.wrapping_add(1);
+        self.sockets_gen = self.sockets_gen.wrapping_add(1);
+        self.handles_gen = self.handles_gen.wrapping_add(1);
+        self.memory_gen = self.memory_gen.wrapping_add(1);
+        self.threads = LoadState::Idle;
+        self.prev_thread_sample = None;
+        self.modules = LoadState::Idle;
+        self.modules_sig_verifying = false;
+        self.sockets = LoadState::Idle;
+        self.handles = LoadState::Idle;
+        self.memory_map = LoadState::Idle;
+    }
+
+    /// Releases the Handles payload when switching away from the Handles tab.
+    pub fn release_handles(&mut self) {
+        self.handles_gen = self.handles_gen.wrapping_add(1);
+        self.handles = LoadState::Idle;
+    }
+
+    /// Releases the Virtual Memory Map payload when switching away from the Memory tab.
+    pub fn release_memory(&mut self) {
+        self.memory_gen = self.memory_gen.wrapping_add(1);
+        self.memory_map = LoadState::Idle;
     }
 
     pub fn next_overview_gen(&mut self) -> u64 {
@@ -556,6 +606,18 @@ impl InspectorState {
         self.handles_gen = self.handles_gen.wrapping_add(1);
         self.handles_gen
     }
+
+    pub fn next_memory_gen(&mut self) -> u64 {
+        self.memory_gen = self.memory_gen.wrapping_add(1);
+        self.memory_gen
+    }
+}
+
+/// Returns `true` when `pid` is eligible for on-demand minidump export (excludes System Idle 0,
+/// System kernel PID 4, and the current `rustmgr` process itself).
+#[must_use]
+pub(crate) fn can_dump_process(pid: u32) -> bool {
+    pid > 4 && pid != std::process::id()
 }
 
 /// Shared mutable entity state for the `"Who locks this file?"` native `Dialog`.
@@ -585,6 +647,61 @@ impl RunTaskDialogState {
         }
         self.submitted = true;
         true
+    }
+}
+
+/// Identifies each vertically scrollable view/panel driven by the shared smooth mouse-wheel
+/// interpolator.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ScrollTarget {
+    Processes = 0,
+    LessDetails = 1,
+    PerfRail = 2,
+    PerfDetail = 3,
+    AppHistory = 4,
+    Startup = 5,
+    Users = 6,
+    Details = 7,
+    Services = 8,
+    Settings = 9,
+    Inspector = 10,
+    InspectorList = 11,
+}
+
+impl ScrollTarget {
+    const COUNT: usize = 12;
+    const ALL: [Self; Self::COUNT] = [
+        Self::Processes,
+        Self::LessDetails,
+        Self::PerfRail,
+        Self::PerfDetail,
+        Self::AppHistory,
+        Self::Startup,
+        Self::Users,
+        Self::Details,
+        Self::Services,
+        Self::Settings,
+        Self::Inspector,
+        Self::InspectorList,
+    ];
+}
+
+#[derive(Clone, Debug)]
+struct SmoothScrollState {
+    anim: ScalarAnim,
+    active: bool,
+    last_y: f32,
+    last_written_y: f32,
+}
+
+impl Default for SmoothScrollState {
+    fn default() -> Self {
+        Self {
+            anim: ScalarAnim::stationary(0.0),
+            active: false,
+            last_y: 0.0,
+            last_written_y: 0.0,
+        }
     }
 }
 
@@ -659,10 +776,18 @@ const PERF_CHART_FRAME_INTERVAL: Duration = Duration::from_millis(50);
 /// Compact ~180px core tiles advance only ~3 px/sec (~0.30 px/frame at 10 FPS — >3 frames
 /// per pixel), cutting 12–32 core tile tessellation CPU by ~3x with identical smoothness.
 const PERF_PER_CORE_FRAME_INTERVAL: Duration = Duration::from_millis(100);
+/// Frame pacing for Eco 1 FPS charts mode (discrete 1000ms redraws, zero smooth animation loop).
+const PERF_ECO_FRAME_INTERVAL: Duration = Duration::from_millis(1000);
 
 #[must_use]
-fn perf_chart_frame_interval(resource: &PerfResource, cpu_view: CpuChartView) -> Duration {
-    if matches!(resource, PerfResource::Cpu) && cpu_view == CpuChartView::PerCore {
+fn perf_chart_frame_interval(
+    resource: &PerfResource,
+    cpu_view: CpuChartView,
+    eco_1fps: bool,
+) -> Duration {
+    if eco_1fps {
+        PERF_ECO_FRAME_INTERVAL
+    } else if matches!(resource, PerfResource::Cpu) && cpu_view == CpuChartView::PerCore {
         PERF_PER_CORE_FRAME_INTERVAL
     } else {
         PERF_CHART_FRAME_INTERVAL
@@ -836,6 +961,7 @@ pub struct RustMgrApp {
     pub(crate) tick_interval_ms: f32,
     chart_scroll_head: f64,
     chart_last_frame_at: Instant,
+    last_eco_chart_sync: Instant,
     perf_chart_frame_scheduled: bool,
     pub(crate) perf_chart_cache: PerfChartCache,
     pub(crate) prefs: AppPreferences,
@@ -865,13 +991,16 @@ pub struct RustMgrApp {
     pub(crate) closing_inspector_snapshot: Option<ProcessInfo>,
     sidebar_width_anim: ScalarAnim,
     inspector_anim: ScalarAnim,
-    scroll_smooth_anim: ScalarAnim,
-    scroll_smooth_active: bool,
-    last_process_scroll_y: f32,
-    last_tween_written_y: f32,
+    smooth_scrolls: [SmoothScrollState; ScrollTarget::COUNT],
     pub(crate) resizing_column: Option<(ResizableColumn, f32, f32)>,
     pub(crate) scroll_handle: UniformListScrollHandle,
+    pub(crate) less_details_scroll_handle: ScrollHandle,
     pub(crate) table_hscroll_handle: ScrollHandle,
+    pub(crate) perf_rail_scroll_handle: ScrollHandle,
+    pub(crate) perf_detail_scroll_handle: ScrollHandle,
+    pub(crate) settings_scroll_handle: ScrollHandle,
+    pub(crate) inspector_scroll_handle: ScrollHandle,
+    pub(crate) inspector_list_scroll_handle: UniformListScrollHandle,
     pub(crate) icon_cache: IconCache,
     pub(crate) is_paused: bool,
 
@@ -952,6 +1081,21 @@ impl RustMgrApp {
                     cx.notify();
                 });
                 if updated.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        // Coalesced repaint wake when lazily requested visible-row shell icons finish extracting.
+        let (icon_wake_tx, icon_wake_rx) = flume::bounded::<()>(1);
+        set_icon_ready_callback(Some(Arc::new(move || {
+            let _ = icon_wake_tx.try_send(());
+        })));
+        cx.spawn(async move |this, cx| {
+            while icon_wake_rx.recv_async().await.is_ok() {
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    set_icon_ready_callback(None);
                     break;
                 }
             }
@@ -1053,6 +1197,7 @@ impl RustMgrApp {
             tick_interval_ms: poll_ms as f32,
             chart_scroll_head: (initial_seq - 1.0).max(0.0),
             chart_last_frame_at: now_init,
+            last_eco_chart_sync: now_init,
             perf_chart_frame_scheduled: false,
             perf_chart_cache: PerfChartCache::default(),
             prefs,
@@ -1082,13 +1227,16 @@ impl RustMgrApp {
             closing_inspector_snapshot: None,
             sidebar_width_anim: ScalarAnim::stationary(initial_sidebar_w),
             inspector_anim: ScalarAnim::stationary(0.0),
-            scroll_smooth_anim: ScalarAnim::stationary(0.0),
-            scroll_smooth_active: false,
-            last_process_scroll_y: 0.0,
-            last_tween_written_y: 0.0,
+            smooth_scrolls: std::array::from_fn(|_| SmoothScrollState::default()),
             resizing_column: None,
             scroll_handle: UniformListScrollHandle::new(),
+            less_details_scroll_handle: ScrollHandle::new(),
             table_hscroll_handle: ScrollHandle::new(),
+            perf_rail_scroll_handle: ScrollHandle::new(),
+            perf_detail_scroll_handle: ScrollHandle::new(),
+            settings_scroll_handle: ScrollHandle::new(),
+            inspector_scroll_handle: ScrollHandle::new(),
+            inspector_list_scroll_handle: UniformListScrollHandle::new(),
             icon_cache: IconCache::new(),
             is_paused: false,
             settings_category: SettingsCategory::All,
@@ -1162,7 +1310,7 @@ impl RustMgrApp {
         self.chart_last_frame_at = now;
 
         let seq = self.snapshot.sequence as f64;
-        if seq <= 1.0 {
+        if seq <= 1.0 || self.prefs.eco_charts_1fps {
             self.chart_scroll_head = seq;
             return;
         }
@@ -1191,7 +1339,7 @@ impl RustMgrApp {
     /// Returns the continuous scroll lag in sample units (`0.0..=2.0`) for `charts.rs`.
     #[must_use]
     pub(crate) fn chart_scroll_lag(&self) -> f32 {
-        if self.is_paused || self.snapshot.sequence <= 1 {
+        if self.is_paused || self.prefs.eco_charts_1fps || self.snapshot.sequence <= 1 {
             return 0.0;
         }
         let seq = self.snapshot.sequence as f64;
@@ -1350,47 +1498,96 @@ impl RustMgrApp {
         }
     }
 
-    /// Smoothly eases discrete mouse-wheel scrolling on the Processes table without double-scrolling
-    /// or bouncing at the top/bottom boundaries.
-    pub(crate) fn handle_smooth_process_wheel(
+    /// Resolves the underlying `ScrollHandle` for any smoothly scrolled panel or list.
+    fn scroll_base_handle(&self, target: ScrollTarget) -> ScrollHandle {
+        match target {
+            ScrollTarget::Processes => self.scroll_handle.0.borrow().base_handle.clone(),
+            ScrollTarget::LessDetails => self.less_details_scroll_handle.clone(),
+            ScrollTarget::PerfRail => self.perf_rail_scroll_handle.clone(),
+            ScrollTarget::PerfDetail => self.perf_detail_scroll_handle.clone(),
+            ScrollTarget::AppHistory => self
+                .app_history_scroll_handle
+                .0
+                .borrow()
+                .base_handle
+                .clone(),
+            ScrollTarget::Startup => self.startup_scroll_handle.0.borrow().base_handle.clone(),
+            ScrollTarget::Users => self.users_scroll_handle.0.borrow().base_handle.clone(),
+            ScrollTarget::Details => self.details_scroll_handle.0.borrow().base_handle.clone(),
+            ScrollTarget::Services => self.services_scroll_handle.0.borrow().base_handle.clone(),
+            ScrollTarget::Settings => self.settings_scroll_handle.clone(),
+            ScrollTarget::Inspector => self.inspector_scroll_handle.clone(),
+            ScrollTarget::InspectorList => self
+                .inspector_list_scroll_handle
+                .0
+                .borrow()
+                .base_handle
+                .clone(),
+        }
+    }
+
+    /// Smoothly eases discrete mouse-wheel scrolling on any tab or scrollable panel without
+    /// double-scrolling, horizontal drift, or bouncing at the top/bottom boundaries.
+    pub(crate) fn handle_smooth_wheel(
         &mut self,
+        target: ScrollTarget,
         ev: &ScrollWheelEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Trackpad pixel scrolls are already silky smooth; ease discrete mouse-wheel line steps.
-        if !matches!(ev.delta, ScrollDelta::Lines(_)) {
-            self.scroll_smooth_active = false;
+        let pixel_delta = ev.delta.pixel_delta(window.line_height());
+        let delta_x = f32::from(pixel_delta.x);
+        let delta_y = f32::from(pixel_delta.y);
+
+        let idx = target as usize;
+        // Shift+Wheel or predominantly horizontal trackpad gestures are horizontal scrolls.
+        if ev.modifiers.shift || (delta_x.abs() >= 0.5 && delta_x.abs() > delta_y.abs()) {
+            self.smooth_scrolls[idx].active = false;
+            if target == ScrollTarget::Processes && ev.modifiers.shift && delta_x.abs() < 0.5 {
+                self.scroll_process_table_horizontally(delta_y, cx);
+                cx.stop_propagation();
+            }
             return;
         }
-        let delta_y = f32::from(ev.delta.pixel_delta(window.line_height()).y);
+
+        // Prevent vertical mouse-wheel events from bubbling into `process-table-hscroll`.
+        if target == ScrollTarget::Processes && delta_y.abs() >= 0.5 {
+            cx.stop_propagation();
+        }
+
+        // Trackpad pixel scrolls are already silky smooth; ease discrete mouse-wheel line steps.
+        if !matches!(ev.delta, ScrollDelta::Lines(_)) {
+            self.smooth_scrolls[idx].active = false;
+            return;
+        }
         if !delta_y.is_finite() || delta_y.abs() < 0.5 {
             return;
         }
 
-        let base = self.scroll_handle.0.borrow().base_handle.clone();
+        let base = self.scroll_base_handle(target);
         let offset = base.offset();
         let max_y = f32::from(base.max_offset().height).max(0.0);
 
+        let state = &mut self.smooth_scrolls[idx];
         let Some((pre_y, target_y)) = compute_smooth_wheel_target(
-            self.scroll_smooth_active,
-            self.scroll_smooth_anim.value(),
-            self.scroll_smooth_anim.to,
-            self.last_process_scroll_y,
+            state.active,
+            state.anim.value(),
+            state.anim.to,
+            state.last_y,
             delta_y,
             max_y,
         ) else {
             // Already clamped at the top or bottom boundary (or list doesn't overflow) —
             // keep native clamped offset without bouncing.
-            self.scroll_smooth_active = false;
-            self.last_process_scroll_y = f32::from(offset.y).clamp(-max_y, 0.0);
+            state.active = false;
+            state.last_y = f32::from(offset.y).clamp(-max_y, 0.0);
             return;
         };
 
         base.set_offset(point(offset.x, px(pre_y)));
-        self.last_tween_written_y = pre_y;
-        self.scroll_smooth_anim = ScalarAnim::between(pre_y, target_y, 130.0);
-        self.scroll_smooth_active = true;
+        state.last_written_y = pre_y;
+        state.anim = ScalarAnim::between(pre_y, target_y, 130.0);
+        state.active = true;
         // NOTE: Never call `window.request_animation_frame()` here! In GPUI 0.2.2,
         // `request_animation_frame()` calls `window.current_view()`, which panics outside
         // `request_layout`/`prepaint`/`paint` (debug_assert in debug, Option::unwrap in release).
@@ -1398,16 +1595,50 @@ impl RustMgrApp {
         cx.notify();
     }
 
-    /// Cancels any active smooth-wheel tween and resets the Processes table scroll position to top.
-    fn reset_process_scroll_to_top(&mut self) {
-        self.scroll_smooth_active = false;
-        self.last_process_scroll_y = 0.0;
-        self.last_tween_written_y = 0.0;
-        let base = self.scroll_handle.0.borrow().base_handle.clone();
+    /// Translates `Shift + Wheel` on the Processes table into clamped horizontal scrolling
+    /// while `restrict_scroll_to_axis` blocks accidental horizontal drift on vertical wheel ticks.
+    pub(crate) fn scroll_process_table_horizontally(
+        &mut self,
+        delta_x: f32,
+        cx: &mut Context<Self>,
+    ) {
+        if !delta_x.is_finite() || delta_x.abs() < 0.5 {
+            return;
+        }
+        let max_x = f32::from(self.table_hscroll_handle.max_offset().width).max(0.0);
+        if max_x <= 0.5 {
+            return;
+        }
+        let cur = self.table_hscroll_handle.offset();
+        let next_x = (f32::from(cur.x) + delta_x).clamp(-max_x, 0.0);
+        if (next_x - f32::from(cur.x)).abs() >= 0.5 {
+            self.table_hscroll_handle
+                .set_offset(point(px(next_x), cur.y));
+            cx.notify();
+        }
+    }
+
+    /// Cancels any active smooth-wheel tween and resets the given scroll container back to top.
+    pub(crate) fn reset_scroll_to_top(&mut self, target: ScrollTarget) {
+        let state = &mut self.smooth_scrolls[target as usize];
+        state.active = false;
+        state.last_y = 0.0;
+        state.last_written_y = 0.0;
+        let base = self.scroll_base_handle(target);
         let offset = base.offset();
         base.set_offset(point(offset.x, px(0.0)));
-        self.scroll_handle
-            .scroll_to_item(0, gpui::ScrollStrategy::Top);
+        if target == ScrollTarget::Processes {
+            self.scroll_handle
+                .scroll_to_item(0, gpui::ScrollStrategy::Top);
+        } else if target == ScrollTarget::InspectorList {
+            self.inspector_list_scroll_handle
+                .scroll_to_item(0, gpui::ScrollStrategy::Top);
+        }
+    }
+
+    /// Cancels any active smooth-wheel tween and resets the Processes table scroll position to top.
+    fn reset_process_scroll_to_top(&mut self) {
+        self.reset_scroll_to_top(ScrollTarget::Processes);
     }
 
     /// Starts an interactive column width drag operation.
@@ -1451,13 +1682,20 @@ impl RustMgrApp {
         cx.notify();
     }
 
+    /// Cancels all active smooth-wheel tweens (e.g., when switching tabs or toggling Less Details).
+    fn cancel_all_smooth_scrolls(&mut self) {
+        for state in &mut self.smooth_scrolls {
+            state.active = false;
+        }
+    }
+
     pub(crate) fn set_active_tab(&mut self, tab: ActiveTab, cx: &mut Context<Self>) {
         if self.prefs.less_details {
             self.prefs.less_details = false;
             self.prefs.save();
         }
         if self.active_tab != tab {
-            self.scroll_smooth_active = false;
+            self.cancel_all_smooth_scrolls();
             if !self.extra_search_query.is_empty() {
                 self.extra_search_query = SharedString::default();
                 self.extra_search_clear_pending = true;
@@ -1552,6 +1790,25 @@ impl RustMgrApp {
 
     pub(crate) fn toggle_pause(&mut self, cx: &mut Context<Self>) {
         self.set_paused(!self.is_paused, cx);
+    }
+
+    /// Toggles Eco 1 FPS chart mode (1000ms snapped updates without 20–30 FPS animation loops).
+    pub(crate) fn set_eco_charts_1fps(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.prefs.eco_charts_1fps == enabled {
+            return;
+        }
+        self.prefs.eco_charts_1fps = enabled;
+        self.prefs.save();
+        let seq = self.snapshot.sequence as f64;
+        self.chart_last_frame_at = Instant::now();
+        if enabled {
+            self.chart_scroll_head = seq;
+            self.perf_chart_cache.sync_from(&self.snapshot);
+            self.last_eco_chart_sync = Instant::now();
+        } else {
+            self.chart_scroll_head = (seq - 1.0).max(0.0);
+        }
+        cx.notify();
     }
 
     pub(crate) fn set_poll_interval(
@@ -1657,6 +1914,22 @@ impl RustMgrApp {
         .detach();
     }
 
+    /// Resolves a process's GPUI `RenderImage` icon, requesting lazy background STA extraction
+    /// via `sys_core::process::metadata` only when the row is actually rendered on screen.
+    pub(crate) fn resolve_process_icon(
+        &mut self,
+        proc: &ProcessInfo,
+        window: &mut Window,
+    ) -> Option<Arc<gpui::RenderImage>> {
+        let meta = proc.metadata.as_deref()?;
+        if let Some(ic) = meta.icon.as_ref() {
+            return self.icon_cache.get_or_insert(ic, window);
+        }
+        let exe_path = meta.exe_path.as_deref()?;
+        let ic = get_or_request_icon_for_path(exe_path)?;
+        self.icon_cache.get_or_insert(&ic, window)
+    }
+
     /// Synchronizes deep inspector background loads with the current selection & active inspector tab.
     pub(crate) fn sync_inspector_for_selection(&mut self, cx: &mut Context<Self>) {
         let key = self.selected_process;
@@ -1701,6 +1974,11 @@ impl RustMgrApp {
                     self.load_inspector_handles(pid, cx);
                 }
             }
+            InspectorTab::Memory => {
+                if matches!(self.inspector.memory_map, LoadState::Idle) {
+                    self.load_inspector_memory(pid, cx);
+                }
+            }
         }
     }
 
@@ -1709,8 +1987,26 @@ impl RustMgrApp {
         if self.inspector.active_tab == tab {
             return;
         }
+        let prev = self.inspector.active_tab;
+        if prev == InspectorTab::Handles {
+            self.inspector.release_handles();
+        } else if prev == InspectorTab::Memory {
+            self.inspector.release_memory();
+        }
         self.inspector.active_tab = tab;
+        self.reset_scroll_to_top(ScrollTarget::Inspector);
+        self.reset_scroll_to_top(ScrollTarget::InspectorList);
         self.sync_inspector_for_selection(cx);
+        cx.notify();
+    }
+
+    /// Updates the Memory Map filter chip and resets the virtualized inspector list to the top.
+    pub(crate) fn set_memory_filter(&mut self, filter: MemoryRegionFilter, cx: &mut Context<Self>) {
+        if self.inspector.memory_filter == filter {
+            return;
+        }
+        self.inspector.memory_filter = filter;
+        self.reset_scroll_to_top(ScrollTarget::InspectorList);
         cx.notify();
     }
 
@@ -1728,6 +2024,7 @@ impl RustMgrApp {
             InspectorTab::Modules => self.load_inspector_modules(pid, cx),
             InspectorTab::Network => self.load_inspector_sockets(pid, cx),
             InspectorTab::Handles => self.load_inspector_handles(pid, cx),
+            InspectorTab::Memory => self.load_inspector_memory(pid, cx),
         }
         cx.notify();
     }
@@ -1855,47 +2152,60 @@ impl RustMgrApp {
         self.inspector.modules = LoadState::Loading;
         self.inspector.modules_sig_verifying = false;
 
+        // Enumerate loaded modules only (populating any already-cached signatures); do NOT
+        // automatically invoke `WinVerifyTrust` / `CryptCATAdmin` across 200+ DLLs on tab open,
+        // which avoids pulling 10–15 MB of Windows `.cat` catalog index into Working Set until
+        // the user explicitly clicks "Verify Signatures".
         cx.spawn(async move |this, cx| {
             let enum_res = cx
                 .background_executor()
                 .spawn(async move { enumerate_process_modules(pid) })
                 .await;
 
-            let pending_paths: Vec<(usize, PathBuf)> = match this.update(cx, |app, cx| {
+            let _ = this.update(cx, |app, cx| {
                 if app.inspector.modules_gen != req_gen {
-                    return Vec::new();
+                    return;
                 }
                 match enum_res {
                     Ok(mods) => {
-                        let pending: Vec<(usize, PathBuf)> = mods
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, m)| matches!(m.signature, SignatureStatus::Pending))
-                            .map(|(i, m)| (i, m.path.clone()))
-                            .collect();
                         app.inspector.modules = LoadState::Loaded(mods);
-                        app.inspector.modules_sig_verifying = !pending.is_empty();
-                        cx.notify();
-                        pending
+                        app.inspector.modules_sig_verifying = false;
                     }
                     Err(e) => {
                         app.inspector.modules = map_sys_err(e);
                         app.inspector.modules_sig_verifying = false;
-                        cx.notify();
-                        Vec::new()
                     }
                 }
-            }) {
-                Ok(p) => p,
-                Err(_) => return,
-            };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
 
-            if pending_paths.is_empty() {
-                return;
-            }
+    /// Runs on-demand Authenticode signature verification across all unverified loaded modules
+    /// off the UI thread in small streaming batches.
+    pub(crate) fn verify_inspector_module_signatures(&mut self, cx: &mut Context<Self>) {
+        if self.inspector.modules_sig_verifying {
+            return;
+        }
+        let pending_paths: Vec<(usize, PathBuf)> = match &self.inspector.modules {
+            LoadState::Loaded(mods) => mods
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| matches!(m.signature, SignatureStatus::Pending))
+                .map(|(i, m)| (i, m.path.clone()))
+                .collect(),
+            _ => return,
+        };
+        if pending_paths.is_empty() {
+            return;
+        }
 
-            // Verify uncached DLL digital signatures off-UI in small streaming batches so UI stays
-            // responsive and updates progressively without blocking.
+        let req_gen = self.inspector.modules_gen;
+        self.inspector.modules_sig_verifying = true;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
             let (sig_tx, sig_rx) = flume::bounded::<Vec<(usize, SignatureStatus)>>(8);
             cx.background_executor()
                 .spawn(async move {
@@ -1981,6 +2291,25 @@ impl RustMgrApp {
                     return;
                 }
                 app.inspector.handles = map_sys_result(res);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn load_inspector_memory(&mut self, pid: u32, cx: &mut Context<Self>) {
+        let req_gen = self.inspector.next_memory_gen();
+        self.inspector.memory_map = LoadState::Loading;
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { inspect_memory_map(pid) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.inspector.memory_gen != req_gen {
+                    return;
+                }
+                app.inspector.memory_map = map_sys_result(res);
                 cx.notify();
             });
         })
@@ -2427,7 +2756,7 @@ impl RustMgrApp {
         if self.prefs.less_details == less {
             return;
         }
-        self.scroll_smooth_active = false;
+        self.cancel_all_smooth_scrolls();
         self.prefs.less_details = less;
         if less {
             self.active_tab = ActiveTab::Processes;
@@ -3158,6 +3487,65 @@ impl RustMgrApp {
             window,
             cx,
         );
+    }
+
+    /// Exports an on-demand Windows `.dmp` minidump (`DumpKind::Mini` or `DumpKind::Full`)
+    /// completely off the UI thread via `dbghelp.dll`, reporting progress and saved path/size.
+    pub(crate) fn action_create_dump(
+        &mut self,
+        pid: u32,
+        name: String,
+        kind: DumpKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let s = tr(self.prefs.language);
+        if !can_dump_process(pid) {
+            self.notify_error(
+                format!("{}: {name} (PID {pid})", s.notif_dump_failed),
+                window,
+                cx,
+            );
+            return;
+        }
+        self.notify_subtle_info(
+            format!("{}: {name} (PID {pid})", s.notif_dump_starting),
+            window,
+            cx,
+        );
+        let window_handle = window.window_handle();
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    let out_path = default_dump_path(&name, pid, kind);
+                    write_process_minidump(pid, &out_path, kind)
+                })
+                .await;
+            let _ = cx.update_window(window_handle, |_, window, cx| {
+                let _ = this.update(cx, |app, cx| {
+                    let s = tr(app.prefs.language);
+                    match outcome {
+                        Ok(res) => {
+                            app.notify_info(
+                                format!(
+                                    "{}: {} ({})",
+                                    s.notif_dump_saved,
+                                    res.path.display(),
+                                    format_bytes(res.bytes_written)
+                                ),
+                                window,
+                                cx,
+                            );
+                        }
+                        Err(err) => {
+                            app.notify_error(format!("{}: {err}", s.notif_dump_failed), window, cx);
+                        }
+                    }
+                });
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn open_run_task_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -4396,54 +4784,68 @@ impl Render for RustMgrApp {
                 .update(cx, |inp, cx| inp.set_value("", window, cx));
         }
 
-        // Step 1: Advance smooth mouse-wheel scrolling if active (and yield immediately if the
-        // user dragged the scrollbar thumb away from our last written offset).
-        {
-            let base = self.scroll_handle.0.borrow().base_handle.clone();
+        // Step 1: Advance smooth mouse-wheel scrolling across all scrollable views (yielding
+        // immediately if the user dragged a scrollbar thumb away from our last written offset).
+        for target in ScrollTarget::ALL {
+            let base = self.scroll_base_handle(target);
             let cur = base.offset();
             let cur_y = f32::from(cur.y);
-            if self.scroll_smooth_active {
-                if (cur_y - self.last_tween_written_y).abs() > 2.0 {
+            let state = &mut self.smooth_scrolls[target as usize];
+            if state.active {
+                if (cur_y - state.last_written_y).abs() > 2.0 {
                     // External scroll (e.g., scrollbar drag or programmatic jump) took over.
-                    self.scroll_smooth_active = false;
-                    self.last_process_scroll_y = cur_y;
+                    state.active = false;
+                    state.last_y = cur_y;
                 } else {
                     let max_y = f32::from(base.max_offset().height).max(0.0);
-                    let y = self.scroll_smooth_anim.value().clamp(-max_y, 0.0);
+                    let y = state.anim.value().clamp(-max_y, 0.0);
                     base.set_offset(point(cur.x, px(y)));
-                    self.last_tween_written_y = y;
-                    self.last_process_scroll_y = y;
-                    if !self.scroll_smooth_anim.is_active() {
-                        self.scroll_smooth_active = false;
+                    state.last_written_y = y;
+                    state.last_y = y;
+                    if !state.anim.is_active() {
+                        state.active = false;
                     }
                 }
             } else {
-                self.last_process_scroll_y = cur_y;
+                state.last_y = cur_y;
             }
         }
 
         // Step 2: Advance phase-locked continuous oscilloscope head and sync cached chart series
-        // once per telemetry sequence when viewing Performance.
+        // once per telemetry sequence when viewing Performance (or at <= 1 FPS in Eco chart mode).
         if self.active_tab == ActiveTab::Performance && !self.prefs.less_details {
             self.advance_chart_scroll();
-            self.perf_chart_cache.sync_from(&self.snapshot);
+            if self.prefs.eco_charts_1fps {
+                if self.perf_chart_cache.sequence == 0
+                    || self.last_eco_chart_sync.elapsed() >= Duration::from_millis(950)
+                {
+                    self.perf_chart_cache.sync_from(&self.snapshot);
+                    self.last_eco_chart_sync = Instant::now();
+                }
+            } else {
+                self.perf_chart_cache.sync_from(&self.snapshot);
+            }
         }
 
         // Step 3: Recompute process projection (including active group expand/collapse animations).
         self.ensure_projected();
 
-        // Step 4: Clear closing inspector snapshot once close animation settles.
+        // Step 4: Clear closing inspector snapshot and release heavy per-tab payloads once close
+        // animation settles so closed inspector tabs never linger in RAM.
         if self.inspector_anim.to < 0.01 && !self.inspector_anim.is_active() {
             self.closing_inspector_snapshot = None;
+            if !self.prefs.show_process_inspector || self.selected_process.is_none() {
+                self.inspector.release_heavy_payloads();
+            }
         }
 
         // Step 5: Drive short interactive UI transitions at native refresh rate, while pacing
-        // continuous Performance oscilloscope scrolling at ~30 FPS so 165 Hz displays don't burn
-        // a full CPU core re-tessellating charts for 0.05px shifts.
+        // continuous Performance oscilloscope scrolling at 20/10 FPS — or 1 FPS in Eco chart mode.
+        let any_smooth_scroll = self.smooth_scrolls.iter().any(|s| s.active);
         let need_anim_frame = self.sidebar_width_anim.is_active()
             || self.inspector_anim.is_active()
             || !self.group_anims.is_empty()
-            || self.scroll_smooth_active;
+            || any_smooth_scroll;
         if need_anim_frame {
             window.request_animation_frame();
         }
@@ -4454,7 +4856,11 @@ impl Render for RustMgrApp {
             && self.snapshot.sequence > 1;
         if need_perf_scroll && !self.perf_chart_frame_scheduled {
             self.perf_chart_frame_scheduled = true;
-            let interval = perf_chart_frame_interval(&self.perf_resource, self.cpu_chart_view);
+            let interval = perf_chart_frame_interval(
+                &self.perf_resource,
+                self.cpu_chart_view,
+                self.prefs.eco_charts_1fps,
+            );
             cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(interval).await;
                 let _ = this.update(cx, |app, cx| {
@@ -4501,7 +4907,7 @@ impl Render for RustMgrApp {
                     views::extra_tabs::render_services_view(self, cx).into_any_element()
                 }
                 ActiveTab::Settings => {
-                    views::settings::render_settings_view(self, cx).into_any_element()
+                    views::settings::render_settings_view(self, window, cx).into_any_element()
                 }
             }
         };
@@ -4856,16 +5262,29 @@ mod tests {
     #[test]
     fn perf_frame_interval_and_footer_uptime_adapt_to_view_and_width() {
         assert_eq!(
-            perf_chart_frame_interval(&PerfResource::Cpu, CpuChartView::Overall),
+            perf_chart_frame_interval(&PerfResource::Cpu, CpuChartView::Overall, false),
             PERF_CHART_FRAME_INTERVAL
         );
         assert_eq!(
-            perf_chart_frame_interval(&PerfResource::Cpu, CpuChartView::PerCore),
+            perf_chart_frame_interval(&PerfResource::Cpu, CpuChartView::PerCore, false),
             PERF_PER_CORE_FRAME_INTERVAL
         );
         assert_eq!(
-            perf_chart_frame_interval(&PerfResource::Gpu(0), CpuChartView::PerCore),
+            perf_chart_frame_interval(&PerfResource::Gpu(0), CpuChartView::PerCore, false),
             PERF_CHART_FRAME_INTERVAL
+        );
+        // Eco 1 FPS charts mode paces all Performance charts to 1000ms.
+        assert_eq!(
+            perf_chart_frame_interval(&PerfResource::Cpu, CpuChartView::Overall, true),
+            PERF_ECO_FRAME_INTERVAL
+        );
+        assert_eq!(
+            perf_chart_frame_interval(&PerfResource::Cpu, CpuChartView::PerCore, true),
+            PERF_ECO_FRAME_INTERVAL
+        );
+        assert_eq!(
+            perf_chart_frame_interval(&PerfResource::Gpu(0), CpuChartView::Overall, true),
+            PERF_ECO_FRAME_INTERVAL
         );
 
         assert!(!footer_shows_uptime(900.0));
@@ -4879,6 +5298,7 @@ mod tests {
         let mut st = InspectorState {
             active_tab: InspectorTab::Handles,
             handle_filter: HandleTypeFilter::File,
+            memory_filter: MemoryRegionFilter::Alerts,
             env_expanded: true,
             privs_expanded: true,
             ..InspectorState::default()
@@ -4889,16 +5309,18 @@ mod tests {
         let g_mo = st.next_modules_gen();
         let g_so = st.next_sockets_gen();
         let g_ha = st.next_handles_gen();
+        let g_me = st.next_memory_gen();
 
-        // Refreshing Modules must not invalidate Threads/Handles/etc.
+        // Refreshing Modules must not invalidate Threads/Handles/Memory/etc.
         let g_mo2 = st.next_modules_gen();
         assert_ne!(g_mo2, g_mo);
         assert_eq!(st.overview_gen, g_ov);
         assert_eq!(st.threads_gen, g_th);
         assert_eq!(st.sockets_gen, g_so);
         assert_eq!(st.handles_gen, g_ha);
+        assert_eq!(st.memory_gen, g_me);
 
-        // Switching target invalidates all five tabs while preserving user tab & handle filter.
+        // Switching target invalidates all six tabs while preserving user tab & filter chips.
         let key = ProcessKey {
             pid: 4242,
             create_time_100ns: 123_456,
@@ -4907,6 +5329,7 @@ mod tests {
         assert_eq!(st.target_key, Some(key));
         assert_eq!(st.active_tab, InspectorTab::Handles);
         assert_eq!(st.handle_filter, HandleTypeFilter::File);
+        assert_eq!(st.memory_filter, MemoryRegionFilter::Alerts);
         assert!(!st.env_expanded);
         assert!(!st.privs_expanded);
         assert_ne!(st.overview_gen, g_ov);
@@ -4914,6 +5337,45 @@ mod tests {
         assert_ne!(st.modules_gen, g_mo2);
         assert_ne!(st.sockets_gen, g_so);
         assert_ne!(st.handles_gen, g_ha);
+        assert_ne!(st.memory_gen, g_me);
+
+        // Releasing heavy payloads bumps list generations and drops payloads back to Idle.
+        st.handles = LoadState::Loading;
+        st.memory_map = LoadState::Loading;
+        st.modules = LoadState::Loading;
+        st.modules_sig_verifying = true;
+        let pre_rel_mem = st.memory_gen;
+        let pre_rel_ha = st.handles_gen;
+        st.release_heavy_payloads();
+        assert!(matches!(st.handles, LoadState::Idle));
+        assert!(matches!(st.memory_map, LoadState::Idle));
+        assert!(matches!(st.modules, LoadState::Idle));
+        assert!(!st.modules_sig_verifying);
+        assert_ne!(st.memory_gen, pre_rel_mem);
+        assert_ne!(st.handles_gen, pre_rel_ha);
+
+        // Individual tab release helpers drop only their own payload.
+        st.handles = LoadState::Loading;
+        st.memory_map = LoadState::Loading;
+        st.release_handles();
+        assert!(matches!(st.handles, LoadState::Idle));
+        assert!(matches!(st.memory_map, LoadState::Loading));
+        st.release_memory();
+        assert!(matches!(st.memory_map, LoadState::Idle));
+    }
+
+    #[test]
+    fn can_dump_process_blocks_system_and_self_pids() {
+        assert!(!can_dump_process(0));
+        assert!(!can_dump_process(4));
+        assert!(!can_dump_process(std::process::id()));
+        // A non-system PID distinct from our own process is eligible.
+        let other_pid = if std::process::id() == 4242 {
+            4244
+        } else {
+            4242
+        };
+        assert!(can_dump_process(other_pid));
     }
 
     #[test]

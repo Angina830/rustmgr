@@ -185,6 +185,9 @@ pub struct AppPreferences {
     /// Compact "Less details" mode showing only running windowed apps.
     #[serde(default)]
     pub less_details: bool,
+    /// Pace Performance graphs to 1 FPS (1000ms) with snapped updates to save CPU/GPU power.
+    #[serde(default)]
+    pub eco_charts_1fps: bool,
     /// User-customized resizable process table column widths.
     #[serde(default)]
     pub column_widths: ProcessColumnWidths,
@@ -202,6 +205,7 @@ impl Default for AppPreferences {
             group_by_type: true,
             always_on_top: false,
             less_details: false,
+            eco_charts_1fps: false,
             column_widths: ProcessColumnWidths::default(),
         }
     }
@@ -796,6 +800,7 @@ mod tests {
         assert_eq!(AppPreferences::load_from(&path), AppPreferences::default());
         assert!(AppPreferences::default().keep_selected_in_place);
         assert!(AppPreferences::default().group_by_type);
+        assert!(!AppPreferences::default().eco_charts_1fps);
 
         let custom = AppPreferences {
             theme: ThemeId {
@@ -810,6 +815,7 @@ mod tests {
             group_by_type: false,
             always_on_top: true,
             less_details: true,
+            eco_charts_1fps: true,
             column_widths: ProcessColumnWidths {
                 name: 340.0,
                 ..ProcessColumnWidths::default()
@@ -827,6 +833,7 @@ mod tests {
         assert!(loaded.keep_selected_in_place);
         assert!(loaded.group_by_type);
         assert!(loaded.show_process_inspector);
+        assert!(!loaded.eco_charts_1fps);
 
         let with_bom = format!("\u{FEFF}{}", serde_json::to_string(&custom).unwrap());
         fs::write(&path, with_bom).expect("write bom json");

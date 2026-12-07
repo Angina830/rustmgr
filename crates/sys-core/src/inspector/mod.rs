@@ -5,8 +5,12 @@
 //! - [`modules`]: Loaded DLL enumeration + cached `WinVerifyTrust` / Windows Catalog signature verification
 //! - [`network`]: IPv4 + IPv6 TCP/UDP socket enumeration and `:PORT` search helpers
 //! - [`handles`]: Hang-proof open handle enumeration + "Who locks this file?" (Restart Manager + handle scan)
+//! - [`memory_map`]: Virtual address space map (`VirtualQueryEx`, mapped files, RWX / unbacked exec flags)
+//! - [`minidump`]: On-demand process `.dmp` export via dynamically loaded `dbghelp.dll`
 
 pub mod handles;
+pub mod memory_map;
+pub mod minidump;
 pub mod modules;
 pub mod network;
 pub mod peb;
@@ -16,6 +20,13 @@ pub mod token;
 pub use handles::{
     FileLockSource, FileLockerInfo, HandleInfo, HandleScanResult, enumerate_process_handles,
     find_file_lockers,
+};
+pub use memory_map::{
+    MAX_MEMORY_REGIONS, MemoryMapResult, MemoryRegionInfo, MemoryRegionState, MemoryRegionType,
+    format_page_protection, inspect_memory_map, is_rwx_protection, is_unbacked_exec_region,
+};
+pub use minidump::{
+    DumpKind, DumpResult, default_dump_path, sanitize_dump_name, write_process_minidump,
 };
 pub use modules::{
     ModuleInfo, SignatureCache, SignatureStatus, enumerate_process_modules, global_signature_cache,
@@ -45,6 +56,7 @@ mod tests {
         assert!(inspect_token(bogus_pid).is_err());
         assert!(enumerate_process_modules(bogus_pid).is_err());
         assert!(enumerate_process_threads(bogus_pid, None, None).is_err());
+        assert!(inspect_memory_map(bogus_pid).is_err());
         assert!(enumerate_process_sockets(bogus_pid).is_empty());
         let h = enumerate_process_handles(bogus_pid).expect("bogus PID handle scan returns empty");
         assert_eq!(h.total_handles, 0);
@@ -52,6 +64,7 @@ mod tests {
         // System PID 4 must return clean errors / empty data without panicking.
         assert!(inspect_peb(4).unwrap_err().is_access_denied());
         assert!(enumerate_process_modules(4).unwrap_err().is_access_denied());
+        assert!(inspect_memory_map(4).unwrap_err().is_access_denied());
         let _ = inspect_token(4);
         let _ = enumerate_process_threads(4, None, None);
         let _ = enumerate_process_sockets(4);

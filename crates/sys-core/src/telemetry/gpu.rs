@@ -2,7 +2,7 @@
 
 use std::ptr::{null, null_mut};
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use tracing::debug;
 use windows::Win32::Graphics::Dxgi::{
@@ -164,7 +164,7 @@ impl GpuCollector {
     pub fn collect(&mut self) -> GpuTelemetry {
         self.refresh_dxgi_adapters();
 
-        let mut adapters: Vec<GpuAdapterTelemetry> = self
+        let adapters: Vec<GpuAdapterTelemetry> = self
             .cached_adapters
             .iter()
             .map(|c| {
@@ -212,50 +212,28 @@ impl GpuCollector {
             })
             .collect();
 
-        // Maps `(luid_high, luid_low)` -> per-engine sum.
-        let mut engine_totals: FxHashMap<(i32, u32), EngineBuckets> = FxHashMap::default();
-        let mut per_process_gpu: FxHashMap<u32, f32> = FxHashMap::default();
-        let mut pdh_dedicated: FxHashMap<(i32, u32), u64> = FxHashMap::default();
-        let mut pdh_shared: FxHashMap<(i32, u32), u64> = FxHashMap::default();
+        let mut acc = GpuPdhAccumulator::default();
 
         if !self.pdh_query.is_null() {
             // SAFETY: Valid open PDH query handle.
             let ok = unsafe { PdhCollectQueryData(self.pdh_query) } == ERROR_SUCCESS;
             if ok && self.primed {
                 for_each_pdh_array_item(self.engine_counter, &mut self.pdh_scratch, |inst, val| {
-                    if val <= 0.0 {
-                        return;
-                    }
-                    if let Some(parsed) = parse_gpu_engine_instance(inst) {
-                        let v = val as f32;
-                        let bucket = engine_totals
-                            .entry((parsed.luid_high, parsed.luid_low))
-                            .or_default();
-                        bucket.add(parsed.engine_type, v);
-
-                        if parsed.pid != 0 {
-                            let entry = per_process_gpu.entry(parsed.pid).or_insert(0.0);
-                            *entry = (*entry + v).min(100.0);
-                        }
-                    }
+                    acc.record_engine_sample(inst, val);
                 });
 
                 for_each_pdh_array_item(
                     self.dedicated_mem_counter,
                     &mut self.pdh_scratch,
                     |inst, val| {
-                        if let Some((hi, lo)) = parse_luid_from_instance(inst) {
-                            pdh_dedicated.insert((hi, lo), val.max(0.0) as u64);
-                        }
+                        acc.record_dedicated_memory(inst, val);
                     },
                 );
                 for_each_pdh_array_item(
                     self.shared_mem_counter,
                     &mut self.pdh_scratch,
                     |inst, val| {
-                        if let Some((hi, lo)) = parse_luid_from_instance(inst) {
-                            pdh_shared.insert((hi, lo), val.max(0.0) as u64);
-                        }
+                        acc.record_shared_memory(inst, val);
                     },
                 );
 
@@ -268,17 +246,74 @@ impl GpuCollector {
             }
         }
 
+        acc.finish(adapters)
+    }
+}
+
+/// Pure accumulator joining PDH `\GPU Engine(*)` and `\GPU Adapter Memory(*)` counters
+/// onto DXGI adapters strictly keyed by `(luid_high, luid_low)`.
+#[derive(Default)]
+struct GpuPdhAccumulator {
+    engine_totals: FxHashMap<(i32, u32), EngineBuckets>,
+    per_process_gpu: FxHashMap<u32, f32>,
+    pdh_dedicated: FxHashMap<(i32, u32), u64>,
+    pdh_shared: FxHashMap<(i32, u32), u64>,
+}
+
+impl GpuPdhAccumulator {
+    fn record_engine_sample(&mut self, instance: &str, value: f64) {
+        if !value.is_finite() || value <= 0.0 {
+            return;
+        }
+        if let Some(parsed) = parse_gpu_engine_instance(instance) {
+            let v = value as f32;
+            let bucket = self
+                .engine_totals
+                .entry((parsed.luid_high, parsed.luid_low))
+                .or_default();
+            bucket.add(parsed.engine_type, v);
+
+            if parsed.pid != 0 {
+                let entry = self.per_process_gpu.entry(parsed.pid).or_insert(0.0);
+                *entry = (*entry + v).min(100.0);
+            }
+        }
+    }
+
+    fn record_dedicated_memory(&mut self, instance: &str, value: f64) {
+        if !value.is_finite() || value <= 0.0 {
+            return;
+        }
+        if let Some((hi, lo)) = parse_luid_from_instance(instance) {
+            let bytes = value as u64;
+            let entry = self.pdh_dedicated.entry((hi, lo)).or_insert(0);
+            *entry = entry.saturating_add(bytes);
+        }
+    }
+
+    fn record_shared_memory(&mut self, instance: &str, value: f64) {
+        if !value.is_finite() || value <= 0.0 {
+            return;
+        }
+        if let Some((hi, lo)) = parse_luid_from_instance(instance) {
+            let bytes = value as u64;
+            let entry = self.pdh_shared.entry((hi, lo)).or_insert(0);
+            *entry = entry.saturating_add(bytes);
+        }
+    }
+
+    fn finish(self, mut adapters: Vec<GpuAdapterTelemetry>) -> GpuTelemetry {
         let mut max_overall = 0.0f32;
         for adapter in &mut adapters {
             let luid_key = (adapter.luid_high, adapter.luid_low);
-            if let Some(&ded) = pdh_dedicated.get(&luid_key) {
+            if let Some(&ded) = self.pdh_dedicated.get(&luid_key) {
                 adapter.dedicated_vram_used_bytes = adapter.dedicated_vram_used_bytes.max(ded);
             }
-            if let Some(&shr) = pdh_shared.get(&luid_key) {
+            if let Some(&shr) = self.pdh_shared.get(&luid_key) {
                 adapter.shared_vram_used_bytes = adapter.shared_vram_used_bytes.max(shr);
             }
 
-            if let Some(b) = engine_totals.get(&luid_key) {
+            if let Some(b) = self.engine_totals.get(&luid_key) {
                 adapter.engine_3d_percent = b.eng_3d.clamp(0.0, 100.0);
                 adapter.engine_copy_percent = b.copy.clamp(0.0, 100.0);
                 adapter.engine_video_decode_percent = b.video_decode.clamp(0.0, 100.0);
@@ -297,7 +332,7 @@ impl GpuCollector {
         GpuTelemetry {
             overall_percent: max_overall,
             adapters,
-            per_process_gpu_percent: per_process_gpu,
+            per_process_gpu_percent: self.per_process_gpu,
         }
     }
 }
@@ -363,6 +398,7 @@ fn contains_ascii_case_insensitive(haystack: &str, needle: &str) -> bool {
 fn enumerate_dxgi_adapters(factory: &IDXGIFactory1) -> Vec<CachedDxgiAdapter> {
     let mut hardware = Vec::new();
     let mut software = Vec::new();
+    let mut seen_luids: FxHashSet<(i32, u32)> = FxHashSet::default();
     let mut index = 0u32;
 
     loop {
@@ -376,6 +412,10 @@ fn enumerate_dxgi_adapters(factory: &IDXGIFactory1) -> Vec<CachedDxgiAdapter> {
         let Ok(desc) = (unsafe { adapter1.GetDesc1() }) else {
             continue;
         };
+        let luid_key = (desc.AdapterLuid.HighPart, desc.AdapterLuid.LowPart);
+        if !seen_luids.insert(luid_key) {
+            continue;
+        }
         let is_software = (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0;
         let adapter3 = adapter1.cast::<IDXGIAdapter3>().ok();
 
@@ -421,7 +461,9 @@ fn parse_gpu_engine_instance(instance: &str) -> Option<ParsedGpuEngine<'_>> {
         .and_then(|s| s.parse::<u32>().ok())
         .unwrap_or(0);
     let eng_idx = instance.find("_engtype_")?;
-    let engine_type = &instance[eng_idx + "_engtype_".len()..];
+    let raw_engine_type = &instance[eng_idx + "_engtype_".len()..];
+    // Strip optional PDH duplicate-instance suffix (e.g. `3D#1` -> `3D`).
+    let engine_type = raw_engine_type.split('#').next().unwrap_or(raw_engine_type);
     Some(ParsedGpuEngine {
         pid,
         luid_high,
@@ -432,11 +474,16 @@ fn parse_gpu_engine_instance(instance: &str) -> Option<ParsedGpuEngine<'_>> {
 
 /// Parses `luid_0xHHHHHHHH_0xLLLLLLLL` out of a PDH GPU instance name.
 fn parse_luid_from_instance(instance: &str) -> Option<(i32, u32)> {
-    let idx = instance.find("luid_0x")?;
+    let idx = instance
+        .find("luid_0x")
+        .or_else(|| instance.find("luid_0X"))?;
     let rest = &instance[idx + "luid_0x".len()..];
     let mut parts = rest.split('_');
     let high_hex = parts.next()?;
-    let low_part = parts.next()?.strip_prefix("0x")?;
+    let low_raw = parts.next()?;
+    let low_part = low_raw
+        .strip_prefix("0x")
+        .or_else(|| low_raw.strip_prefix("0X"))?;
     let high = u32::from_str_radix(high_hex, 16).ok()? as i32;
     let low = u32::from_str_radix(low_part, 16).ok()?;
     Some((high, low))
@@ -445,6 +492,10 @@ fn parse_luid_from_instance(instance: &str) -> Option<(i32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn approx_eq(actual: f32, expected: f32) -> bool {
+        (actual - expected).abs() < 1e-3
+    }
 
     #[test]
     fn parses_gpu_engine_and_luid_instance_names() {
@@ -455,8 +506,178 @@ mod tests {
         assert_eq!(parsed.luid_low, 0x0001_A2B3);
         assert_eq!(parsed.engine_type, "3D");
 
+        // Duplicate PDH `#1` suffix and negative signed `luid_high` (`0xFFFFFFFF` -> -1).
+        let dup_inst = "pid_9000_luid_0xFFFFFFFF_0x0000BEEF_phys_0_eng_2_engtype_3D#1";
+        let dup = parse_gpu_engine_instance(dup_inst).expect("duplicate suffix must parse");
+        assert_eq!(dup.pid, 9000);
+        assert_eq!(dup.luid_high, -1);
+        assert_eq!(dup.luid_low, 0xBEEF);
+        assert_eq!(dup.engine_type, "3D");
+
         let mem_inst = "luid_0x00000001_0x0000ABCD_phys_0";
         assert_eq!(parse_luid_from_instance(mem_inst), Some((1, 0xABCD)));
+    }
+
+    #[test]
+    fn multi_gpu_attribution_isolates_igpu_and_dgpu_without_cross_contamination() {
+        let igpu = GpuAdapterTelemetry {
+            name: "AMD Radeon(TM) Graphics".to_string(),
+            vendor_id: 0x1002,
+            device_id: 0x164E,
+            luid_high: 0,
+            luid_low: 0x0001_1000,
+            dedicated_vram_used_bytes: 200 * 1024 * 1024, // DXGI baseline
+            dedicated_vram_total_bytes: 512 * 1024 * 1024,
+            shared_vram_used_bytes: 100 * 1024 * 1024,
+            shared_vram_total_bytes: 16 * 1024 * 1024 * 1024,
+            ..GpuAdapterTelemetry::default()
+        };
+        let dgpu = GpuAdapterTelemetry {
+            name: "NVIDIA GeForce RTX 4070".to_string(),
+            vendor_id: 0x10DE,
+            device_id: 0x2786,
+            luid_high: 0,
+            luid_low: 0x0002_2000,
+            dedicated_vram_used_bytes: 128 * 1024 * 1024,
+            dedicated_vram_total_bytes: 12 * 1024 * 1024 * 1024,
+            shared_vram_used_bytes: 64 * 1024 * 1024,
+            shared_vram_total_bytes: 16 * 1024 * 1024 * 1024,
+            ..GpuAdapterTelemetry::default()
+        };
+        let egpu = GpuAdapterTelemetry {
+            name: "Intel(R) Arc(TM) A770".to_string(),
+            vendor_id: 0x8086,
+            device_id: 0x56A0,
+            luid_high: 1,
+            luid_low: 0x0001_1000, // Same luid_low as iGPU, distinct luid_high!
+            dedicated_vram_total_bytes: 16 * 1024 * 1024 * 1024,
+            shared_vram_total_bytes: 16 * 1024 * 1024 * 1024,
+            ..GpuAdapterTelemetry::default()
+        };
+
+        let mut acc = GpuPdhAccumulator::default();
+
+        // iGPU (0, 0x11000): PID 1001 video decode + PID 2002 desktop 3D + PID 0 kernel copy
+        acc.record_engine_sample(
+            "pid_1001_luid_0x00000000_0x00011000_phys_0_eng_3_engtype_VideoDecode",
+            22.5,
+        );
+        acc.record_engine_sample(
+            "pid_2002_luid_0x00000000_0x00011000_phys_0_eng_0_engtype_3D",
+            14.0,
+        );
+        acc.record_engine_sample(
+            "pid_0_luid_0x00000000_0x00011000_phys_0_eng_1_engtype_Copy",
+            8.0,
+        );
+
+        // dGPU (0, 0x22000): PID 1001 (hybrid app!) 3D + PID 3003 game 3D + Compute/CUDA + VideoEncode
+        acc.record_engine_sample(
+            "pid_1001_luid_0x00000000_0x00022000_phys_0_eng_0_engtype_3D",
+            45.5,
+        );
+        acc.record_engine_sample(
+            "pid_3003_luid_0x00000000_0x00022000_phys_0_eng_0_engtype_3D#1",
+            31.0,
+        );
+        acc.record_engine_sample(
+            "pid_3003_luid_0x00000000_0x00022000_phys_0_eng_4_engtype_Cuda",
+            60.0,
+        );
+        acc.record_engine_sample(
+            "pid_3003_luid_0x00000000_0x00022000_phys_0_eng_5_engtype_VideoEncode",
+            19.0,
+        );
+
+        // 3rd adapter (1, 0x11000): shares luid_low with iGPU, MUST NOT bleed into iGPU!
+        acc.record_engine_sample(
+            "pid_4004_luid_0x00000001_0x00011000_phys_0_eng_0_engtype_Compute_0",
+            50.0,
+        );
+
+        // Orphaned LUID & malformed / non-finite values must be ignored cleanly.
+        acc.record_engine_sample(
+            "pid_5005_luid_0x00000009_0x00099999_phys_0_eng_0_engtype_3D",
+            88.0,
+        );
+        acc.record_engine_sample(
+            "pid_2002_luid_0x00000000_0x00011000_phys_0_eng_0_engtype_3D",
+            f64::NAN,
+        );
+        acc.record_engine_sample(
+            "pid_2002_luid_0x00000000_0x00011000_phys_0_eng_0_engtype_3D",
+            f64::INFINITY,
+        );
+        acc.record_engine_sample(
+            "pid_2002_luid_0x00000000_0x00011000_phys_0_eng_0_engtype_3D",
+            -5.0,
+        );
+
+        // Per-LUID VRAM samples (including multi-node phys_0 + phys_1 sum on dGPU)
+        acc.record_dedicated_memory("luid_0x00000000_0x00011000_phys_0", 150.0 * 1024.0 * 1024.0);
+        acc.record_shared_memory("luid_0x00000000_0x00011000_phys_0", 900.0 * 1024.0 * 1024.0);
+
+        acc.record_dedicated_memory(
+            "luid_0x00000000_0x00022000_phys_0",
+            4096.0 * 1024.0 * 1024.0,
+        );
+        acc.record_dedicated_memory("luid_0x00000000_0x00022000_phys_1", 512.0 * 1024.0 * 1024.0);
+        acc.record_shared_memory("luid_0x00000000_0x00022000_phys_0", 256.0 * 1024.0 * 1024.0);
+
+        acc.record_dedicated_memory(
+            "luid_0x00000001_0x00011000_phys_0",
+            1024.0 * 1024.0 * 1024.0,
+        );
+        acc.record_dedicated_memory("luid_0x00000000_0x00011000_phys_0", f64::NAN);
+
+        let telemetry = acc.finish(vec![igpu, dgpu, egpu]);
+        assert_eq!(telemetry.adapters.len(), 3);
+
+        // Adapter 0: iGPU
+        let a0 = &telemetry.adapters[0];
+        assert!(approx_eq(a0.engine_3d_percent, 14.0));
+        assert!(approx_eq(a0.engine_copy_percent, 8.0));
+        assert!(approx_eq(a0.engine_video_decode_percent, 22.5));
+        assert!(approx_eq(a0.engine_video_encode_percent, 0.0));
+        assert!(approx_eq(a0.engine_compute_percent, 0.0));
+        assert!(approx_eq(a0.overall_percent, 22.5));
+        // DXGI dedicated (200 MiB) > PDH dedicated (150 MiB) -> keeps 200 MiB; PDH shared (900 MiB) wins
+        assert_eq!(a0.dedicated_vram_used_bytes, 200 * 1024 * 1024);
+        assert_eq!(a0.shared_vram_used_bytes, 900 * 1024 * 1024);
+
+        // Adapter 1: dGPU
+        let a1 = &telemetry.adapters[1];
+        assert!(approx_eq(a1.engine_3d_percent, 76.5));
+        assert!(approx_eq(a1.engine_copy_percent, 0.0));
+        assert!(approx_eq(a1.engine_video_decode_percent, 0.0));
+        assert!(approx_eq(a1.engine_video_encode_percent, 19.0));
+        assert!(approx_eq(a1.engine_compute_percent, 60.0));
+        assert!(approx_eq(a1.overall_percent, 76.5));
+        // Multi-node PDH dedicated (4096 + 512 MiB) > DXGI (128 MiB)
+        assert_eq!(a1.dedicated_vram_used_bytes, (4096 + 512) * 1024 * 1024);
+        assert_eq!(a1.shared_vram_used_bytes, 256 * 1024 * 1024);
+
+        // Adapter 2: eGPU (distinct luid_high=1)
+        let a2 = &telemetry.adapters[2];
+        assert!(approx_eq(a2.engine_3d_percent, 0.0));
+        assert!(approx_eq(a2.engine_compute_percent, 50.0));
+        assert!(approx_eq(a2.overall_percent, 50.0));
+        assert_eq!(a2.dedicated_vram_used_bytes, 1024 * 1024 * 1024);
+
+        // System-wide overall GPU% = max across all adapters (dGPU 76.5%).
+        assert!(approx_eq(telemetry.overall_percent, 76.5));
+
+        // Per-PID GPU% aggregation across adapters & engines:
+        // - PID 0 excluded
+        assert!(!telemetry.per_process_gpu_percent.contains_key(&0));
+        // - PID 1001 spans iGPU (22.5%) + dGPU (45.5%) = 68.0%
+        assert!(approx_eq(telemetry.per_process_gpu_percent[&1001], 68.0));
+        // - PID 2002 only on iGPU = 14.0%
+        assert!(approx_eq(telemetry.per_process_gpu_percent[&2002], 14.0));
+        // - PID 3003 on dGPU (31 + 60 + 19 = 110 -> clamped to 100.0%)
+        assert!(approx_eq(telemetry.per_process_gpu_percent[&3003], 100.0));
+        // - PID 4004 only on 3rd GPU = 50.0%
+        assert!(approx_eq(telemetry.per_process_gpu_percent[&4004], 50.0));
     }
 
     #[test]

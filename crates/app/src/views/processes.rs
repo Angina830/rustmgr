@@ -26,12 +26,16 @@ use gpui_component::tab::{Tab, TabBar};
 use gpui_component::{
     Disableable as _, Icon, IconName, Side, Sizable as _, WindowExt as _, h_flex, v_flex,
 };
+use sys_core::inspector::DumpKind;
 use sys_core::process::{
     ProcessInfo, ProcessPriority, ProcessSortColumn, ProcessStatus, SearchMatchField,
     SortDirection, is_windows_explorer,
 };
 
-use crate::app::{AffinityEditorState, ResizableColumn, RunTaskDialogState, RustMgrApp};
+use crate::app::{
+    AffinityEditorState, ResizableColumn, RunTaskDialogState, RustMgrApp, ScrollTarget,
+    can_dump_process,
+};
 use crate::assets::{AppIcon, TabularStyled as _, tabular_font_features};
 use crate::components::ellipsis::{ellipsis_text, ellipsis_text_with_suffix};
 use crate::format::{
@@ -56,9 +60,12 @@ enum ToolbarLayoutMode {
     SingleRow,
     /// Medium viewport (`830..1160px`): view tabs + actions on row 1; search + count on row 2.
     TwoRowFull,
-    /// Narrow viewport (`< 830px`, e.g. 900px min window + expanded sidebar): 2 rows with
-    /// compact icon-only `Group by type` & `File lock` buttons so row 1 never crowds or clips.
+    /// Narrow viewport (`700..830px`, e.g. 1080p @ 200% DPI = 960px with expanded sidebar):
+    /// 2 rows with icon-only `Group by type` & `File lock` buttons so row 1 never clips.
     TwoRowCompactGroup,
+    /// Ultra-narrow viewport (`< 700px`, e.g. 860px min window + expanded sidebar in RU):
+    /// 2 rows with icon-only `Group by type`, `File lock`, and `Run new task` buttons.
+    TwoRowUltraCompact,
 }
 
 impl ToolbarLayoutMode {
@@ -68,9 +75,21 @@ impl ToolbarLayoutMode {
             Self::SingleRow
         } else if avail_width >= 830.0 {
             Self::TwoRowFull
-        } else {
+        } else if avail_width >= 700.0 {
             Self::TwoRowCompactGroup
+        } else {
+            Self::TwoRowUltraCompact
         }
+    }
+
+    #[must_use]
+    fn compact_secondary_buttons(self) -> bool {
+        matches!(self, Self::TwoRowCompactGroup | Self::TwoRowUltraCompact)
+    }
+
+    #[must_use]
+    fn compact_run_button(self) -> bool {
+        matches!(self, Self::TwoRowUltraCompact)
     }
 }
 
@@ -124,6 +143,14 @@ pub fn render_processes_view(
                                 .id("process-table-hscroll")
                                 .size_full()
                                 .overflow_x_scroll()
+                                .map(|mut el| {
+                                    // Never convert ordinary vertical wheel scrolling into
+                                    // horizontal table drift; horizontal scrolling still works
+                                    // via the bottom scrollbar, horizontal trackpad gestures,
+                                    // and `Shift + Wheel`.
+                                    el.style().restrict_scroll_to_axis = Some(true);
+                                    el
+                                })
                                 .track_scroll(&app.table_hscroll_handle)
                                 .child(
                                     v_flex()
@@ -131,6 +158,20 @@ pub fn render_processes_view(
                                         .w(px(total_table_width))
                                         .h_full()
                                         .overflow_hidden()
+                                        .on_scroll_wheel(cx.listener(
+                                            |this, ev: &gpui::ScrollWheelEvent, window, cx| {
+                                                let d = ev.delta.pixel_delta(window.line_height());
+                                                let dx = f32::from(d.x);
+                                                let dy = f32::from(d.y);
+                                                if ev.modifiers.shift
+                                                    && dx.abs() < 0.5
+                                                    && dy.abs() >= 0.5
+                                                {
+                                                    this.scroll_process_table_horizontally(dy, cx);
+                                                    cx.stop_propagation();
+                                                }
+                                            },
+                                        ))
                                         .child(render_table_header(app, cw, &p, cx))
                                         .child(
                                             div()
@@ -140,7 +181,12 @@ pub fn render_processes_view(
                                                 .w_full()
                                                 .overflow_hidden()
                                                 .on_scroll_wheel(cx.listener(|this, ev, window, cx| {
-                                                    this.handle_smooth_process_wheel(ev, window, cx);
+                                                    this.handle_smooth_wheel(
+                                                        ScrollTarget::Processes,
+                                                        ev,
+                                                        window,
+                                                        cx,
+                                                    );
                                                 }))
                                                 .child(
                                                     uniform_list(
@@ -228,11 +274,7 @@ fn render_less_details_view(
         .into_iter()
         .filter_map(|idx| {
             let proc = app.snapshot.processes.get(idx)?.clone();
-            let icon_img = proc
-                .metadata
-                .as_deref()
-                .and_then(|m| m.icon.as_ref())
-                .and_then(|ic| app.icon_cache.get_or_insert(ic, window));
+            let icon_img = app.resolve_process_icon(&proc, window);
             let is_selected = selected_key == Some(proc.key());
             let key = proc.key();
             let pid = proc.pid;
@@ -323,19 +365,35 @@ fn render_less_details_view(
         .overflow_hidden()
         .child(
             div()
-                .id("less-details-scroll")
+                .relative()
                 .flex_1()
                 .min_h_0()
-                .overflow_y_scrollbar()
+                .w_full()
+                .overflow_hidden()
+                .on_scroll_wheel(cx.listener(|this, ev, window, cx| {
+                    this.handle_smooth_wheel(ScrollTarget::LessDetails, ev, window, cx);
+                }))
                 .child(
-                    v_flex()
-                        .w_full()
-                        .pl_4()
-                        .pr(px(22.0))
-                        .py_3()
-                        .gap_1()
-                        .children(rows),
-                ),
+                    div()
+                        .id("less-details-scroll")
+                        .size_full()
+                        .overflow_y_scroll()
+                        .map(|mut el| {
+                            el.style().restrict_scroll_to_axis = Some(true);
+                            el
+                        })
+                        .track_scroll(&app.less_details_scroll_handle)
+                        .child(
+                            v_flex()
+                                .w_full()
+                                .pl_4()
+                                .pr(px(22.0))
+                                .py_3()
+                                .gap_1()
+                                .children(rows),
+                        ),
+                )
+                .child(Scrollbar::vertical(&app.less_details_scroll_handle)),
         )
         .child(
             h_flex()
@@ -469,10 +527,9 @@ fn render_toolbar(
             }
         })
         .icon(Icon::new(AppIcon::FolderTree))
-        .when(
-            layout_mode != ToolbarLayoutMode::TwoRowCompactGroup,
-            |btn| btn.label(s.group_by_type),
-        )
+        .when(!layout_mode.compact_secondary_buttons(), |btn| {
+            btn.label(s.group_by_type)
+        })
         .tooltip(s.group_by_type_tip)
         .on_click(cx.listener(|this, _, _, cx| {
             this.toggle_toolbar_group_by_type(cx);
@@ -514,10 +571,9 @@ fn render_toolbar(
                 .outline()
                 .small()
                 .icon(Icon::new(AppIcon::FileLock))
-                .when(
-                    layout_mode != ToolbarLayoutMode::TwoRowCompactGroup,
-                    |btn| btn.label(s.file_lock_btn),
-                )
+                .when(!layout_mode.compact_secondary_buttons(), |btn| {
+                    btn.label(s.file_lock_btn)
+                })
                 .tooltip(s.file_lock_tip)
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.open_file_lock_dialog(window, cx);
@@ -528,7 +584,9 @@ fn render_toolbar(
                 .outline()
                 .small()
                 .icon(Icon::new(AppIcon::Terminal))
-                .label(s.run_new_task)
+                .when(!layout_mode.compact_run_button(), |btn| {
+                    btn.label(s.run_new_task)
+                })
                 .tooltip(s.run_new_task_tip)
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.open_run_task_dialog(window, cx);
@@ -962,9 +1020,7 @@ fn render_visible_rows(
                 let rep_proc = app.snapshot.processes.get(representative_index).cloned();
                 let icon_img = rep_proc
                     .as_ref()
-                    .and_then(|pr| pr.metadata.as_deref())
-                    .and_then(|m| m.icon.as_ref())
-                    .and_then(|ic| app.icon_cache.get_or_insert(ic, window));
+                    .and_then(|pr| app.resolve_process_icon(pr, window));
                 let is_group_selected = selected_group.as_deref() == Some(group_key.as_str());
                 render_group_row(
                     row_idx,
@@ -1010,11 +1066,7 @@ fn render_visible_rows(
                     .get(&proc.pid)
                     .copied()
                     .unwrap_or(0.0);
-                let icon_img = proc
-                    .metadata
-                    .as_deref()
-                    .and_then(|m| m.icon.as_ref())
-                    .and_then(|ic| app.icon_cache.get_or_insert(ic, window));
+                let icon_img = app.resolve_process_icon(&proc, window);
                 let is_selected = selected_group.is_none() && selected_key == Some(proc.key());
                 let cur_prio = selected_prio
                     .filter(|(pid, _)| *pid == proc.pid)
@@ -1676,6 +1728,11 @@ pub fn populate_process_menu(
     let n7 = name.clone();
     let e8 = entity.clone();
     let e9 = entity.clone();
+    let e_mini = entity.clone();
+    let n_mini = name.clone();
+    let e_full = entity.clone();
+    let n_full = name.clone();
+    let can_dump = can_dump_process(pid);
     let path_open = exe_path.clone();
     let path_copy = exe_path.clone();
 
@@ -1773,6 +1830,27 @@ pub fn populate_process_menu(
                 .on_click(move |_, window, cx| {
                     e6.update(cx, |this, cx| {
                         this.open_affinity_dialog(pid, n6.clone(), window, cx);
+                    });
+                }),
+        )
+        .separator()
+        .item(
+            PopupMenuItem::new(s.ctx_dump_mini)
+                .icon(centered_menu_icon(AppIcon::HardDrive))
+                .disabled(!can_dump)
+                .on_click(move |_, window, cx| {
+                    e_mini.update(cx, |this, cx| {
+                        this.action_create_dump(pid, n_mini.clone(), DumpKind::Mini, window, cx);
+                    });
+                }),
+        )
+        .item(
+            PopupMenuItem::new(s.ctx_dump_full)
+                .icon(centered_menu_icon(AppIcon::HardDrive))
+                .disabled(!can_dump)
+                .on_click(move |_, window, cx| {
+                    e_full.update(cx, |this, cx| {
+                        this.action_create_dump(pid, n_full.clone(), DumpKind::Full, window, cx);
                     });
                 }),
         )
@@ -2028,27 +2106,37 @@ mod tests {
 
     #[test]
     fn toolbar_layout_mode_prevents_overlap_across_window_widths() {
-        // 900px min window with expanded 228px sidebar -> 672px content width
+        // 860px min window with expanded 228px sidebar -> 632px content width (ultra-compact so RU row 1 fits)
+        assert_eq!(
+            ToolbarLayoutMode::from_width(632.0),
+            ToolbarLayoutMode::TwoRowUltraCompact
+        );
+        // 900px window with expanded 228px sidebar -> 672px content width
         assert_eq!(
             ToolbarLayoutMode::from_width(672.0),
+            ToolbarLayoutMode::TwoRowUltraCompact
+        );
+        // 960px (1080p @ 200% DPI) with expanded 228px sidebar -> 732px content width
+        assert_eq!(
+            ToolbarLayoutMode::from_width(732.0),
             ToolbarLayoutMode::TwoRowCompactGroup
         );
-        // 900px window with collapsed 52px sidebar -> 848px content width (Screenshot 2/4)
+        // 960px (1080p @ 200% DPI) with collapsed 52px sidebar -> 908px content width
         assert_eq!(
-            ToolbarLayoutMode::from_width(848.0),
+            ToolbarLayoutMode::from_width(908.0),
             ToolbarLayoutMode::TwoRowFull
         );
-        // 1260px default window with expanded 228px sidebar -> 1032px content width
+        // 1280px (1080p @ 150% DPI) with expanded 228px sidebar -> 1052px content width
         assert_eq!(
-            ToolbarLayoutMode::from_width(1032.0),
+            ToolbarLayoutMode::from_width(1052.0),
             ToolbarLayoutMode::TwoRowFull
         );
-        // 1320px window with expanded 228px sidebar -> 1076px (keeps TwoRowFull so RU toolbar never cramps)
+        // 1280px (1080p @ 150% DPI) with collapsed 52px sidebar -> 1228px content width
         assert_eq!(
-            ToolbarLayoutMode::from_width(1076.0),
-            ToolbarLayoutMode::TwoRowFull
+            ToolbarLayoutMode::from_width(1228.0),
+            ToolbarLayoutMode::SingleRow
         );
-        // 1050px window with expanded 228px sidebar -> 806px (uses compact icon pills so RU row 1 never clips)
+        // 1050px window with expanded 228px sidebar -> 806px (compact secondary pills so RU row 1 never clips)
         assert_eq!(
             ToolbarLayoutMode::from_width(806.0),
             ToolbarLayoutMode::TwoRowCompactGroup

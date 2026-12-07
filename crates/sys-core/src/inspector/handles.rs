@@ -499,12 +499,9 @@ fn duplicate_current_thread_handle() -> Option<OwnedHandle> {
 /// with hang-proof bounded timeouts on `NtQueryObject(ObjectNameInformation)`.
 pub fn enumerate_process_handles(pid: u32) -> Result<HandleScanResult> {
     ensure_type_index_cache_populated();
-    let entries = query_system_handles()?;
     let pid_usize = pid as usize;
-    let mut pid_entries: Vec<SystemHandleTableEntryInfoEx> = entries
-        .into_iter()
-        .filter(|e| e.unique_process_id == pid_usize)
-        .collect();
+    let (_total_system_handles, mut pid_entries) =
+        query_system_handles_filtered(|e| e.unique_process_id == pid_usize)?;
     let total_handles = pid_entries.len();
 
     if total_handles == 0 {
@@ -901,21 +898,29 @@ fn scan_handles_for_path(
     let is_pipe_target = target_dos_lower.starts_with(r"\\.\pipe\")
         || target_dos_lower.starts_with(r"\device\namedpipe\");
 
-    let entries = query_system_handles()?;
-    let file_type_index = discover_file_type_index(&entries);
+    let mut file_type_index = discover_file_type_index_fast();
+    let (_total_system_handles, entries) = query_system_handles_filtered(|e| {
+        let pid = e.unique_process_id as u32;
+        if pid <= 4 {
+            return false;
+        }
+        file_type_index.is_none_or(|fti| e.object_type_index == fti)
+    })?;
+    if file_type_index.is_none() {
+        file_type_index = discover_file_type_index_from_entries(&entries);
+    }
 
     let mut by_pid: FxHashMap<u32, Vec<SystemHandleTableEntryInfoEx>> = FxHashMap::default();
     for e in entries {
-        let pid = e.unique_process_id as u32;
-        if pid <= 4 {
-            continue;
-        }
         if let Some(fti) = file_type_index
             && e.object_type_index != fti
         {
             continue;
         }
-        by_pid.entry(pid).or_default().push(e);
+        by_pid
+            .entry(e.unique_process_id as u32)
+            .or_default()
+            .push(e);
     }
 
     let priority_set: FxHashSet<u32> = priority_pids.iter().copied().collect();
@@ -1056,10 +1061,10 @@ fn scan_handles_for_path(
     Ok(matches)
 }
 
-/// Discovers the boot-session kernel `object_type_index` for `"File"` handles by opening our
-/// own executable briefly (or reading from the global type cache) so system-wide file scans
-/// skip 90%+ non-File handles without ever duplicating them.
-fn discover_file_type_index(entries: &[SystemHandleTableEntryInfoEx]) -> Option<u16> {
+/// Discovers the boot-session kernel `object_type_index` for `"File"` handles from the global
+/// type cache or by probing a read-only handle to our own executable — BEFORE querying the
+/// system handle table so [`query_system_handles_filtered`] can skip 90%+ non-File handles in-place.
+fn discover_file_type_index_fast() -> Option<u16> {
     {
         let cache = type_index_cache().read();
         if let Some((&idx, _)) = cache.iter().find(|(_, v)| v.as_str() == "File") {
@@ -1067,17 +1072,14 @@ fn discover_file_type_index(entries: &[SystemHandleTableEntryInfoEx]) -> Option<
         }
     }
 
-    // Open a benign read-only File handle inside our own process and match its handle value.
+    // Open a benign read-only File handle inside our own process and read `type_index` directly
+    // from `NtQueryObject(ObjectTypeInformation)`.
     let probe = std::env::current_exe()
         .ok()
         .and_then(|p| std::fs::File::open(p).ok());
     if let Some(file) = probe {
         use std::os::windows::io::AsRawHandle as _;
-        let my_pid = std::process::id() as usize;
         let raw_val = file.as_raw_handle() as usize;
-        // Re-query briefly or scan passed snapshot? The handle was opened after `entries` was captured,
-        // so instead query `ObjectTypeInformation` directly on `file` — Windows puts `type_index`
-        // right inside `ObjectTypeInformation::type_index` on Windows 8.1/10/11!
         let mut buf = vec![0u8; 2048];
         if let Some((type_name, type_idx)) =
             query_object_type_info_with_index(raw_val as HANDLE, &mut buf)
@@ -1089,13 +1091,17 @@ fn discover_file_type_index(entries: &[SystemHandleTableEntryInfoEx]) -> Option<
             return Some(u16::from(type_idx));
         }
         drop(file);
-        let _ = my_pid;
     }
 
-    // Fallback: inspect one handle per distinct type index belonging to our own process.
+    None
+}
+
+/// Rare fallback if both `ObjectTypesInformation` and direct self-probe failed to identify `"File"`:
+/// inspects one handle per distinct type index belonging to our own process.
+fn discover_file_type_index_from_entries(entries: &[SystemHandleTableEntryInfoEx]) -> Option<u16> {
     let my_pid = std::process::id() as usize;
     let mut buf = vec![0u8; 2048];
-    let mut seen = rustc_hash::FxHashSet::default();
+    let mut seen = FxHashSet::default();
     for e in entries {
         if e.unique_process_id != my_pid || !seen.insert(e.object_type_index) {
             continue;
@@ -1379,7 +1385,18 @@ fn duplicate_from_process(src_proc: HANDLE, handle_value: usize) -> Option<Owned
     if ok != 0 { OwnedHandle::new(dup) } else { None }
 }
 
-fn query_system_handles() -> Result<Vec<SystemHandleTableEntryInfoEx>> {
+/// Queries `NtQuerySystemInformation(SystemExtendedHandleInformation)` and filters entries
+/// in a single pass directly over the raw kernel buffer, returning
+/// `(total_system_handles, matching_entries)`.
+///
+/// Streaming directly from the raw NTAPI buffer avoids allocating a second ~10 MB `Vec` for all
+/// ~220,000 system handles when inspecting a single process or scanning for a single object type.
+fn query_system_handles_filtered<F>(
+    mut pred: F,
+) -> Result<(usize, Vec<SystemHandleTableEntryInfoEx>)>
+where
+    F: FnMut(&SystemHandleTableEntryInfoEx) -> bool,
+{
     let api = ntapi()?;
     let mut buf = vec![0u8; 4 * 1024 * 1024];
 
@@ -1395,43 +1412,22 @@ fn query_system_handles() -> Result<Vec<SystemHandleTableEntryInfoEx>> {
             )
         };
         if nt_success(status) {
-            if buf.len() < size_of::<SystemHandleInformationExHeader>() {
-                return Ok(Vec::new());
-            }
-            // SAFETY: Header size checked above.
-            let header = unsafe {
-                std::ptr::read_unaligned(buf.as_ptr().cast::<SystemHandleInformationExHeader>())
-            };
-            let start = size_of::<SystemHandleInformationExHeader>();
-            let stride = size_of::<SystemHandleTableEntryInfoEx>();
             let valid_len = if ret_len > 0 && (ret_len as usize) <= buf.len() {
                 ret_len as usize
             } else {
                 buf.len()
             };
-            let max_entries = valid_len.saturating_sub(start) / stride;
-            let count = header.number_of_handles.min(max_entries);
-
-            let mut out = Vec::with_capacity(count);
-            for i in 0..count {
-                // SAFETY: `start + i * stride + stride <= valid_len <= buf.len()`.
-                let entry = unsafe {
-                    std::ptr::read_unaligned(
-                        buf.as_ptr()
-                            .add(start + i * stride)
-                            .cast::<SystemHandleTableEntryInfoEx>(),
-                    )
-                };
-                out.push(entry);
-            }
-            return Ok(out);
+            return Ok(parse_filtered_handle_entries(&buf, valid_len, &mut pred));
         }
 
         if status == STATUS_INFO_LENGTH_MISMATCH {
-            let next_len = (ret_len as usize)
-                .saturating_add(2 * 1024 * 1024)
-                .max(buf.len().saturating_mul(2))
-                .min(128 * 1024 * 1024);
+            let hinted = (ret_len as usize).saturating_add(512 * 1024);
+            let next_len = if hinted > buf.len() {
+                hinted
+            } else {
+                buf.len().saturating_mul(2)
+            }
+            .min(128 * 1024 * 1024);
             if next_len == buf.len() {
                 break;
             }
@@ -1449,6 +1445,43 @@ fn query_system_handles() -> Result<Vec<SystemHandleTableEntryInfoEx>> {
         status: STATUS_INFO_LENGTH_MISMATCH,
         context: "SystemExtendedHandleInformation buffer exhausted".to_string(),
     })
+}
+
+fn parse_filtered_handle_entries<F>(
+    buf: &[u8],
+    valid_len: usize,
+    mut pred: F,
+) -> (usize, Vec<SystemHandleTableEntryInfoEx>)
+where
+    F: FnMut(&SystemHandleTableEntryInfoEx) -> bool,
+{
+    let usable = valid_len.min(buf.len());
+    if usable < size_of::<SystemHandleInformationExHeader>() {
+        return (0, Vec::new());
+    }
+    // SAFETY: Header size checked above.
+    let header =
+        unsafe { std::ptr::read_unaligned(buf.as_ptr().cast::<SystemHandleInformationExHeader>()) };
+    let start = size_of::<SystemHandleInformationExHeader>();
+    let stride = size_of::<SystemHandleTableEntryInfoEx>();
+    let max_entries = usable.saturating_sub(start) / stride;
+    let count = header.number_of_handles.min(max_entries);
+
+    let mut matched = Vec::new();
+    for i in 0..count {
+        // SAFETY: `start + i * stride + stride <= usable <= buf.len()`.
+        let entry = unsafe {
+            std::ptr::read_unaligned(
+                buf.as_ptr()
+                    .add(start + i * stride)
+                    .cast::<SystemHandleTableEntryInfoEx>(),
+            )
+        };
+        if pred(&entry) {
+            matched.push(entry);
+        }
+    }
+    (count, matched)
 }
 
 fn query_object_type_name(handle: HANDLE, buf: &mut Vec<u8>) -> Option<String> {
@@ -2135,5 +2168,72 @@ mod tests {
                 .any(|l| l.pid == my_pid && !l.matched_handles.is_empty()),
             "file opened via long path must match 8.3 short dir query, got {rev_dir_lockers:?}"
         );
+    }
+
+    #[test]
+    fn single_pass_filtered_handle_query_skips_unrelated_entries() {
+        let header = SystemHandleInformationExHeader {
+            number_of_handles: 3,
+            reserved: 0,
+        };
+        let make_entry =
+            |pid: usize, handle_value: usize, type_idx: u16| SystemHandleTableEntryInfoEx {
+                object: 0x1000 + handle_value,
+                unique_process_id: pid,
+                handle_value,
+                granted_access: 0x0012_019F,
+                creator_back_trace_index: 0,
+                object_type_index: type_idx,
+                handle_attributes: 0,
+                reserved: 0,
+            };
+        let raw_entries = [
+            make_entry(100, 0x10, 37),
+            make_entry(200, 0x20, 37),
+            make_entry(100, 0x30, 44),
+        ];
+
+        let total_bytes = size_of::<SystemHandleInformationExHeader>()
+            + raw_entries.len() * size_of::<SystemHandleTableEntryInfoEx>();
+        let mut buf = vec![0u8; total_bytes];
+        unsafe {
+            std::ptr::write_unaligned(
+                buf.as_mut_ptr().cast::<SystemHandleInformationExHeader>(),
+                header,
+            );
+            let base = buf
+                .as_mut_ptr()
+                .add(size_of::<SystemHandleInformationExHeader>());
+            for (i, entry) in raw_entries.iter().enumerate() {
+                std::ptr::write_unaligned(
+                    base.add(i * size_of::<SystemHandleTableEntryInfoEx>())
+                        .cast::<SystemHandleTableEntryInfoEx>(),
+                    *entry,
+                );
+            }
+        }
+
+        let (total, pid100) =
+            parse_filtered_handle_entries(&buf, buf.len(), |e| e.unique_process_id == 100);
+        assert_eq!(total, 3);
+        assert_eq!(pid100.len(), 2);
+        assert_eq!(pid100[0].handle_value, 0x10);
+        assert_eq!(pid100[1].handle_value, 0x30);
+
+        let (total_files, type37) =
+            parse_filtered_handle_entries(&buf, buf.len(), |e| e.object_type_index == 37);
+        assert_eq!(total_files, 3);
+        assert_eq!(type37.len(), 2);
+        assert_eq!(type37[0].unique_process_id, 100);
+        assert_eq!(type37[1].unique_process_id, 200);
+
+        // Live sanity check: total system handles far exceed our own process's subset.
+        let my_pid = std::process::id() as usize;
+        let (live_total, live_own) =
+            query_system_handles_filtered(|e| e.unique_process_id == my_pid)
+                .expect("live filtered system handle query must succeed");
+        assert!(live_total > live_own.len());
+        assert!(!live_own.is_empty());
+        assert!(live_own.iter().all(|e| e.unique_process_id == my_pid));
     }
 }
