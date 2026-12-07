@@ -115,9 +115,10 @@ Pre-built Windows x64 `v1.0.0` release artifacts are published via [GitHub Relea
 
 - **NSIS Windows Installer (recommended)**: [Download `rustmgr-v1.0.0-windows-x64-setup.exe`](https://github.com/Angina830/rustmgr/releases/download/v1.0.0/rustmgr-v1.0.0-windows-x64-setup.exe) (source in [packaging/nsis/rustmgr.nsi](packaging/nsis/rustmgr.nsi)) — 64-bit Program Files install, optional Start Menu / Desktop shortcuts, opt-in `rustmgr-svc` helper service, and `/S` silent mode. The uninstaller automatically runs `rustmgr.exe --disable-ifeo` and `--uninstall-service` before deleting files so Windows Task Manager is always restored cleanly.
 - **Portable ZIP**: [Download `rustmgr-v1.0.0-windows-x64.zip`](https://github.com/Angina830/rustmgr/releases/download/v1.0.0/rustmgr-v1.0.0-windows-x64.zip) — Extract anywhere and run `rustmgr.exe` (keep `rustmgr-svc.exe` in the same folder if you plan to enable the optional helper service).
-- **Scoop** ([packaging/scoop/rustmgr.json](packaging/scoop/rustmgr.json)):
+- **Scoop** ([Angina830/scoop-bucket](https://github.com/Angina830/scoop-bucket) / [packaging/scoop/rustmgr.json](packaging/scoop/rustmgr.json)):
   ```powershell
-  scoop install https://raw.githubusercontent.com/Angina830/rustmgr/main/packaging/scoop/rustmgr.json
+  scoop bucket add angina830 https://github.com/Angina830/scoop-bucket
+  scoop install angina830/rustmgr
   ```
   Includes a `pre_uninstall` hook that safely unhooks IFEO and removes `rustmgr-svc` before removal.
 - **WinGet** (v1.6.0 manifests in [packaging/winget/](packaging/winget/), validated via `winget validate`):
@@ -207,7 +208,7 @@ MIT, see [LICENSE-MIT](LICENSE-MIT).
 
 - **Установщик NSIS (рекомендуется):** [Скачать `rustmgr-v1.0.0-windows-x64-setup.exe`](https://github.com/Angina830/rustmgr/releases/download/v1.0.0/rustmgr-v1.0.0-windows-x64-setup.exe) ([packaging/nsis/rustmgr.nsi](packaging/nsis/rustmgr.nsi)) — установка в 64-битный `Program Files`, опциональная установка `rustmgr-svc`, тихий режим `/S`. Деинсталлятор автоматически вызывает `rustmgr.exe --disable-ifeo` и `--uninstall-service` до удаления файлов.
 - **Портативный ZIP:** [Скачать `rustmgr-v1.0.0-windows-x64.zip`](https://github.com/Angina830/rustmgr/releases/download/v1.0.0/rustmgr-v1.0.0-windows-x64.zip) — распакуйте в любую папку и запустите `rustmgr.exe` (оставьте `rustmgr-svc.exe` рядом для опционального сервиса).
-- **Scoop** ([packaging/scoop/rustmgr.json](packaging/scoop/rustmgr.json)) с безопасным `pre_uninstall`-хуком (`scoop install https://raw.githubusercontent.com/Angina830/rustmgr/main/packaging/scoop/rustmgr.json`) и **WinGet** v1.6.0 ([packaging/winget/](packaging/winget/)).
+- **Scoop** ([Angina830/scoop-bucket](https://github.com/Angina830/scoop-bucket)) с безопасным `pre_uninstall`-хуком (`scoop bucket add angina830 https://github.com/Angina830/scoop-bucket; scoop install angina830/rustmgr`) и **WinGet** v1.6.0 ([packaging/winget/](packaging/winget/)).
 - **Политика подписи кода и проверка сборок:** официальные релизы собираются публично через GitHub Actions ([.github/workflows/release.yml](.github/workflows/release.yml)) с [SHA256SUMS.txt](https://github.com/Angina830/rustmgr/releases/download/v1.0.0/SHA256SUMS.txt) и **GitHub Artifact Attestations** (`gh attestation verify <file> --owner Angina830`). В релизный workflow интегрирована автоматическая Authenticode-подпись через **SignPath Foundation** (*Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/)*), которая активируется после одобрения заявки; до этого подлинность проверяется по `SHA256SUMS.txt` и build-provenance аттестациям. `rustmgr` не собирает телеметрию и не совершает сетевых запросов.
 
 ### Краткие итоги бенчмарков (подробнее в [таблицах выше](#benchmark))
