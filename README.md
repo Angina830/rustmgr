@@ -5,12 +5,12 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE-MIT)
 ![Platform: Windows](https://img.shields.io/badge/platform-Windows%2010%2F11-0078D6.svg)
 
-English | [Benchmarks](#benchmark) | [Русская версия](#русская-версия)
+English | [Installation](#installation) | [Benchmarks](#benchmark) | [Code Signing Policy](#code-signing-policy) | [Русская версия](#русская-версия)
 
 A fast, GPU-rendered Task Manager alternative for Windows, written in Rust with [GPUI](https://www.gpui.rs/).
 Process data comes straight from `NtQuerySystemInformation`, is collected on background threads, and reaches the UI as immutable snapshots, so the interface never blocks on system calls.
 
-> **Status: alpha (Phases 0–5 complete; 6/7 roadmap phases shipped).** Core Task Manager, the Process Hacker-style Deep Process Inspector (Phase 3), and optional reversible IFEO `taskmgr.exe` replacement + hardened `rustmgr-svc` helper service (Phase 4) are implemented. Phase 6 (memory map, minidumps, High-DPI/multi-GPU verification, installer & `winget`/`scoop`) is planned next (see [ROADMAP.md](ROADMAP.md)).
+> **Status: all 7 roadmap phases shipped (`7 / 7`).** Core Task Manager, Deep Process Inspector with Virtual Memory Map & `.dmp` minidumps (Phases 3 & 6), reversible IFEO `taskmgr.exe` replacement + hardened `rustmgr-svc` helper service (Phase 4), RAM optimization / Eco 1 FPS charts / High-DPI & multi-GPU hardening, and NSIS/Scoop/WinGet release packaging (Phase 6) are complete (see [ROADMAP.md](ROADMAP.md)).
 >
 > **AI Disclosure:** This project was built with heavy assistance from AI coding agents (code generation, Win32/GPUI UI layout, refactoring, and benchmark scripts) under human direction, live testing, and strict automated checks (`cargo test`, `cargo clippy -D warnings`).
 
@@ -18,14 +18,18 @@ Process data comes straight from `NtQuerySystemInformation`, is collected on bac
 
 ## What works today
 
-- **Processes**: Grouped (Apps / Background / Windows), flat and PPID-tree views; resizable columns; sorting; fuzzy search (name, PID, description) plus `:PORT` / `port:PORT` socket lookup; "keep selected process in place"; per-process CPU / memory / disk / GPU.
-- **Process actions & UAC**: End task, end process tree, suspend / resume, priority, CPU affinity, Efficiency Mode (EcoQoS), open file location (respects a custom default file manager), safe restart for `explorer.exe`, plus a one-click **UAC elevation button / Admin badge** with safe cross-IL single-instance handoff.
-- **Deep Process Inspector (Phase 3)**: Tabbed side drawer (`Overview`, `Threads`, `Modules`, `Network`, `Handles`) reading 64-bit & 32-bit WoW64 PEB (command line, working directory, environment), security token (owner/SID, integrity level, elevation, AppContainer, privileges), per-PID threads (live CPU%, wait state, `module+offset` start address, Suspend/Resume/Terminate), loaded DLLs with cached off-UI `WinVerifyTrust` / `.cat` signature checks, IPv4/IPv6 TCP & UDP sockets, hang-proof open handles (`CancelSynchronousIo`), and **"Who locks this file?"** (`Ctrl+Shift+L`, Restart Manager + handle scan).
-- **Performance**: live 60-second charts for CPU (overall and per core), memory, every physical disk, every network adapter and GPU (3D / copy / video engines, dedicated and shared VRAM).
+- **Processes**: Grouped (Apps / Background / Windows), flat and PPID-tree views; resizable columns; sorting; fuzzy search (name, PID, description) plus `:PORT` / `port:PORT` socket lookup; "keep selected process in place"; per-process CPU / memory / disk / GPU; lazy visible-row icon caching (bounded 192-texture LRU).
+- **Process actions, dumps & UAC**: End task, end process tree, suspend / resume, priority, CPU affinity, Efficiency Mode (EcoQoS), **Create Mini / Full Dump (`.dmp`)** via dynamically loaded `dbghelp.dll` (`MiniDumpWriteDump`), open file location (respects a custom default file manager), safe restart for `explorer.exe`, plus a one-click **UAC elevation button / Admin badge** with safe cross-IL single-instance handoff.
+- **Deep Process Inspector (Phases 3 & 6)**: Virtualized (`uniform_list`) 6-tab side drawer (`Overview`, `Threads`, `Modules`, `Network`, `Handles`, `Memory`) with smooth wheel scrolling and automatic memory reclamation on close/tab switch:
+  - 64-bit & 32-bit WoW64 PEB (command line, working directory, environment) and security token (owner/SID, integrity level, elevation, AppContainer, privileges).
+  - Per-PID threads (live CPU%, wait state, `module+offset` start address, Suspend/Resume/Terminate) and loaded DLLs with on-demand cached off-UI `WinVerifyTrust` / `.cat` signature verification.
+  - IPv4/IPv6 TCP & UDP sockets, single-pass hang-proof open handles (`CancelSynchronousIo`), and **"Who locks this file?"** (`Ctrl+Shift+L`, Restart Manager + handle scan).
+  - **Virtual Memory Map (`VirtualQueryEx`)**: Committed / Private / Image / Mapped totals, `RWX` and unbacked executable highlighting, category filters, cached NT-to-DOS mapped file paths, and click-to-copy.
+- **Performance**: live 60-second charts for CPU (overall and per core), memory, every physical disk, every network adapter and multi-GPU adapters (DXGI + PDH 3D / copy / video / compute engines, dedicated and shared VRAM), plus an **Eco 1 FPS charts** mode in **Settings -> Telemetry**.
 - **App history, Startup apps, Users, Details, Services** tabs, with start / stop / restart for services and enable / disable for startup entries.
-- **IFEO `taskmgr.exe` replacement & 3-tier Escape Hatch (Phase 4)**: Optional, cleanly reversible `taskmgr.exe` (`Ctrl+Shift+Esc` / `Ctrl+Alt+Del`) replacement from **Settings -> System**. `Ctrl+Shift+M` (titlebar / Settings button), holding `Shift` at startup (without false-triggering `Ctrl+Shift+Esc`), or `--native-taskmgr` opens the native Windows Task Manager via a 3-tier Escape Hatch (atomic RAII / service-watchdog unhook preserving native `autoElevate` & `uiAccess`, `DEBUG_ONLY_THIS_PROCESS` bypass, or elevated trampoline). A panic or GPU-init failure automatically unhooks IFEO and writes a crash log to `%LOCALAPPDATA%\rustmgr\`.
+- **IFEO `taskmgr.exe` replacement & 3-tier Escape Hatch (Phase 4)**: Optional, cleanly reversible `taskmgr.exe` (`Ctrl+Shift+Esc` / `Ctrl+Alt+Del`) replacement from **Settings -> System**. `Ctrl+Shift+M` (titlebar / Settings button), holding `Shift` at startup (without false-triggering `Ctrl+Shift+Esc`), or `--native-taskmgr` opens the native Windows Task Manager via a 3-tier Escape Hatch (atomic RAII / service-watchdog unhook preserving native `autoElevate` & `uiAccess`, `DEBUG_ONLY_THIS_PROCESS` bypass, or elevated trampoline). On any GPU/DirectX initialization failure or GPU panic, rustmgr writes `%LOCALAPPDATA%\rustmgr\crash.log`, automatically unhooks IFEO if active, launches native `taskmgr.exe`, and shows a zero-GPU Win32 notice so you are never stranded.
 - **Optional Helper Service (`rustmgr-svc`, Phase 4)**: Hardened local Windows service (`\\.\pipe\rustmgr_svc_v1`, fail-closed SDDL DACL + Medium-IL mandatory label, `PIPE_REJECT_REMOTE_CLIENTS`, per-connection sibling `rustmgr.exe` verification, critical system process protection, bounded 5 s unhook watchdog) managed right from **Settings -> System**. When running, elevated process actions, IFEO toggling, and elevated PEB/Token inspection transparently route through the service with zero UAC prompts (falling back cleanly to standard UAC when not installed).
-- **Run new task**, **always on top**, compact "Fewer details" mode, cross-IL single instance.
+- **Desktop polish**: Run new task, always on top, compact "Fewer details" mode, cross-IL single instance, High-DPI responsive layouts (125%–200%, down to `860×460`), smooth wheel scrolling across all views.
 - **Themes**: Strict UI and Task Manager+, each in Dark and Light. **Languages**: English and Russian.
 
 ## Screenshots
@@ -93,6 +97,19 @@ Reproduce locally with `cargo run --release -p sys-core --example bench` (or `sc
 | `telemetry_gpu` (DXGI + PDH engines) | 40 | 726.4 us | **729.3 us** | 760.4 us | 974.9 us |
 | `live_full_tick` (all collectors + history update) | 30 | 9.13 ms | **10.60 ms** | 12.27 ms | 12.91 ms |
 
+## Installation
+
+Pre-built Windows x64 release artifacts are published via [GitHub Releases](https://github.com/Angina830/rustmgr/releases):
+
+- **NSIS Windows Installer** (`rustmgr-v<ver>-windows-x64-setup.exe`, source in [packaging/nsis/rustmgr.nsi](packaging/nsis/rustmgr.nsi)): 64-bit Program Files install, optional Start Menu / Desktop shortcuts, opt-in `rustmgr-svc` helper service, and `/S` silent mode. The uninstaller automatically runs `rustmgr.exe --disable-ifeo` and `--uninstall-service` before deleting files so Windows Task Manager is always restored cleanly.
+- **Portable ZIP** (`rustmgr-v<ver>-windows-x64.zip`): Extract anywhere and run `rustmgr.exe` (keep `rustmgr-svc.exe` in the same folder if you plan to enable the optional helper service).
+- **Scoop** ([packaging/scoop/rustmgr.json](packaging/scoop/rustmgr.json)):
+  ```powershell
+  scoop install https://raw.githubusercontent.com/Angina830/rustmgr/main/packaging/scoop/rustmgr.json
+  ```
+  Includes a `pre_uninstall` hook that safely unhooks IFEO and removes `rustmgr-svc` before removal.
+- **WinGet** (v1.6.0 manifests in [packaging/winget/](packaging/winget/)): Ready for submission to `winget-pkgs` as `Angina830.rustmgr` (silent NSIS installer, validated via `winget validate`).
+
 ## Build and run
 
 Requires Rust 1.95+ on Windows (`x86_64-pc-windows-msvc`, selected by `rust-toolchain.toml`) and the MSVC build tools.
@@ -110,10 +127,21 @@ Use the **release** build (`target\release\rustmgr.exe`, plus optional `target\r
 
 ```text
 crates/
-  sys-core/   Windows telemetry, process control, deep inspector, IFEO & IPC (no GUI dependencies)
+  sys-core/   Windows telemetry, process control, deep inspector, memory map, minidump, IFEO & IPC (no GUI)
   service/    Optional hardened Windows Helper Service (rustmgr-svc.exe)
   app/        GPUI desktop frontend (rustmgr.exe)
+packaging/
+  nsis/       64-bit NSIS installer with safe IFEO/service uninstaller
+  scoop/      Scoop manifest with pre_uninstall safety hook
+  winget/     WinGet v1.6.0 multi-file manifests
 ```
+
+## Code Signing Policy
+
+- **Reproducible CI builds & provenance**: Official release artifacts (`rustmgr-v<ver>-windows-x64.zip` and `rustmgr-v<ver>-windows-x64-setup.exe`) are built exclusively from public GitHub Actions ([.github/workflows/release.yml](.github/workflows/release.yml)) on `windows-latest`, published alongside `SHA256SUMS.txt` and **GitHub Artifact Attestations** (`actions/attest-build-provenance@v2`, verifiable via `gh attestation verify <file> --owner Angina830`).
+- **SignPath Foundation Authenticode signing**: [.github/workflows/release.yml](.github/workflows/release.yml) integrates automated Authenticode signing via `signpath/github-action-submit-signing-request@v1` (`project-slug: rustmgr`, `signing-policy-slug: release-signing`), gated until **SignPath Foundation** open-source code signing enrollment is approved (*Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/)*). Prior to enrollment approval, releases are verified via `SHA256SUMS.txt` and GitHub build provenance attestations.
+- **Roles & governance**: Commits and tagged releases from `main` are reviewed and approved by the project maintainer (`@Angina830`).
+- **Privacy**: `rustmgr` collects zero telemetry and makes zero network connections.
 
 ## Notes
 
@@ -136,21 +164,32 @@ MIT, see [LICENSE-MIT](LICENSE-MIT).
 **rustmgr** — быстрая альтернатива Диспетчеру задач Windows 10/11 на языке **Rust** с GPU-ускоренным интерфейсом на [GPUI](https://www.gpui.rs/).
 Все системные вызовы (`NtQuerySystemInformation`, DXGI, PDH, Win32 API) вынесены в фоновые потоки и передаются в интерфейс в виде иммутабельных снапшотов, поэтому UI не фризит даже при высокой нагрузке.
 
-> **Статус: альфа (фазы 0–5 завершены; реализовано 6 из 7 фаз дорожной карты).** Работают основной Диспетчер задач, глубокий инспектор процессов в стиле Process Hacker (Фаза 3), а также опциональная обратимая замена системного `taskmgr.exe` через IFEO и защищённый вспомогательный сервис `rustmgr-svc` (Фаза 4). В планах на Фазу 6 — карта памяти, минидампы, проверка High-DPI/multi-GPU и установщик / `winget` / `scoop` (см. [ROADMAP.md](ROADMAP.md)).
+> **Статус: реализованы все 7 фаз дорожной карты (`7 / 7`).** Работают основной Диспетчер задач, глубокий инспектор процессов с картой памяти и минидампами `.dmp` (Фазы 3 и 6), опциональная обратимая замена `taskmgr.exe` через IFEO и защищённый сервис `rustmgr-svc` (Фаза 4), оптимизация ОЗУ / Эко-режим графиков 1 FPS / High-DPI и multi-GPU, а также установщик NSIS, манифесты Scoop/WinGet и релизный CI (Фаза 6; см. [ROADMAP.md](ROADMAP.md)).
 >
 > **Использование нейросетей (AI Disclosure):** Проект разработан при активном участии AI-агентов (генерация кода, вёрстка GPUI-интерфейса, рефакторинг, скрипты бенчмарков) под управлением и проверкой автора на живой системе, с обязательным прогоном `cargo test` и `cargo clippy -D warnings`.
 
 ### Что уже работает
 
-- **Процессы:** режимы *Группы* (Приложения / Фоновые / Windows), *Список* и *Дерево (PPID)*; изменение ширины колонок мышкой; сортировка; мгновенный fuzzy-поиск (имя, PID, путь) и поиск по портам (`:PORT` / `port:PORT`); опция **«Удерживать выбранный процесс на месте»**; по-процессная загрузка ЦП / ОЗУ / Диска / ГП.
-- **Действия над процессами и UAC:** завершить задачу, завершить дерево процессов, заморозить/возобновить (`Suspend/Resume`), приоритет, привязка к ядрам (`CPU Affinity`), режим эффективности (`EcoQoS`), открытие расположения файла (с поддержкой кастомных файловых менеджеров вроде `rustyfiles`), безопасный **перезапуск `explorer.exe`**, а также кнопка повышения прав **UAC / бейдж Admin** в шапке с безопасной передачей единственного экземпляра между уровнями целостности.
-- **Глубокий инспектор процессов (Фаза 3):** боковая панель с вкладками (`Обзор`, `Потоки`, `Модули`, `Сеть`, `Хэндлы`) — чтение PEB 64-bit и 32-bit WoW64 (командная строка, рабочая папка, переменные окружения), токен безопасности (владелец/SID, Integrity Level, UAC, AppContainer, привилегии), потоки (CPU%, состояние ожидания, стартовый адрес `module+offset`, заморозка/завершение), загруженные DLL с кэшированной проверкой цифровых подписей (`WinVerifyTrust` + `.cat`), сокеты TCP/UDP IPv4/IPv6, зависание-устойчивый список хэндлов (`CancelSynchronousIo`) и инструмент **«Кто блокирует файл?»** (`Ctrl+Shift+L`, Restart Manager + скан хэндлов).
-- **Производительность:** живые графики за 60 секунд для ЦП (общий и по логическим ядрам), памяти, каждого физического диска, каждого сетевого адаптера и видеокарты (движки 3D / Copy / Video, выделенная и общая видеопамять).
+- **Процессы:** режимы *Группы* (Приложения / Фоновые / Windows), *Список* и *Дерево (PPID)*; изменение ширины колонок мышкой; сортировка; мгновенный fuzzy-поиск (имя, PID, путь) и поиск по портам (`:PORT` / `port:PORT`); опция **«Удерживать выбранный процесс на месте»**; по-процессная загрузка ЦП / ОЗУ / Диска / ГП; ленивое извлечение иконок только для видимых строк (LRU-кэш на 192 текстуры).
+- **Действия над процессами, дампы и UAC:** завершить задачу, завершить дерево процессов, заморозить/возобновить (`Suspend/Resume`), приоритет, привязка к ядрам (`CPU Affinity`), режим эффективности (`EcoQoS`), **создание Mini/Full дампов (`.dmp`)** через динамически загружаемый `dbghelp.dll` (`MiniDumpWriteDump`), открытие расположения файла (с поддержкой кастомных файловых менеджеров вроде `rustyfiles`), безопасный **перезапуск `explorer.exe`**, а также кнопка **UAC / бейдж Admin** в шапке с безопасной передачей единственного экземпляра между уровнями целостности.
+- **Глубокий инспектор процессов (Фазы 3 и 6):** виртуализированная (`uniform_list`) боковая панель из 6 вкладок (`Обзор`, `Потоки`, `Модули`, `Сеть`, `Хэндлы`, `Память`) с плавным скроллом и освобождением памяти при закрытии/переключении вкладок:
+  - PEB 64-bit и 32-bit WoW64 (командная строка, рабочая папка, переменные окружения) и токен безопасности (владелец/SID, Integrity Level, UAC, AppContainer, привилегии).
+  - Потоки (CPU%, состояние ожидания, стартовый адрес `module+offset`, заморозка/завершение) и загруженные DLL с кэшированной проверкой цифровых подписей (`WinVerifyTrust` + `.cat`) по кнопке **«Проверить подписи»**.
+  - Сокеты TCP/UDP IPv4/IPv6, однопроходный зависание-устойчивый список хэндлов (`CancelSynchronousIo`) и инструмент **«Кто блокирует файл?»** (`Ctrl+Shift+L`, Restart Manager + скан хэндлов).
+  - **Карта виртуальной памяти (`VirtualQueryEx`):** сводка Committed / Private / Image / Mapped, подсветка `RWX` и неподтверждённых исполняемых регионов, фильтры по типам, кэшированные пути отображённых файлов и копирование по клику.
+- **Производительность:** живые графики за 60 секунд для ЦП (общий и по логическим ядрам), памяти, каждого физического диска, каждого сетевого адаптера и систем с несколькими видеокартами (DXGI + PDH: 3D / Copy / Video / Compute, выделенная и общая видеопамять), а также **Эко-режим графиков (1 FPS)** в **Настройки → Телеметрия**.
 - **Дополнительные вкладки:** Журнал приложений, Автозагрузка (включение/отключение), Пользователи, Подробности, Службы (запуск/остановка/перезапуск).
-- **Замена `taskmgr.exe` через IFEO и 3-уровневый Escape Hatch (Фаза 4):** опциональная полностью обратимая замена системного Диспетчера задач (`Ctrl+Shift+Esc` / `Ctrl+Alt+Del`) из **Настройки → Система**. Кнопка в шапке / `Ctrl+Shift+M`, удержание `Shift` при запуске (без ложного срабатывания на `Ctrl+Shift+Esc`) или флаг `--native-taskmgr` запускают оригинальный `taskmgr.exe` через 3-уровневый Escape Hatch (атомарное временное снятие перехвата с сохранением `autoElevate` и `uiAccess`, обход `DEBUG_ONLY_THIS_PROCESS` или повышенный трамплин). При панике или сбое инициализации GPU перехват IFEO снимается автоматически, а краш-лог сохраняется в `%LOCALAPPDATA%\rustmgr\`.
+- **Замена `taskmgr.exe` через IFEO и 3-уровневый Escape Hatch (Фаза 4):** опциональная полностью обратимая замена системного Диспетчера задач (`Ctrl+Shift+Esc` / `Ctrl+Alt+Del`) из **Настройки → Система**. Кнопка в шапке / `Ctrl+Shift+M`, удержание `Shift` при запуске (без ложного срабатывания на `Ctrl+Shift+Esc`) или флаг `--native-taskmgr` запускают оригинальный `taskmgr.exe` через 3-уровневый Escape Hatch (атомарное снятие перехвата с сохранением `autoElevate` и `uiAccess`, обход `DEBUG_ONLY_THIS_PROCESS` или повышенный трамплин). При любом сбое GPU/DirectX при запуске или GPU-панике `rustmgr` записывает `%LOCALAPPDATA%\rustmgr\crash.log`, автоматически снимает IFEO, запускает штатный `taskmgr.exe` и показывает нативное Win32-уведомление без GPU.
 - **Опциональный вспомогательный сервис `rustmgr-svc` (Фаза 4):** защищённая локальная служба Windows (`\\.\pipe\rustmgr_svc_v1`, строгий SDDL + Medium-IL, `PIPE_REJECT_REMOTE_CLIENTS`, проверка соседнего бинарника `rustmgr.exe` на каждое подключение, защита критических системных процессов, 5-секундный watchdog восстановления IFEO) с управлением прямо из **Настройки → Система**. При активном сервисе повышенные действия над процессами, переключение IFEO и инспекция PEB/токена выполняются прозрачно без окон UAC (без сервиса сохраняется стандартная кнопка UAC).
-- **Удобства:** диалог «Запустить новую задачу», режим «Поверх всех окон», компактный вид «Меньше подробностей», один экземпляр окна.
+- **Удобства:** «Запустить новую задачу», «Поверх всех окон», компактный вид «Меньше подробностей», один экземпляр окна, адаптивная вёрстка под High-DPI (125%–200%, от `860×460`), плавная прокрутка колёсиком во всех списках.
 - **Темы и языки:** *Strict UI* и *Task Manager+* (Тёмная и Светлая темы), русский и английский языки.
+
+### Установка и политика подписи кода
+
+- **Установщик NSIS** (`rustmgr-v<ver>-windows-x64-setup.exe`, [packaging/nsis/rustmgr.nsi](packaging/nsis/rustmgr.nsi)): установка в 64-битный `Program Files`, опциональная установка `rustmgr-svc`, тихий режим `/S`. Деинсталлятор автоматически вызывает `rustmgr.exe --disable-ifeo` и `--uninstall-service` до удаления файлов.
+- **Портативный ZIP** (`rustmgr-v<ver>-windows-x64.zip`): распакуйте в любую папку и запустите `rustmgr.exe` (оставьте `rustmgr-svc.exe` рядом для опционального сервиса).
+- **Scoop** ([packaging/scoop/rustmgr.json](packaging/scoop/rustmgr.json)) с безопасным `pre_uninstall`-хуком и **WinGet** v1.6.0 ([packaging/winget/](packaging/winget/)).
+- **Политика подписи кода и проверка сборок:** официальные релизы собираются публично через GitHub Actions ([.github/workflows/release.yml](.github/workflows/release.yml)) с `SHA256SUMS.txt` и **GitHub Artifact Attestations** (`gh attestation verify <file> --owner Angina830`). В релизный workflow интегрирована автоматическая Authenticode-подпись через **SignPath Foundation** (*Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/)*), которая активируется после одобрения заявки; до этого подлинность проверяется по `SHA256SUMS.txt` и build-provenance аттестациям. `rustmgr` не собирает телеметрию и не совершает сетевых запросов.
 
 ### Краткие итоги бенчмарков (подробнее в [таблицах выше](#benchmark))
 
