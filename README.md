@@ -37,7 +37,7 @@ Process data comes straight from `NtQuerySystemInformation`, is collected on bac
 | Capability | Windows `Taskmgr.exe` | Process Explorer / System Informer | `rustmgr` |
 | --- | :---: | :---: | :---: |
 | **GPU-rendered UI + non-blocking NTAPI polling** | No (UI stutters) | GDI / Win32 | **Yes (GPUI + `ArcSwap`)** |
-| **Average tab switch latency** | 177.5 ms | Fast | **29.5 ms (6.02x faster)** |
+| **Average tab switch latency** | 177.5 ms | Fast | **31.9 ms (5.56x faster)** |
 | **PEB, Token, Threads, DLL signatures, Handles** | No | Yes | **Yes (virtualized)** |
 | **`VirtualQueryEx` Memory Map (`RWX` / unbacked)** | No | Yes | **Yes** |
 | **`:PORT` socket search & "Who locks this file?"** | Partial / slow | Separate tools | **Built-in (`Ctrl+Shift+L`)** |
@@ -56,58 +56,59 @@ Process data comes straight from `NtQuerySystemInformation`, is collected on bac
 
 ## Benchmark
 
-Measured on **AMD Ryzen 5 5600 (6C/12T), 32 GB RAM, Windows 10 22H2 (10.0.19045)** with **412 live processes** (release build, 1.0 s polling interval, steady-state 5 s average after 6 s warmup).
+Measured on **AMD Ryzen 5 5600 (6C/12T), 32 GB RAM, Windows 10 22H2 (10.0.19045)** with **469 live processes** (`rustmgr v1.0.0` release build, 1.0 s polling interval, steady-state 5 s average after 6 s warmup).
 
 ![Benchmark](docs/screenshots/benchmark.png)
 
-### Tab-Switching Latency (`6.02x` faster on average)
+### Tab-Switching Latency (`5.56x` faster on average)
 
 Measured via `PrintWindow` pixel-change detection from click / `Ctrl+Tab` to the first rendered frame of the destination tab (`scripts/bench_tabs.ps1`):
 
 ![Tab-switching benchmark](docs/screenshots/benchmark_tabs.png)
 
-| Tab | `Taskmgr.exe` | `rustmgr.exe` | Speedup |
+| Tab | `Taskmgr.exe` | `rustmgr.exe` (`v1.0.0`) | Speedup |
 | --- | :---: | :---: | :---: |
-| **Users** | 467.5 ms | **29.5 ms** | **15.8x** |
-| **Services** | 327.5 ms | **30.4 ms** | **10.8x** |
-| **Startup** | 158.1 ms | **30.7 ms** | **5.1x** |
-| **Performance** | 109.3 ms | **25.2 ms** | **4.3x** |
-| **Processes** | 60.2 ms | **30.4 ms** | **2.0x** |
-| **Details** | 60.1 ms | **30.5 ms** | **2.0x** |
-| **App history** | 60.1 ms | **29.7 ms** | **2.0x** |
-| **Average (all 7 tabs)** | **177.5 ms** | **29.5 ms** | **6.02x** |
+| **Users** | 467.5 ms | **30.0 ms** | **15.6x** |
+| **Services** | 327.5 ms | **29.5 ms** | **11.1x** |
+| **Startup** | 158.1 ms | **28.9 ms** | **5.5x** |
+| **Performance** | 109.3 ms | **36.8 ms** | **3.0x** |
+| **Processes** | 60.2 ms | **30.9 ms** | **1.9x** |
+| **Details** | 60.1 ms | **32.3 ms** | **1.9x** |
+| **App history** | 60.1 ms | **34.8 ms** | **1.7x** |
+| **Average (all 7 tabs)** | **177.5 ms** | **31.9 ms** | **5.56x** |
 
-### Desktop App Overhead & Startup
+### Desktop App Overhead & Startup (`v1.0.0`)
 
 | Scenario | CPU (%) | Working Set | Private Bytes | Handles |
 | --- | :---: | :---: | :---: | :---: |
-| `rustmgr` — Minimized | **0.13%** | 76.8 MB | 80.9 MB | 1,447 |
-| `rustmgr` — Processes | **0.26%** | 81.5 MB | 90.9 MB | 1,439 |
-| `rustmgr` — Performance (CPU Overall, 20 FPS chart) | 0.80% | 75.0 MB | 79.2 MB | 1,447 |
-| `rustmgr` — Performance (12 Logical Cores, 10 FPS) | 0.94% | 75.7 MB | 79.9 MB | 1,447 |
-| `rustmgr` — Performance (GPU 0, DXGI + PDH) | 1.12% | 76.6 MB | 80.8 MB | 1,447 |
-| `Taskmgr.exe` (Windows baseline, active Processes tab) | 0.31% | **69.0 MB** | **41.1 MB** | **~684** |
+| `rustmgr` — Minimized | **0.13%** | 70.9 MB | 80.5 MB | 1,331 |
+| `rustmgr` — Performance (**Eco 1 FPS** chart) | **0.26%** | **70.1 MB** | 77.6 MB | 1,323 |
+| `rustmgr` — Processes | 0.29% | 80.7 MB | 90.2 MB | 1,425 |
+| `rustmgr` — Performance (GPU 0, DXGI + PDH) | 0.47% | 71.6 MB | 82.4 MB | 1,331 |
+| `rustmgr` — Performance (12 Logical Cores) | 1.04% | 72.6 MB | 82.3 MB | 1,331 |
+| `rustmgr` — Performance (CPU Overall, 20 FPS chart) | 1.20% | 71.7 MB | 79.4 MB | 1,331 |
+| `Taskmgr.exe` (Windows baseline, active Processes tab) | 0.21% | 70.8 MB | **42.8 MB** | **776** |
 
-- **Cold start to visible window**: `rustmgr` **176.4 ms** median (`p95`: **188.3 ms**, 5 runs) vs `Taskmgr.exe` **160.9 ms**.
-- **20 s fast-poll soak test** (250 ms polling = ~80 ticks on Performance): **-14.93 MB** Private Bytes delta (initial icon/metadata working buffers released), **+1** handle (`1338 -> 1339`).
+- **Cold start to visible window**: `rustmgr v1.0.0` **202.9 ms** median (`p95`: **217.6 ms**, 5 runs) vs `Taskmgr.exe` **160.9 ms**.
+- **20 s fast-poll soak test** (250 ms polling = ~80 ticks on Performance): **+4.98 MB** Private Bytes (`77.74 -> 82.72 MB`), **+1** handle (`1,223 -> 1,224`).
 
-### Backend Microbenchmarks (`sys-core`)
+### Backend Microbenchmarks (`sys-core v1.0.0`)
 
 Reproduce locally with `cargo run --release -p sys-core --example bench` (or `scripts/bench.ps1` for the full suite):
 
 | Benchmark | Iterations | Min | Median (p50) | p95 | Max |
 | --- | :---: | :---: | :---: | :---: | :---: |
-| `process_collect_ntapi` (`NtQuerySystemInformation`, 412 procs) | 100 | 2.16 ms | **2.81 ms** | 4.18 ms | 5.55 ms |
-| `view_project_flat` (sort 412 procs by CPU) | 500 | 15.8 us | **15.9 us** | 16.3 us | 28.2 us |
-| `view_project_tree` (PPID hierarchy, 412 procs) | 500 | 23.8 us | **24.6 us** | 28.0 us | 61.2 us |
-| `view_project_grouped` (group & aggregate, 412 procs) | 500 | 60.6 us | **61.5 us** | 71.4 us | 116.6 us |
-| `fuzzy_search_svchost` (`nucleo-matcher`, 412 procs) | 500 | 45.5 us | **46.1 us** | 61.8 us | 99.7 us |
-| `telemetry_cpu` (system + 12 logical cores) | 500 | 2.24 ms | **2.61 ms** | 3.35 ms | 4.75 ms |
-| `telemetry_memory` (RAM, commit, pools) | 500 | 2.13 ms | **2.46 ms** | 3.12 ms | 4.10 ms |
-| `telemetry_network` (`GetIfTable2`, all adapters) | 100 | 398.6 us | **401.7 us** | 443.4 us | 526.1 us |
-| `telemetry_disk` (PDH + volumes) | 40 | 36.0 us | **37.5 us** | 84.2 us | 96.2 us |
-| `telemetry_gpu` (DXGI + PDH engines) | 40 | 726.4 us | **729.3 us** | 760.4 us | 974.9 us |
-| `live_full_tick` (all collectors + history update) | 30 | 9.13 ms | **10.60 ms** | 12.27 ms | 12.91 ms |
+| `process_collect_ntapi` (`NtQuerySystemInformation`, 469 procs) | 100 | 3.98 ms | **5.10 ms** | 6.34 ms | 6.64 ms |
+| `view_project_flat` (sort 469 procs by CPU) | 500 | 18.2 us | **18.3 us** | 24.2 us | 35.0 us |
+| `view_project_tree` (PPID hierarchy, 469 procs) | 500 | 28.5 us | **29.2 us** | 50.8 us | 83.3 us |
+| `view_project_grouped` (group & aggregate, 469 procs) | 500 | 72.2 us | **74.5 us** | 132.7 us | 165.5 us |
+| `fuzzy_search_svchost` (`nucleo-matcher`, 469 procs) | 500 | 51.7 us | **56.6 us** | 98.3 us | 142.9 us |
+| `telemetry_cpu` (system + 12 logical cores) | 500 | 3.44 ms | **5.60 ms** | 10.04 ms | 23.73 ms |
+| `telemetry_memory` (RAM, commit, pools) | 500 | 3.53 ms | **4.83 ms** | 6.17 ms | 22.91 ms |
+| `telemetry_network` (`GetIfTable2`, all adapters) | 100 | 379.5 us | **387.5 us** | 507.5 us | 551.7 us |
+| `telemetry_disk` (PDH + volumes) | 40 | 37.9 us | **39.1 us** | 82.8 us | 89.8 us |
+| `telemetry_gpu` (DXGI + PDH engines) | 40 | 747.2 us | **771.2 us** | 1.39 ms | 1.39 ms |
+| `live_full_tick` (all collectors + history update) | 30 | 15.95 ms | **18.32 ms** | 23.55 ms | 24.81 ms |
 
 ## Installation
 
@@ -211,11 +212,11 @@ MIT, see [LICENSE-MIT](LICENSE-MIT).
 - **Scoop** ([Angina830/scoop-bucket](https://github.com/Angina830/scoop-bucket)) с безопасным `pre_uninstall`-хуком (`scoop bucket add angina830 https://github.com/Angina830/scoop-bucket; scoop install angina830/rustmgr`) и **WinGet** v1.6.0 ([packaging/winget/](packaging/winget/)).
 - **Политика подписи кода и проверка сборок:** официальные релизы собираются публично через GitHub Actions ([.github/workflows/release.yml](.github/workflows/release.yml)) с [SHA256SUMS.txt](https://github.com/Angina830/rustmgr/releases/download/v1.0.0/SHA256SUMS.txt) и **GitHub Artifact Attestations** (`gh attestation verify <file> --owner Angina830`). В релизный workflow интегрирована автоматическая Authenticode-подпись через **SignPath Foundation** (*Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/)*), которая активируется после одобрения заявки; до этого подлинность проверяется по `SHA256SUMS.txt` и build-provenance аттестациям. `rustmgr` не собирает телеметрию и не совершает сетевых запросов.
 
-### Краткие итоги бенчмарков (подробнее в [таблицах выше](#benchmark))
+### Краткие итоги бенчмарков `v1.0.0` (подробнее в [таблицах выше](#benchmark))
 
-- **Переключение вкладок в среднем в 6.02× быстрее**, чем в стандартном Диспетчере задач Windows (`29.5 мс` против `177.5 мс`; на `Пользователях` и `Службах` — в `10–15×` быстрее).
-- **CPU на вкладке процессов:** `0.26%` (против `0.31%` у `Taskmgr.exe`) и `0.13%` в свёрнутом состоянии; полный тик сбора всех 412 процессов на `sys-core` занимает `2.81 мс`.
-- **Компромиссы:** выше потребление ОЗУ (`81.5 MB` Working Set против `69.0 MB` у `Taskmgr.exe` из-за GPU-буферов и кэша иконок) и `0.80–1.12%` CPU при отрисовке плавных 20 FPS графиков.
+- **Переключение вкладок в среднем в 5.56× быстрее**, чем в стандартном Диспетчере задач Windows (`31.9 мс` против `177.5 мс`; на `Пользователях` и `Службах` — в `11–16×` быстрее).
+- **CPU и память:** `0.13%` в свёрнутом состоянии, **`0.26%` CPU и `70.1 MB` Working Set** в **Eco-режиме 1 FPS** на вкладке «Производительность» (ниже Working Set `Taskmgr.exe` — `70.8 MB`), `0.29%` на вкладке процессов (469 живых процессов).
+- **Компромиссы:** выше Private Bytes (`77.6–90.2 MB` против `42.8 MB` у `Taskmgr.exe` из-за GPU-буферов GPUI) и `0.94–1.20%` CPU при отрисовке плавных 20 FPS графиков (включаемый Eco 1 FPS снижает нагрузку до `0.26%`).
 
 ### Сборка и запуск
 

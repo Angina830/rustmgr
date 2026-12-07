@@ -135,10 +135,15 @@ try {
         $p | ConvertTo-Json -Depth 5 | Set-Content $prefsPath -Encoding UTF8
     }
 
-    # 1) Measure Taskmgr.exe
+    # 1) Measure Taskmgr.exe (IFEO-aware launch)
     Get-Process Taskmgr -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
     Start-Sleep -Milliseconds 400
-    Start-Process "C:\Windows\System32\taskmgr.exe"
+    $ifeo = Get-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\taskmgr.exe' -ErrorAction SilentlyContinue
+    if ($ifeo -and $ifeo.Debugger) {
+        Start-Process $rustExe -ArgumentList "--native-taskmgr" | Out-Null
+    } else {
+        Start-Process "C:\Windows\System32\taskmgr.exe" | Out-Null
+    }
     $hTm = [IntPtr]::Zero
     for ($w = 0; $w -lt 40; $w++) {
         Start-Sleep -Milliseconds 150

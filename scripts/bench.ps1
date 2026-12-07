@@ -14,6 +14,17 @@ $Exe = Join-Path $RepoRoot "target\release\rustmgr.exe"
 if (-not (Test-Path $Exe)) {
     throw "Release binary not found at $Exe. Run 'cargo build --release' first."
 }
+$CargoToml = Get-Content (Join-Path $RepoRoot "Cargo.toml") -Raw
+$AppVersion = if ($CargoToml -match '(?ms)\[workspace\.package\].*?^\s*version\s*=\s*"([^"]+)"') { "v$($Matches[1])" } else { "v1.0.0" }
+
+function Start-NativeTaskmgrForBench($rustExe) {
+    $ifeo = Get-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\taskmgr.exe' -ErrorAction SilentlyContinue
+    if ($ifeo -and $ifeo.Debugger) {
+        Start-Process $rustExe -ArgumentList "--native-taskmgr" | Out-Null
+    } else {
+        Start-Process "C:\Windows\System32\taskmgr.exe" | Out-Null
+    }
+}
 
 Add-Type -AssemblyName System.Drawing
 Add-Type @"
@@ -128,6 +139,7 @@ if (Test-Path $prefsPath) { Copy-Item $prefsPath $prefsBackup -Force }
 $pJson = Get-Content $prefsPath -Raw | ConvertFrom-Json
 $pJson.sidebar_collapsed = $false
 $pJson.poll_interval_ms = 1000
+if ($pJson.PSObject.Properties['eco_charts_1fps']) { $pJson.eco_charts_1fps = $false } else { $pJson | Add-Member -NotePropertyName eco_charts_1fps -NotePropertyValue $false }
 $pJson | ConvertTo-Json -Depth 5 | Set-Content $prefsPath -Encoding UTF8
 
 # Processes view
@@ -158,16 +170,33 @@ Start-Sleep -Seconds 1
 $mMinimized = Measure-SteadyProcess $pPerf 5
 Stop-Process -Id $pPerf.Id -Force -ErrorAction SilentlyContinue
 
-# Windows Taskmgr.exe steady-state baseline (if running)
+# Performance CPU Overall in Eco 1 FPS chart mode
+$pJson.eco_charts_1fps = $true
+$pJson | ConvertTo-Json -Depth 5 | Set-Content $prefsPath -Encoding UTF8
+$pPerfEco = Start-Process $Exe -ArgumentList "--allow-multiple","--tab=performance" -PassThru
+Start-Sleep -Seconds 6
+$mPerfEco = Measure-SteadyProcess $pPerfEco 5
+Stop-Process -Id $pPerfEco.Id -Force -ErrorAction SilentlyContinue
+$pJson.eco_charts_1fps = $false
+$pJson | ConvertTo-Json -Depth 5 | Set-Content $prefsPath -Encoding UTF8
+
+# Windows Taskmgr.exe steady-state baseline (IFEO-aware launch)
 $mTaskmgr = $null
+$tmStartedHere = $false
 $tm = Get-Process Taskmgr -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
 if (-not $tm) {
-    Start-Process "C:\Windows\System32\taskmgr.exe"
-    Start-Sleep -Seconds 4
-    $tm = Get-Process Taskmgr -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
+    Start-NativeTaskmgrForBench $Exe
+    $tmStartedHere = $true
+    for ($w = 0; $w -lt 25; $w++) {
+        Start-Sleep -Milliseconds 250
+        $tm = Get-Process Taskmgr -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
+        if ($tm) { break }
+    }
+    if ($tm) { Start-Sleep -Seconds 4 }
 }
 if ($tm) {
     $mTaskmgr = Measure-SteadyProcess $tm 5
+    if ($tmStartedHere) { Stop-Process -Id $tm.Id -Force -ErrorAction SilentlyContinue }
 }
 
 Write-Host "[4/5] Running 20s fast-poll (250ms) memory & handle soak test..."
@@ -195,6 +224,7 @@ $summary = [PSCustomObject]@{
     views = [PSCustomObject]@{
         processes    = $mProcesses
         perf_cpu     = $mPerfCpu
+        perf_cpu_eco = $mPerfEco
         perf_percore = $mPerfPerCore
         perf_gpu     = $mPerfGpu
         minimized    = $mMinimized
@@ -247,7 +277,7 @@ if ($GenerateChart) {
     $bTrack = New-Object System.Drawing.SolidBrush $trackBg
     $penBorder = New-Object System.Drawing.Pen $border, 1
 
-    $g.DrawString("rustmgr v0.1.0 - Performance & Overhead Benchmark", $fTitle, $bMain, 24, 18)
+    $g.DrawString("rustmgr $AppVersion - Performance & Overhead Benchmark", $fTitle, $bMain, 24, 18)
     $g.DrawString($summary.env, $fSub, $bMuted, 24, 44)
 
     function Draw-Panel($x, $y, $pw, $ph, $title, $sub) {
