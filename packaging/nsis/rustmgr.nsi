@@ -134,7 +134,7 @@ Var ServiceWasRunning
 ; ----------------------------------------------------------------------------
 Function .onInit
   ${IfNot} ${RunningX64}
-    MessageBox MB_OK|MB_ICONSTOP /SD IDOK "${APP_NAME} requires 64-bit Windows (x64)."
+    MessageBox MB_OK|MB_ICONSTOP "${APP_NAME} requires 64-bit Windows (x64)." /SD IDOK
     Abort
   ${EndIf}
 
