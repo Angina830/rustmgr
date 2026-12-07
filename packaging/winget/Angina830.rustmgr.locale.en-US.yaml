@@ -1,0 +1,36 @@
+# Created using scripts/generate_manifests.ps1 (template)
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
+
+PackageIdentifier: Angina830.rustmgr
+PackageVersion: 0.1.0
+PackageLocale: en-US
+Publisher: Angina830
+PublisherUrl: https://github.com/Angina830
+PublisherSupportUrl: https://github.com/Angina830/rustmgr/issues
+Author: Angina830
+PackageName: rustmgr
+PackageUrl: https://github.com/Angina830/rustmgr
+License: MIT
+LicenseUrl: https://github.com/Angina830/rustmgr/blob/main/LICENSE-MIT
+Copyright: Copyright (c) 2026 rustmgr contributors
+CopyrightUrl: https://github.com/Angina830/rustmgr/blob/main/LICENSE-MIT
+ShortDescription: Fast, GPU-rendered Windows Task Manager replacement written in Rust with GPUI.
+Description: >-
+  rustmgr is a fast, GPU-rendered Task Manager alternative for Windows written in Rust with GPUI.
+  Process and system telemetry are collected off the UI thread via NtQuerySystemInformation, DXGI,
+  PDH, and IP Helper APIs and streamed to the UI as immutable snapshots. Includes a Deep Process
+  Inspector (PEB, security tokens, threads, signed modules, network sockets, open handles, memory
+  map, process minidumps, and file-lock finder), optional reversible IFEO taskmgr.exe replacement
+  with a 3-tier native Task Manager escape hatch, and an optional hardened rustmgr-svc helper service.
+Moniker: rustmgr
+Tags:
+  - task-manager
+  - process-monitor
+  - system-monitor
+  - rust
+  - gpui
+  - performance
+  - windows
+ReleaseNotesUrl: https://github.com/Angina830/rustmgr/releases/tag/v0.1.0
+ManifestType: defaultLocale
+ManifestVersion: 1.6.0

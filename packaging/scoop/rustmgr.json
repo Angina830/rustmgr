@@ -1,0 +1,45 @@
+{
+    "##": "Template Scoop manifest. The release workflow and scripts/generate_manifests.ps1 populate version, url, and the real SHA256 hash from SHA256SUMS.txt.",
+    "version": "0.1.0",
+    "description": "Fast, GPU-rendered Windows Task Manager replacement written in Rust with GPUI",
+    "homepage": "https://github.com/Angina830/rustmgr",
+    "license": "MIT",
+    "architecture": {
+        "64bit": {
+            "url": "https://github.com/Angina830/rustmgr/releases/download/v0.1.0/rustmgr-v0.1.0-windows-x64.zip",
+            "hash": "0000000000000000000000000000000000000000000000000000000000000000"
+        }
+    },
+    "bin": [
+        "rustmgr.exe",
+        "rustmgr-svc.exe"
+    ],
+    "shortcuts": [
+        [
+            "rustmgr.exe",
+            "rustmgr"
+        ]
+    ],
+    "pre_uninstall": [
+        "$exe = Join-Path $dir 'rustmgr.exe'",
+        "if (Test-Path $exe) {",
+        "    try { Start-Process -FilePath $exe -ArgumentList '--disable-ifeo' -Wait -WindowStyle Hidden -ErrorAction SilentlyContinue } catch {}",
+        "    try { Start-Process -FilePath $exe -ArgumentList '--uninstall-service' -Wait -WindowStyle Hidden -ErrorAction SilentlyContinue } catch {}",
+        "}"
+    ],
+    "notes": [
+        "Optional reversible IFEO Task Manager replacement and the hardened rustmgr-svc helper service can be configured inside Settings -> System.",
+        "Emergency native Task Manager escape hatch: press Ctrl+Shift+M inside rustmgr, hold Shift at startup, or run 'rustmgr --native-taskmgr'."
+    ],
+    "checkver": "github",
+    "autoupdate": {
+        "architecture": {
+            "64bit": {
+                "url": "https://github.com/Angina830/rustmgr/releases/download/v$version/rustmgr-v$version-windows-x64.zip"
+            }
+        },
+        "hash": {
+            "url": "$baseurl/SHA256SUMS.txt"
+        }
+    }
+}

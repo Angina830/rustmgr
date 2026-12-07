@@ -1,0 +1,360 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version to package (e.g. 0.1.0 or v0.1.0; defaults to Cargo.toml workspace version)'
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build, Sign, Package & Release (Windows x64)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Resolve release version
+        id: version
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          $raw = ''
+          if ($env:REF_TYPE -eq 'tag') {
+            $raw = $env:REF_NAME
+          } elseif (-not [string]::IsNullOrWhiteSpace($env:INPUT_VERSION)) {
+            $raw = $env:INPUT_VERSION
+          } else {
+            $cargo = Get-Content -LiteralPath 'Cargo.toml' -Raw
+            if ($cargo -match '(?ms)\[workspace\.package\].*?^\s*version\s*=\s*"([^"]+)"') {
+              $raw = $Matches[1]
+            } else {
+              throw 'Failed to extract workspace.package.version from Cargo.toml'
+            }
+          }
+
+          $semver = $raw.Trim() -replace '^[vV]', ''
+          if ($semver -notmatch '^(\d+\.\d+\.\d+)(?:[-.][0-9A-Za-z.]+)?$') {
+            throw "Invalid release version '$raw'. Expected semantic version like '0.1.0' or 'v0.1.0'."
+          }
+
+          $numericVersion = $Matches[1]
+          $fileVersion = "$numericVersion.0"
+          $tag = "v$semver"
+          $isPrerelease = if ($semver -match '-') { 'true' } else { 'false' }
+          $zipName = "rustmgr-$tag-windows-x64.zip"
+          $installerName = "rustmgr-$tag-windows-x64-setup.exe"
+
+          @(
+            "semver=$semver"
+            "tag=$tag"
+            "file_version=$fileVersion"
+            "is_prerelease=$isPrerelease"
+            "zip_name=$zipName"
+            "installer_name=$installerName"
+          ) | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+          Write-Host "Release version : $semver (tag: $tag, PE file version: $fileVersion, prerelease: $isPrerelease)"
+
+      - name: Set up Rust toolchain (stable-x86_64-pc-windows-msvc)
+        run: |
+          rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal --component rustfmt --component clippy
+          rustup default stable-x86_64-pc-windows-msvc
+          rustc --version
+          cargo --version
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all --check
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run tests
+        run: cargo test --workspace
+
+      - name: Build release binaries
+        run: cargo build --workspace --release
+
+      - name: Stage release binaries
+        run: |
+          New-Item -ItemType Directory -Path 'staging\bin' -Force | Out-Null
+          New-Item -ItemType Directory -Path 'dist' -Force | Out-Null
+          Copy-Item 'target\release\rustmgr.exe' 'staging\bin\rustmgr.exe' -Force
+          Copy-Item 'target\release\rustmgr-svc.exe' 'staging\bin\rustmgr-svc.exe' -Force
+          Get-ChildItem 'staging\bin' | Format-Table Name, Length -AutoSize
+
+      # ------------------------------------------------------------------------
+      # Optional Authenticode Code Signing via SignPath Foundation
+      # ------------------------------------------------------------------------
+      # Free code signing for open-source projects is provided by SignPath.io,
+      # certificate by SignPath Foundation (https://signpath.org/).
+      #
+      # To activate once SignPath Foundation approves the project:
+      #   1. Repository variable SIGNPATH_ENABLED = true
+      #   2. Repository variable SIGNPATH_ORG_ID  = <SignPath Organization ID>
+      #   3. Repository secret   SIGNPATH_API_TOKEN = <SignPath CI User API token>
+      #   4. Configure SignPath project slug `rustmgr` and policy `release-signing`
+      #      linked to this GitHub repository and release workflow.
+      #
+      # Until SIGNPATH_ENABLED == 'true', all SignPath steps are skipped cleanly
+      # and releases rely on SHA256SUMS.txt + GitHub Artifact Attestations.
+      # ------------------------------------------------------------------------
+      - name: Upload unsigned binaries for SignPath Foundation
+        id: upload-unsigned-binaries
+        if: ${{ vars.SIGNPATH_ENABLED == 'true' }}
+        uses: actions/upload-artifact@v6
+        with:
+          name: rustmgr-unsigned-binaries-${{ steps.version.outputs.tag }}
+          path: |
+            staging/bin/rustmgr.exe
+            staging/bin/rustmgr-svc.exe
+          retention-days: 1
+
+      - name: Submit binaries to SignPath Foundation
+        if: ${{ vars.SIGNPATH_ENABLED == 'true' }}
+        uses: signpath/github-action-submit-signing-request@v1
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORG_ID }}
+          project-slug: rustmgr
+          signing-policy-slug: release-signing
+          github-artifact-id: ${{ steps.upload-unsigned-binaries.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: staging/signed-bin
+
+      - name: Apply SignPath-signed binaries
+        if: ${{ vars.SIGNPATH_ENABLED == 'true' }}
+        run: |
+          $signedDir = 'staging\signed-bin'
+          $zips = Get-ChildItem -Path $signedDir -Filter '*.zip' -File -ErrorAction SilentlyContinue
+          foreach ($z in $zips) {
+            Expand-Archive -LiteralPath $z.FullName -DestinationPath $signedDir -Force
+          }
+
+          foreach ($exeName in @('rustmgr.exe', 'rustmgr-svc.exe')) {
+            $signedExe = Get-ChildItem -Path $signedDir -Filter $exeName -Recurse -File | Select-Object -First 1
+            if (-not $signedExe) {
+              throw "Expected signed binary '$exeName' was not found in '$signedDir'."
+            }
+            Copy-Item -LiteralPath $signedExe.FullName -Destination (Join-Path 'staging\bin' $exeName) -Force
+            $sig = Get-AuthenticodeSignature -FilePath (Join-Path 'staging\bin' $exeName)
+            Write-Host "Authenticode [$exeName]: $($sig.Status) ($($sig.SignerCertificate.Subject))"
+          }
+
+      - name: Package portable ZIP
+        env:
+          ZIP_NAME: ${{ steps.version.outputs.zip_name }}
+        run: |
+          $portableDir = 'staging\portable'
+          if (Test-Path $portableDir) { Remove-Item -Recurse -Force $portableDir }
+          New-Item -ItemType Directory -Path $portableDir -Force | Out-Null
+
+          Copy-Item 'staging\bin\rustmgr.exe' "$portableDir\rustmgr.exe" -Force
+          Copy-Item 'staging\bin\rustmgr-svc.exe' "$portableDir\rustmgr-svc.exe" -Force
+          Copy-Item 'LICENSE-MIT' "$portableDir\LICENSE-MIT" -Force
+          Copy-Item 'README.md' "$portableDir\README.md" -Force
+
+          $zipOut = Join-Path 'dist' $env:ZIP_NAME
+          if (Test-Path $zipOut) { Remove-Item -Force $zipOut }
+          Compress-Archive -Path "$portableDir\*" -DestinationPath $zipOut -CompressionLevel Optimal
+          Get-Item $zipOut | Format-Table Name, Length -AutoSize
+
+      - name: Build NSIS Windows installer
+        env:
+          SEMVER: ${{ steps.version.outputs.semver }}
+          FILE_VERSION: ${{ steps.version.outputs.file_version }}
+          INSTALLER_NAME: ${{ steps.version.outputs.installer_name }}
+        run: |
+          $makensisCmd = Get-Command makensis -ErrorAction SilentlyContinue
+          $makensis = if ($makensisCmd) { $makensisCmd.Source } else { $null }
+          if (-not $makensis) {
+            foreach ($candidate in @(
+              'C:\Program Files (x86)\NSIS\makensis.exe',
+              'C:\Program Files\NSIS\makensis.exe'
+            )) {
+              if (Test-Path -LiteralPath $candidate) {
+                $makensis = $candidate
+                break
+              }
+            }
+          }
+          if (-not $makensis) {
+            Write-Host 'NSIS not found on runner; installing via Chocolatey...'
+            choco install nsis -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "choco install nsis failed with exit code $LASTEXITCODE" }
+            $makensis = 'C:\Program Files (x86)\NSIS\makensis.exe'
+          }
+          if (-not (Test-Path -LiteralPath $makensis)) {
+            throw "makensis.exe not found after installation attempt."
+          }
+
+          $binDir = (Resolve-Path 'staging\bin').Path
+          $licenseFile = (Resolve-Path 'LICENSE-MIT').Path
+          $outFile = Join-Path (Resolve-Path 'dist').Path $env:INSTALLER_NAME
+
+          Write-Host "Running NSIS compiler: $makensis"
+          & $makensis `
+            "/DVERSION=$env:SEMVER" `
+            "/DFILE_VERSION=$env:FILE_VERSION" `
+            "/DBIN_DIR=$binDir" `
+            "/DLICENSE_FILE=$licenseFile" `
+            "/DOUT_FILE=$outFile" `
+            'packaging\nsis\rustmgr.nsi'
+          if ($LASTEXITCODE -ne 0) {
+            throw "makensis failed with exit code $LASTEXITCODE"
+          }
+          if (-not (Test-Path -LiteralPath $outFile)) {
+            throw "Expected installer was not created: $outFile"
+          }
+          Get-Item $outFile | Format-Table Name, Length -AutoSize
+
+      # Sign the compiled NSIS setup executable as well when SignPath is enabled
+      - name: Upload unsigned installer for SignPath Foundation
+        id: upload-unsigned-installer
+        if: ${{ vars.SIGNPATH_ENABLED == 'true' }}
+        uses: actions/upload-artifact@v6
+        with:
+          name: rustmgr-unsigned-installer-${{ steps.version.outputs.tag }}
+          path: dist/${{ steps.version.outputs.installer_name }}
+          retention-days: 1
+
+      - name: Submit installer to SignPath Foundation
+        if: ${{ vars.SIGNPATH_ENABLED == 'true' }}
+        uses: signpath/github-action-submit-signing-request@v1
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORG_ID }}
+          project-slug: rustmgr
+          signing-policy-slug: release-signing
+          github-artifact-id: ${{ steps.upload-unsigned-installer.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: staging/signed-installer
+
+      - name: Apply SignPath-signed installer
+        if: ${{ vars.SIGNPATH_ENABLED == 'true' }}
+        env:
+          INSTALLER_NAME: ${{ steps.version.outputs.installer_name }}
+        run: |
+          $signedDir = 'staging\signed-installer'
+          $zips = Get-ChildItem -Path $signedDir -Filter '*.zip' -File -ErrorAction SilentlyContinue
+          foreach ($z in $zips) {
+            Expand-Archive -LiteralPath $z.FullName -DestinationPath $signedDir -Force
+          }
+
+          $signedInstaller = Get-ChildItem -Path $signedDir -Filter '*.exe' -Recurse -File | Select-Object -First 1
+          if (-not $signedInstaller) {
+            throw "Expected signed installer .exe was not found in '$signedDir'."
+          }
+          $dest = Join-Path 'dist' $env:INSTALLER_NAME
+          Copy-Item -LiteralPath $signedInstaller.FullName -Destination $dest -Force
+          $sig = Get-AuthenticodeSignature -FilePath $dest
+          Write-Host "Authenticode [$env:INSTALLER_NAME]: $($sig.Status) ($($sig.SignerCertificate.Subject))"
+
+      - name: Generate SHA256SUMS.txt and Scoop/WinGet manifests
+        env:
+          SEMVER: ${{ steps.version.outputs.semver }}
+          ZIP_NAME: ${{ steps.version.outputs.zip_name }}
+          INSTALLER_NAME: ${{ steps.version.outputs.installer_name }}
+        run: |
+          .\scripts\generate_manifests.ps1 `
+            -Version $env:SEMVER `
+            -ZipPath (Join-Path 'dist' $env:ZIP_NAME) `
+            -InstallerPath (Join-Path 'dist' $env:INSTALLER_NAME) `
+            -OutDir 'dist'
+
+          # Sanity-check generated Scoop manifest JSON and print checksums
+          $null = Get-Content -LiteralPath 'dist\scoop\rustmgr.json' -Raw | ConvertFrom-Json
+          Write-Host '--- SHA256SUMS.txt ---'
+          Get-Content -LiteralPath 'dist\SHA256SUMS.txt'
+
+      - name: Attest portable ZIP build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/${{ steps.version.outputs.zip_name }}
+
+      - name: Attest Windows installer build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/${{ steps.version.outputs.installer_name }}
+
+      - name: Upload release bundle workflow artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: rustmgr-release-${{ steps.version.outputs.tag }}
+          path: |
+            dist/${{ steps.version.outputs.zip_name }}
+            dist/${{ steps.version.outputs.installer_name }}
+            dist/SHA256SUMS.txt
+            dist/scoop/rustmgr.json
+            dist/winget/Angina830.rustmgr.yaml
+            dist/winget/Angina830.rustmgr.installer.yaml
+            dist/winget/Angina830.rustmgr.locale.en-US.yaml
+
+      - name: Publish GitHub Release
+        if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.version.outputs.tag }}
+          IS_PRERELEASE: ${{ steps.version.outputs.is_prerelease }}
+          ZIP_NAME: ${{ steps.version.outputs.zip_name }}
+          INSTALLER_NAME: ${{ steps.version.outputs.installer_name }}
+        run: |
+          $assets = @(
+            (Join-Path 'dist' $env:ZIP_NAME),
+            (Join-Path 'dist' $env:INSTALLER_NAME),
+            'dist\SHA256SUMS.txt',
+            'dist\scoop\rustmgr.json',
+            'dist\winget\Angina830.rustmgr.yaml',
+            'dist\winget\Angina830.rustmgr.installer.yaml',
+            'dist\winget\Angina830.rustmgr.locale.en-US.yaml'
+          )
+
+          $releaseExists = $false
+          gh release view $env:TAG *> $null
+          if ($LASTEXITCODE -eq 0) {
+            $releaseExists = $true
+          }
+
+          if ($releaseExists) {
+            Write-Host "Release $env:TAG already exists; uploading assets with --clobber..."
+            gh release upload $env:TAG @assets --clobber
+          } else {
+            $createArgs = @(
+              'release', 'create', $env:TAG
+            ) + $assets + @(
+              '--title', "rustmgr $env:TAG",
+              '--generate-notes'
+            )
+            if ($env:IS_PRERELEASE -eq 'true') {
+              $createArgs += '--prerelease'
+            }
+            Write-Host "Creating GitHub Release $env:TAG..."
+            & gh @createArgs
+          }
+          if ($LASTEXITCODE -ne 0) {
+            throw "GitHub Release publish failed with exit code $LASTEXITCODE"
+          }

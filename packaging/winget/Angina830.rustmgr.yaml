@@ -1,0 +1,8 @@
+# Created using scripts/generate_manifests.ps1 (template)
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.version.1.6.0.schema.json
+
+PackageIdentifier: Angina830.rustmgr
+PackageVersion: 0.1.0
+DefaultLocale: en-US
+ManifestType: version
+ManifestVersion: 1.6.0
