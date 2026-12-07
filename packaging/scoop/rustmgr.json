@@ -1,12 +1,12 @@
 {
     "##": "Template Scoop manifest. The release workflow and scripts/generate_manifests.ps1 populate version, url, and the real SHA256 hash from SHA256SUMS.txt.",
-    "version": "0.1.0",
+    "version": "1.0.0",
     "description": "Fast, GPU-rendered Windows Task Manager replacement written in Rust with GPUI",
     "homepage": "https://github.com/Angina830/rustmgr",
     "license": "MIT",
     "architecture": {
         "64bit": {
-            "url": "https://github.com/Angina830/rustmgr/releases/download/v0.1.0/rustmgr-v0.1.0-windows-x64.zip",
+            "url": "https://github.com/Angina830/rustmgr/releases/download/v1.0.0/rustmgr-v1.0.0-windows-x64.zip",
             "hash": "0000000000000000000000000000000000000000000000000000000000000000"
         }
     },

@@ -1258,7 +1258,7 @@ mod tests {
 
         let responses = vec![
             ServiceResponse::Pong {
-                version: "0.1.0".to_string(),
+                version: env!("CARGO_PKG_VERSION").to_string(),
                 service_pid: 4242,
             },
             ServiceResponse::IfeoStatus(IfeoStatus::Disabled),

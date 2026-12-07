@@ -6,10 +6,10 @@
 ; required by WinGet.
 ;
 ; Usage (from repo root or packaging\nsis):
-;   makensis /DVERSION=0.1.0 /DBIN_DIR=..\..\target\release packaging\nsis\rustmgr.nsi
+;   makensis /DVERSION=1.0.0 /DBIN_DIR=..\..\target\release packaging\nsis\rustmgr.nsi
 ;
 ; Optional defines:
-;   /DVERSION=X.Y.Z           Display / package version (default: 0.1.0)
+;   /DVERSION=X.Y.Z           Display / package version (default: 1.0.0)
 ;   /DFILE_VERSION=X.Y.Z.W    4-part numeric version for PE VersionInfo (default: ${VERSION}.0)
 ;   /DBIN_DIR=<path>          Directory containing rustmgr.exe and rustmgr-svc.exe
 ;                             (default: ..\..\target\release, relative to this .nsi file)
@@ -23,7 +23,7 @@ ManifestDPIAware true
 SetCompressor /SOLID lzma
 
 !ifndef VERSION
-  !define VERSION "0.1.0"
+  !define VERSION "1.0.0"
 !endif
 
 !ifndef FILE_VERSION

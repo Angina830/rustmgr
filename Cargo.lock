@@ -4999,7 +4999,7 @@ dependencies = [
 
 [[package]]
 name = "rustmgr"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "flume",
  "gpui",
@@ -5016,7 +5016,7 @@ dependencies = [
 
 [[package]]
 name = "rustmgr-svc"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "parking_lot 0.13.0",
  "serde",
@@ -5801,7 +5801,7 @@ dependencies = [
 
 [[package]]
 name = "sys-core"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "arc-swap",
  "crossbeam-channel",
