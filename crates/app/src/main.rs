@@ -237,9 +237,8 @@ fn main() {
     };
     let allow_multiple = launch.allow_multiple;
 
-    // Kick off non-blocking background telemetry collection + metadata resolution + IFEO/service
-    // probe + COM/DirectWrite warmup BEFORE `Application::new()` so they run concurrently
-    // with DirectX/DirectWrite initialization.
+    // Kick off non-blocking background telemetry collection BEFORE `Application::new()` so initial
+    // process/CPU/memory sampling runs concurrently with DirectX/DirectWrite initialization.
     let early = EarlyStartupHandles::spawn(prefs.poll_interval_ms);
 
     Application::new()

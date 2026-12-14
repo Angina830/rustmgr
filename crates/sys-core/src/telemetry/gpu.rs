@@ -127,13 +127,33 @@ impl GpuCollector {
             dxgi_factory: None,
             cached_adapters: Vec::new(),
             pdh: None,
-            pdh_scratch: Vec::with_capacity(64 * 1024),
+            pdh_scratch: Vec::new(),
         }
     }
 
-    /// Attaches background-primed GPU PDH counters.
-    pub(crate) fn attach_pdh(&mut self, pdh: GpuPdhQuery) {
-        self.pdh = Some(pdh);
+    /// Lazily initializes GPU PDH engine and adapter-memory counters when demanded.
+    pub fn ensure_pdh(&mut self) {
+        if self.pdh.is_none() {
+            self.pdh = init_gpu_pdh();
+        }
+    }
+
+    /// Releases GPU PDH query handles and scratch buffers when GPU PDH counters are not needed.
+    pub fn release_pdh(&mut self) {
+        self.pdh = None;
+        self.pdh_scratch = Vec::new();
+    }
+
+    /// Lazily initializes DXGI factory and adapter metadata when demanded.
+    pub fn ensure_dxgi(&mut self) {
+        self.refresh_dxgi_adapters();
+    }
+
+    /// Releases DXGI factory and cached adapter COM interfaces when DXGI telemetry is not needed.
+    pub fn release_dxgi(&mut self) {
+        self.dxgi_factory = None;
+        self.cached_adapters.clear();
+        self.cached_adapters.shrink_to_fit();
     }
 
     fn recycle_pdh_query(&mut self) {
@@ -165,55 +185,63 @@ impl GpuCollector {
     /// Collects DXGI adapter VRAM stats and PDH engine utilization (3D/Copy/Video/Compute).
     #[must_use]
     pub fn collect(&mut self) -> GpuTelemetry {
-        self.refresh_dxgi_adapters();
+        self.collect_with_options(true)
+    }
 
-        let adapters: Vec<GpuAdapterTelemetry> = self
-            .cached_adapters
-            .iter()
-            .map(|c| {
-                let (mut dedicated_used, mut shared_used) = (0u64, 0u64);
-                if let Some(ref adapter3) = c.adapter3 {
-                    let mut local_info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
-                    // SAFETY: Valid `IDXGIAdapter3` and output struct.
-                    if unsafe {
-                        adapter3.QueryVideoMemoryInfo(
-                            0,
-                            DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
-                            &mut local_info,
-                        )
+    /// Collects GPU PDH utilization and optionally DXGI adapter VRAM stats.
+    #[must_use]
+    pub fn collect_with_options(&mut self, use_dxgi: bool) -> GpuTelemetry {
+        let adapters: Vec<GpuAdapterTelemetry> = if use_dxgi {
+            self.refresh_dxgi_adapters();
+            self.cached_adapters
+                .iter()
+                .map(|c| {
+                    let (mut dedicated_used, mut shared_used) = (0u64, 0u64);
+                    if let Some(ref adapter3) = c.adapter3 {
+                        let mut local_info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+                        // SAFETY: Valid `IDXGIAdapter3` and output struct.
+                        if unsafe {
+                            adapter3.QueryVideoMemoryInfo(
+                                0,
+                                DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
+                                &mut local_info,
+                            )
+                        }
+                        .is_ok()
+                        {
+                            dedicated_used = local_info.CurrentUsage;
+                        }
+                        let mut non_local_info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+                        // SAFETY: Valid `IDXGIAdapter3` and output struct.
+                        if unsafe {
+                            adapter3.QueryVideoMemoryInfo(
+                                0,
+                                DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL,
+                                &mut non_local_info,
+                            )
+                        }
+                        .is_ok()
+                        {
+                            shared_used = non_local_info.CurrentUsage;
+                        }
                     }
-                    .is_ok()
-                    {
-                        dedicated_used = local_info.CurrentUsage;
+                    GpuAdapterTelemetry {
+                        name: c.name.clone(),
+                        vendor_id: c.vendor_id,
+                        device_id: c.device_id,
+                        luid_high: c.luid_high,
+                        luid_low: c.luid_low,
+                        dedicated_vram_used_bytes: dedicated_used,
+                        dedicated_vram_total_bytes: c.dedicated_vram_total_bytes,
+                        shared_vram_used_bytes: shared_used,
+                        shared_vram_total_bytes: c.shared_vram_total_bytes,
+                        ..GpuAdapterTelemetry::default()
                     }
-                    let mut non_local_info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
-                    // SAFETY: Valid `IDXGIAdapter3` and output struct.
-                    if unsafe {
-                        adapter3.QueryVideoMemoryInfo(
-                            0,
-                            DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL,
-                            &mut non_local_info,
-                        )
-                    }
-                    .is_ok()
-                    {
-                        shared_used = non_local_info.CurrentUsage;
-                    }
-                }
-                GpuAdapterTelemetry {
-                    name: c.name.clone(),
-                    vendor_id: c.vendor_id,
-                    device_id: c.device_id,
-                    luid_high: c.luid_high,
-                    luid_low: c.luid_low,
-                    dedicated_vram_used_bytes: dedicated_used,
-                    dedicated_vram_total_bytes: c.dedicated_vram_total_bytes,
-                    shared_vram_used_bytes: shared_used,
-                    shared_vram_total_bytes: c.shared_vram_total_bytes,
-                    ..GpuAdapterTelemetry::default()
-                }
-            })
-            .collect();
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
 
         let mut acc = GpuPdhAccumulator::default();
 
@@ -331,6 +359,19 @@ impl GpuPdhAccumulator {
                     .max(adapter.engine_video_encode_percent)
                     .max(adapter.engine_compute_percent);
                 max_overall = max_overall.max(adapter.overall_percent);
+            }
+        }
+
+        if adapters.is_empty() {
+            for b in self.engine_totals.values() {
+                let overall = b
+                    .eng_3d
+                    .clamp(0.0, 100.0)
+                    .max(b.copy.clamp(0.0, 100.0))
+                    .max(b.video_decode.clamp(0.0, 100.0))
+                    .max(b.video_encode.clamp(0.0, 100.0))
+                    .max(b.compute.clamp(0.0, 100.0));
+                max_overall = max_overall.max(overall);
             }
         }
 

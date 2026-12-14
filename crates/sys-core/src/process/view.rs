@@ -307,6 +307,8 @@ const fn status_rank(status: ProcessStatus) -> u8 {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
 
     fn mock_proc(pid: u32, ppid: u32, create: i64, name: &str, cpu: f32, mem: u64) -> ProcessInfo {
@@ -315,7 +317,7 @@ mod tests {
             parent_pid: ppid,
             create_time_100ns: create,
             session_id: 1,
-            name: name.to_string(),
+            name: Arc::from(name),
             cpu_percent: cpu,
             cpu_time_100ns: 0,
             memory_private_bytes: mem,

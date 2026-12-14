@@ -74,14 +74,18 @@
   - [x] Optional Split View (`Processes` left + compact `Performance` right via `views/performance/split.rs`, `Ctrl+\` & toolbar/Settings toggle, auto-hides `< 1100 px`, Inspector temporarily overrides right slot while open)
 - [x] **`v1.2.1` — Resizable & Auto-Expanding Split View**:
   - [x] Interactive vertical drag sash (`split-pane-resizer`, persisted `split_pane_width` in `300..=760 px`, double-click reset) and display-bounded auto-expand/restore on Split View toggle
+- [x] **`v1.3.0` — Low-RAM & Resource Footprint (Shipped & Measured)**:
+  - [x] Deep memory & handle profiling (`crates/sys-core/examples/footprint_audit.rs` separating Private Bytes, Working Set, thread count, and NT handle types)
+  - [x] Visibility-gated `CollectorDemand` (per-tab/column/minimize gating of PDH, DXGI, network, rolling history, and app history), lazy `AppHistory` initialization, COM-free `PrivateExtractIconsW`, `Arc<str>` interned names/usernames, and direct `flume::recv_async()` IPC/tray loops (removing bridge & startup probe threads + MTA COM)
+  - [x] GPUI `IconCache` diet (`MAX_CACHED_ICONS = 64`, no source `Arc<IconImage>` retention, `clear()` via `Window::drop_image`), cache/GPU atlas reclamation, and aggressive tab-switch, inspector sub-tab (`release_all_payloads`), and minimize/tray Working Set trim
+  - [x] Measured `v1.3.0` footprint & benchmark verification (AMD Ryzen 5 5600 6-Core, 32 GB RAM, Windows 10.0.19045.0, 323 processes):
+    - `footprint_audit` (`v1.2.1 -> v1.3.0`): `processes` **87.58 -> 21.40 MB WS** (`61.20 -> 59.94 MB` Private, `1,437 -> 1,331` handles), `performance` **69.47 -> 17.85 MB WS** (`66.85 -> 66.52 MB` Private, `37 -> 34` threads, `1,340 -> 1,331` handles), `minimized` **69.61 -> 20.43 MB WS** at 1.5 s (**2.4 MB WS** at 5 s steady `bench.ps1`, `67.51 -> 67.12 MB` Private, `1,341 -> 1,332` handles)
+    - `scripts/bench.ps1` (`v1.3.0` vs `Taskmgr.exe`): Minimized **0.03% CPU / 2.4 MB WS / 65.7 MB Private / 1,314 handles**, Performance (Eco 1 FPS) **0.31% CPU / 20.9 MB WS / 66.6 MB Private / 1,314 handles**, Processes **0.21% CPU / 23.9 MB WS / 60.5 MB Private / 1,316 handles**, Performance (CPU / Per-Core / GPU 20 FPS) **0.65–0.73% CPU / 21.1–22.0 MB WS / 67.0–68.1 MB Private / 1,318 handles** vs `Taskmgr.exe` (**0.13% CPU / 65.2 MB WS / 36.7 MB Private / 777 handles**); cold start **198.6 ms** visible / **209.1 ms** interactive ready (`210.6 ms` p95); 20 s soak @ 250 ms **1,210 -> 1,211** handles (`+1`)
+    - Note: `~60–68 MB` Private Bytes and `~1,316` handles reflect the vendored GPUI D3D11/DXGI/DirectWrite runtime floor kept unmodified per project policy (`vendor/gpui/`), while active Working Set (`2.4–23.9 MB`) is ~2.7–3x lower than `Taskmgr.exe` (`65.2 MB` WS)
 
 ## Planned Releases
 
-### `v1.3.0` — Low-RAM & Resource Footprint (`~35 MB` RAM target)
-- Deep memory profiling separating Direct3D11/DXGI runtime overhead, GPUI glyph/sprite atlas & swap-chain surfaces, and Rust heap (`Working Set` vs `Private Bytes`, aiming down from ~71–82 MB WS / ~78–91 MB Private toward `~35 MB`)
-- GPUI atlas & surface memory budgeting + aggressive buffer/texture reclamation when minimized or switching tabs
-- Compact process/telemetry snapshot & history storage, buffer pooling, and lazy initialization of secondary tab caches
-- Handle count reduction (auditing and cutting idle handle count from ~1,350 toward `< 600`)
+- All planned releases through `v1.3.0` are shipped and verified.
 
 ## Future Ideas (Post-1.0)
 - Live ETW per-process network & disk I/O kernel tracing

@@ -10,6 +10,7 @@ description = "Zero-GUI Windows telemetry, process management, deep inspector, a
 [dependencies]
 arc-swap.workspace = true
 crossbeam-channel.workspace = true
+flume.workspace = true
 nucleo-matcher.workspace = true
 parking_lot.workspace = true
 rustc-hash.workspace = true

@@ -17,8 +17,8 @@ pub use actions::{
 };
 pub use collector::{ProcessCollector, reconcile_process_cpu_with_system};
 pub use metadata::{
-    ProcessMetadataCache, extract_small_icon_rgba, query_process_account_info,
-    query_process_exe_path, query_process_username, query_version_info,
+    ProcessMetadataCache, clear_global_icon_cache, extract_small_icon_rgba,
+    query_process_account_info, query_process_exe_path, query_process_username, query_version_info,
 };
 pub use search::{ProcessSearchMatch, ProcessSearcher, SearchMatchField};
 pub use types::{

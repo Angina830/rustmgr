@@ -2,6 +2,7 @@
 
 use std::ffi::c_void;
 use std::mem::size_of;
+use std::sync::Arc;
 use std::time::Instant;
 
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -63,6 +64,7 @@ pub struct ProcessCollector {
     prev_instant: Option<Instant>,
     prev_samples: FxHashMap<ProcessKey, PrevProcessSample>,
     eco_cache: FxHashMap<ProcessKey, bool>,
+    name_intern: FxHashMap<Box<str>, Arc<str>>,
     collect_tick: u64,
     metadata_cache: ProcessMetadataCache,
     system_root_lower: String,
@@ -83,6 +85,7 @@ impl ProcessCollector {
             prev_instant: None,
             prev_samples: FxHashMap::default(),
             eco_cache: FxHashMap::default(),
+            name_intern: FxHashMap::default(),
             collect_tick: 0,
             metadata_cache: ProcessMetadataCache::new(),
             system_root_lower,
@@ -93,6 +96,24 @@ impl ProcessCollector {
     /// (called on explicit `refresh_now()` after user actions like toggling Efficiency Mode).
     pub fn invalidate_eco_cache(&mut self) {
         self.eco_cache.clear();
+    }
+
+    /// Releases the NTAPI query buffer, clears interned process names, and trims metadata
+    /// caches when the application enters an idle or minimized state.
+    pub fn shrink_for_idle(&mut self) {
+        self.buffer = Vec::new();
+        self.name_intern.clear();
+        self.name_intern.shrink_to_fit();
+        self.metadata_cache.trim_caches();
+    }
+
+    fn intern_name(&mut self, name: &str) -> Arc<str> {
+        if let Some(existing) = self.name_intern.get(name) {
+            return Arc::clone(existing);
+        }
+        let arc: Arc<str> = Arc::from(name);
+        self.name_intern.insert(name.into(), Arc::clone(&arc));
+        arc
     }
 
     /// Accesses the backing asynchronous metadata cache.
@@ -143,15 +164,15 @@ impl ProcessCollector {
 
             let pid = spi.unique_process_id as u32;
             let parent_pid = spi.inherited_from_unique_process_id as u32;
-            let name = if pid == 0 {
-                "System Idle Process".to_string()
+            let name: Arc<str> = if pid == 0 {
+                self.intern_name("System Idle Process")
             } else {
                 // SAFETY: `spi.image_name.buffer` points inside `self.buffer` returned by the kernel.
                 let raw = unsafe { from_unicode_string(&spi.image_name) };
                 if raw.is_empty() {
-                    format!("PID {pid}")
+                    Arc::from(format!("PID {pid}"))
                 } else {
-                    raw
+                    self.intern_name(&raw)
                 }
             };
 
@@ -299,6 +320,14 @@ impl ProcessCollector {
         self.prev_samples = next_samples;
         self.eco_cache = next_eco;
         self.metadata_cache.retain_active_keys(&active_keys);
+
+        if self.name_intern.len() > 512 {
+            self.name_intern.retain(|_, arc| Arc::strong_count(arc) > 1);
+        }
+        if self.buffer.capacity() > 2 * 1024 * 1024 && used_len < 512 * 1024 {
+            self.buffer = vec![0u8; 512 * 1024];
+        }
+
         Ok(processes)
     }
 }
@@ -678,5 +707,43 @@ mod tests {
                 .count();
             assert_eq!(hits, 1, "pid {pid} must refresh once per stride cycle");
         }
+    }
+
+    #[test]
+    fn process_collector_interns_matching_names_and_shrinks_for_idle() {
+        let mut collector = ProcessCollector::new();
+        let a = collector.intern_name("svchost.exe");
+        let b = collector.intern_name("svchost.exe");
+        assert!(Arc::ptr_eq(&a, &b));
+
+        let procs = collector.collect().expect("live collect must succeed");
+        let mut by_name: FxHashMap<&str, &Arc<str>> = FxHashMap::default();
+        let mut verified_duplicate = false;
+        for p in &procs {
+            if let Some(&first) = by_name.get(p.name.as_ref()) {
+                assert!(
+                    Arc::ptr_eq(first, &p.name),
+                    "processes sharing exe name '{}' must share the same Arc<str>",
+                    p.name
+                );
+                verified_duplicate = true;
+            } else {
+                by_name.insert(p.name.as_ref(), &p.name);
+            }
+        }
+        assert!(
+            verified_duplicate,
+            "expected at least one duplicate exe name (e.g. svchost.exe) on live Windows"
+        );
+
+        collector.shrink_for_idle();
+        assert_eq!(collector.buffer.capacity(), 0);
+        assert!(collector.name_intern.is_empty());
+
+        // Subsequent collect transparently reallocates buffer and repopulates interner.
+        let procs_after = collector
+            .collect()
+            .expect("collect after shrink_for_idle must succeed");
+        assert!(procs_after.len() > 10);
     }
 }

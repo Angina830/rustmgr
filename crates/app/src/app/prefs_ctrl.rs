@@ -4,12 +4,14 @@ use std::time::{Duration, Instant};
 use gpui::{Context, SharedString, Window, WindowBounds, px};
 use rustc_hash::FxHashMap;
 use sys_core::inspector::parse_port_query;
+use sys_core::poller::CollectorDemand;
 use sys_core::process::metadata::get_or_request_icon_for_path;
 use sys_core::process::{
     ProcessInfo, ProcessKey, ProcessSortColumn, SortDirection, get_priority,
     set_current_process_windows_topmost,
 };
 use sys_core::win32::privilege::is_current_process_main_window_iconic;
+use sys_core::{clear_signature_cache, trim_process_working_set};
 
 use crate::i18n::{Language, tr};
 use crate::process_model::{
@@ -23,7 +25,51 @@ use crate::theme::{
 
 use super::*;
 
+/// Computes the visibility-gated [`CollectorDemand`] for a given UI state.
+#[must_use]
+pub(crate) fn collector_demand_for_state(
+    minimized: bool,
+    active_tab: ActiveTab,
+    split_view: bool,
+    less_details: bool,
+    gpu_col_visible: bool,
+) -> CollectorDemand {
+    if minimized {
+        return CollectorDemand::minimized();
+    }
+    let perf_visible = !less_details
+        && (active_tab == ActiveTab::Performance
+            || (active_tab == ActiveTab::Processes && split_view));
+    let proc_gpu_col = !less_details && active_tab == ActiveTab::Processes && gpu_col_visible;
+    CollectorDemand {
+        minimized: false,
+        cpu_pdh: perf_visible,
+        disk_pdh: perf_visible,
+        gpu_pdh: perf_visible || proc_gpu_col,
+        gpu_dxgi: perf_visible,
+        network: perf_visible,
+        perf_history: perf_visible,
+        app_history: !less_details && active_tab == ActiveTab::AppHistory,
+    }
+}
+
 impl RustMgrApp {
+    /// Returns the active visibility-gated [`CollectorDemand`] for this window.
+    #[must_use]
+    pub(crate) fn compute_collector_demand(&self) -> CollectorDemand {
+        collector_demand_for_state(
+            self.window_minimized_or_hidden,
+            self.active_tab,
+            self.prefs.split_view,
+            self.prefs.less_details,
+            self.prefs.visible_columns.gpu,
+        )
+    }
+
+    /// Pushes the latest visibility-gated [`CollectorDemand`] to the background poller.
+    pub(crate) fn sync_collector_demand(&mut self) {
+        self.poller.set_demand(self.compute_collector_demand());
+    }
     #[must_use]
     pub(crate) fn effective_paused(&self) -> bool {
         self.is_paused || self.ctrl_freeze_active
@@ -234,11 +280,14 @@ impl RustMgrApp {
     }
 
     pub(crate) fn set_active_tab(&mut self, tab: ActiveTab, cx: &mut Context<Self>) {
+        let mut prefs_changed = false;
         if self.prefs.less_details {
             self.prefs.less_details = false;
             self.prefs.save();
+            prefs_changed = true;
         }
         if self.active_tab != tab {
+            let prev = self.active_tab;
             self.cancel_all_smooth_scrolls();
             if !matches!(
                 tab,
@@ -250,7 +299,58 @@ impl RustMgrApp {
                 self.extra_search_query = SharedString::default();
                 self.extra_search_clear_pending = true;
             }
+
+            if prev == ActiveTab::Startup {
+                self.startup_entries = None;
+            }
+            if prev == ActiveTab::Services {
+                self.services_list = None;
+            }
+            if (prev == ActiveTab::Performance && !self.prefs.split_view)
+                || (prev == ActiveTab::Processes && tab != ActiveTab::Performance)
+            {
+                self.perf_chart_cache = PerfChartCache::default();
+            }
+
             self.active_tab = tab;
+
+            if matches!(
+                tab,
+                ActiveTab::Performance
+                    | ActiveTab::AppHistory
+                    | ActiveTab::Startup
+                    | ActiveTab::Services
+                    | ActiveTab::Settings
+            ) {
+                self.projected.rows.clear();
+                self.projected.rows.shrink_to_fit();
+                self.projected_dirty = true;
+                self.exiting_flashes.clear();
+                self.exiting_flashes.shrink_to_fit();
+                self.spawn_flashes.clear();
+                self.spawn_flashes.shrink_to_fit();
+                self.closing_inspector_snapshot = None;
+                self.inspector.release_all_payloads();
+                clear_signature_cache();
+                cx.background_executor()
+                    .spawn(async {
+                        trim_process_working_set();
+                    })
+                    .detach();
+            }
+
+            self.sync_collector_demand();
+            if matches!(
+                tab,
+                ActiveTab::Performance
+                    | ActiveTab::Processes
+                    | ActiveTab::Details
+                    | ActiveTab::Users
+                    | ActiveTab::AppHistory
+            ) {
+                self.poller.refresh_now();
+            }
+
             if tab == ActiveTab::Startup && self.startup_entries.is_none() {
                 self.refresh_startup_entries(cx);
             } else if tab == ActiveTab::Services && self.services_list.is_none() {
@@ -258,6 +358,10 @@ impl RustMgrApp {
             } else if tab == ActiveTab::Settings {
                 self.refresh_system_integration_status(cx);
             }
+            cx.notify();
+        } else if prefs_changed {
+            self.sync_collector_demand();
+            self.poller.refresh_now();
             cx.notify();
         }
     }
@@ -500,6 +604,9 @@ impl RustMgrApp {
             self.perf_chart_cache.sync_from(&self.snapshot);
         } else {
             self.resizing_split_pane = None;
+            if self.active_tab != ActiveTab::Performance {
+                self.perf_chart_cache = PerfChartCache::default();
+            }
             if let Some(orig_w) = self.split_view_restore_width.take()
                 && !window.is_maximized()
                 && !window.is_fullscreen()
@@ -507,6 +614,10 @@ impl RustMgrApp {
                 window.resize(gpui::size(px(orig_w), window.viewport_size().height));
                 self.last_viewport_width = orig_w;
             }
+        }
+        self.sync_collector_demand();
+        if enabled {
+            self.poller.refresh_now();
         }
         cx.notify();
     }
@@ -602,8 +713,13 @@ impl RustMgrApp {
         self.prefs.less_details = less;
         if less {
             self.active_tab = ActiveTab::Processes;
+            self.perf_chart_cache = PerfChartCache::default();
         }
         self.prefs.save();
+        self.sync_collector_demand();
+        if !less {
+            self.poller.refresh_now();
+        }
         cx.notify();
     }
 
@@ -669,12 +785,18 @@ impl RustMgrApp {
             }
         }
         self.prefs.save();
+        self.sync_collector_demand();
+        if col == ToggleableColumn::Gpu && self.prefs.visible_columns.gpu {
+            self.poller.refresh_now();
+        }
         cx.notify();
     }
 
     pub(crate) fn reset_column_visibility(&mut self, cx: &mut Context<Self>) {
         self.prefs.visible_columns = ProcessColumnVisibility::default();
         self.prefs.save();
+        self.sync_collector_demand();
+        self.poller.refresh_now();
         cx.notify();
     }
 

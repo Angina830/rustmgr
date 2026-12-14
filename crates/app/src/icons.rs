@@ -1,11 +1,11 @@
 //! Cached conversion of `sys_core::process::IconImage` (RGBA8) into GPUI `RenderImage` (BGRA8).
 //!
-//! Caches GPU image handles by icon pointer identity while retaining strong `Arc<IconImage>`
-//! references so addresses cannot be reused while cached, and bounds total entries with
-//! explicit GPU texture cleanup via `Window::drop_image` on eviction.
+//! Caches GPU image handles by 64-bit FNV-1a content hash with an O(1) pointer fast-path,
+//! without retaining source `Arc<IconImage>` pixel buffers, and bounds total entries with
+//! explicit GPU texture cleanup via `Window::drop_image` on eviction or `clear()`.
 
 use std::collections::VecDeque;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use gpui::{RenderImage, Window};
 use image::{Frame, RgbaImage};
@@ -59,6 +59,11 @@ impl LruOrder {
         evicted
     }
 
+    fn clear(&mut self) {
+        self.order.clear();
+        self.order.shrink_to_fit();
+    }
+
     #[cfg(test)]
     fn len(&self) -> usize {
         self.order.len()
@@ -86,19 +91,19 @@ pub fn icon_to_render_image(icon: &IconImage) -> Option<Arc<RenderImage>> {
 }
 
 struct CachedIcon {
-    source: Arc<IconImage>,
     render: Arc<RenderImage>,
 }
 
 /// Bounded cache of executable icons uploaded to GPUI's GPU sprite atlas.
 ///
-/// Uses an O(1) pointer fast-path verified with [`Arc::ptr_eq`] (avoiding per-frame RGBA hashing)
-/// backed by a 64-bit FNV-1a content hash map so restarted processes and executables sharing the
-/// same Windows default icon always reuse the exact same GPU atlas tile instead of leaking pages.
+/// Uses an O(1) pointer fast-path (`by_ptr` storing `(content_hash, Weak<IconImage>)` so no
+/// source RGBA buffers are pinned while still preventing ABA pointer reuse) backed by a 64-bit
+/// FNV-1a content hash map (`entries`), releasing GPU textures via `Window::drop_image` on
+/// eviction or [`IconCache::clear`].
 #[derive(Default)]
 pub struct IconCache {
     entries: FxHashMap<u64, CachedIcon>,
-    by_ptr: FxHashMap<usize, u64>,
+    by_ptr: FxHashMap<usize, (u64, Weak<IconImage>)>,
     lru: LruOrder,
 }
 
@@ -109,53 +114,85 @@ impl IconCache {
         Self::default()
     }
 
+    fn insert_or_lookup(
+        &mut self,
+        icon: &Arc<IconImage>,
+    ) -> Option<(Arc<RenderImage>, Option<Arc<RenderImage>>)> {
+        let ptr = Arc::as_ptr(icon) as usize;
+        if let Some((key, weak)) = self.by_ptr.get(&ptr) {
+            if weak.strong_count() > 0 {
+                let key = *key;
+                if let Some(cached) = self.entries.get(&key) {
+                    self.lru.touch(key);
+                    return Some((Arc::clone(&cached.render), None));
+                }
+            }
+            self.by_ptr.remove(&ptr);
+        }
+
+        let key = icon.content_hash();
+        if let Some(cached) = self.entries.get(&key) {
+            self.by_ptr.insert(ptr, (key, Arc::downgrade(icon)));
+            self.lru.touch(key);
+            return Some((Arc::clone(&cached.render), None));
+        }
+
+        let render = icon_to_render_image(icon)?;
+        let evicted_render = if let Some(oldest_key) = self.lru.insert(key)
+            && let Some(evicted) = self.entries.remove(&oldest_key)
+        {
+            self.by_ptr
+                .retain(|_, (v, weak)| *v != oldest_key && weak.strong_count() > 0);
+            Some(evicted.render)
+        } else {
+            None
+        };
+
+        if self.by_ptr.len() >= MAX_CACHED_ICONS * 2 {
+            self.by_ptr.retain(|_, (_, weak)| weak.strong_count() > 0);
+        }
+        self.by_ptr.insert(ptr, (key, Arc::downgrade(icon)));
+        self.entries.insert(
+            key,
+            CachedIcon {
+                render: Arc::clone(&render),
+            },
+        );
+        Some((render, evicted_render))
+    }
+
     /// Returns a cached [`RenderImage`] for `icon`, converting and caching on first lookup.
     pub fn get_or_insert(
         &mut self,
         icon: &Arc<IconImage>,
         window: &mut Window,
     ) -> Option<Arc<RenderImage>> {
-        let ptr = Arc::as_ptr(icon) as usize;
-        if let Some(&key) = self.by_ptr.get(&ptr)
-            && let Some(cached) = self.entries.get(&key)
-            && Arc::ptr_eq(&cached.source, icon)
-        {
-            self.lru.touch(key);
-            return Some(Arc::clone(&cached.render));
+        let (render, evicted) = self.insert_or_lookup(icon)?;
+        if let Some(evicted_render) = evicted {
+            let _ = window.drop_image(evicted_render);
         }
-
-        let key = icon.content_hash();
-        if let Some(cached) = self.entries.get_mut(&key) {
-            let old_ptr = Arc::as_ptr(&cached.source) as usize;
-            if self.by_ptr.get(&old_ptr).copied() == Some(key) {
-                self.by_ptr.remove(&old_ptr);
-            }
-            cached.source = Arc::clone(icon);
-            self.by_ptr.insert(ptr, key);
-            self.lru.touch(key);
-            return Some(Arc::clone(&cached.render));
-        }
-
-        let render = icon_to_render_image(icon)?;
-        if let Some(oldest_key) = self.lru.insert(key)
-            && let Some(evicted) = self.entries.remove(&oldest_key)
-        {
-            let evicted_ptr = Arc::as_ptr(&evicted.source) as usize;
-            if self.by_ptr.get(&evicted_ptr).copied() == Some(oldest_key) {
-                self.by_ptr.remove(&evicted_ptr);
-            }
-            let _ = window.drop_image(evicted.render);
-        }
-
-        self.by_ptr.insert(ptr, key);
-        self.entries.insert(
-            key,
-            CachedIcon {
-                source: Arc::clone(icon),
-                render: Arc::clone(&render),
-            },
-        );
         Some(render)
+    }
+
+    fn clear_entries(&mut self) -> Vec<Arc<RenderImage>> {
+        let renders: Vec<Arc<RenderImage>> = self
+            .entries
+            .drain()
+            .map(|(_, entry)| entry.render)
+            .collect();
+        self.entries.shrink_to_fit();
+        self.by_ptr.clear();
+        self.by_ptr.shrink_to_fit();
+        self.lru.clear();
+        renders
+    }
+
+    /// Drops all cached GPU atlas textures via `Window::drop_image` and shrinks internal
+    /// hash maps and LRU buffers to zero retained capacity.
+    pub fn clear(&mut self, window: &mut Window) {
+        for render in self.clear_entries() {
+            let _ = window.drop_image(render);
+        }
     }
 }
 
@@ -208,5 +245,54 @@ mod tests {
         assert_eq!(lru.insert(5), Some(3));
         assert_eq!(lru.insert(6), Some(1));
         assert_eq!(lru.len(), 3);
+
+        lru.clear();
+        assert_eq!(lru.len(), 0);
+    }
+
+    #[test]
+    fn icon_cache_deduplicates_bounds_capacity_and_clears_entries() {
+        let make_icon = |seed: u16| {
+            Arc::new(IconImage {
+                width: 1,
+                height: 1,
+                rgba: vec![
+                    (seed & 0xFF) as u8,
+                    ((seed >> 8) & 0xFF) as u8,
+                    (seed.wrapping_add(2) & 0xFF) as u8,
+                    0xFF,
+                ],
+            })
+        };
+
+        let mut cache = IconCache::new();
+        let total = MAX_CACHED_ICONS + 16;
+        let mut evicted_count = 0usize;
+        for i in 0..total {
+            let ic = make_icon(i as u16);
+            let (_, evicted) = cache.insert_or_lookup(&ic).expect("valid icon");
+            if evicted.is_some() {
+                evicted_count += 1;
+            }
+        }
+        assert_eq!(cache.entries.len(), MAX_CACHED_ICONS);
+        assert_eq!(cache.lru.len(), MAX_CACHED_ICONS);
+        assert_eq!(evicted_count, total - MAX_CACHED_ICONS);
+
+        // Distinct Arc with identical RGBA content reuses the existing cached RenderImage.
+        let dup_a = make_icon((total - 1) as u16);
+        let dup_b = make_icon((total - 1) as u16);
+        let (r_a, ev_a) = cache.insert_or_lookup(&dup_a).expect("cached hit");
+        let (r_b, ev_b) = cache.insert_or_lookup(&dup_b).expect("content hash hit");
+        assert!(ev_a.is_none());
+        assert!(ev_b.is_none());
+        assert!(Arc::ptr_eq(&r_a, &r_b));
+        assert_eq!(cache.entries.len(), MAX_CACHED_ICONS);
+
+        let drained = cache.clear_entries();
+        assert_eq!(drained.len(), MAX_CACHED_ICONS);
+        assert!(cache.entries.is_empty());
+        assert!(cache.by_ptr.is_empty());
+        assert_eq!(cache.lru.len(), 0);
     }
 }

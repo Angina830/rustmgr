@@ -4,7 +4,7 @@ use std::ffi::c_void;
 use std::mem::size_of;
 
 use serde::{Deserialize, Serialize};
-use windows_sys::Win32::System::ProcessStatus::{GetPerformanceInfo, PERFORMANCE_INFORMATION};
+use windows_sys::Win32::System::ProcessStatus::{K32GetPerformanceInfo, PERFORMANCE_INFORMATION};
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 
 use crate::error::{Result, SysError};
@@ -39,8 +39,8 @@ pub fn collect_memory_telemetry() -> Result<MemoryTelemetry> {
     let mut pi: PERFORMANCE_INFORMATION = unsafe { std::mem::zeroed() };
     pi.cb = size_of::<PERFORMANCE_INFORMATION>() as u32;
     // SAFETY: `pi.cb` is initialized to the struct size.
-    if unsafe { GetPerformanceInfo(&mut pi, pi.cb) } == 0 {
-        return Err(SysError::last_win32("GetPerformanceInfo"));
+    if unsafe { K32GetPerformanceInfo(&mut pi, pi.cb) } == 0 {
+        return Err(SysError::last_win32("K32GetPerformanceInfo"));
     }
 
     let page_size = pi.PageSize as u64;

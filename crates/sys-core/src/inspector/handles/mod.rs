@@ -8,7 +8,7 @@ mod object_name;
 #[cfg(test)]
 mod tests;
 
-pub use enumerate::enumerate_process_handles;
+pub use enumerate::{count_process_handles_by_type, enumerate_process_handles};
 pub use file_locks::find_file_lockers;
 
 use std::path::PathBuf;

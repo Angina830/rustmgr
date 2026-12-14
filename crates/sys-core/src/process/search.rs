@@ -186,7 +186,7 @@ mod tests {
             parent_pid: 0,
             create_time_100ns: 1,
             session_id: 1,
-            name: name.to_string(),
+            name: Arc::from(name),
             cpu_percent: 0.0,
             cpu_time_100ns: 0,
             memory_private_bytes: 0,
@@ -245,7 +245,7 @@ mod tests {
         // Fuzzy subsequence match.
         let m = searcher.search(&procs, "ffx");
         assert_eq!(m.len(), 1);
-        assert_eq!(procs[m[0].index].name, "firefox.exe");
+        assert_eq!(&*procs[m[0].index].name, "firefox.exe");
         assert!(!m[0].name_indices.is_empty());
 
         // Exact PID match ranks first.
@@ -257,7 +257,7 @@ mod tests {
         // Description match.
         let m = searcher.search(&procs, "Visual Studio");
         assert_eq!(m.len(), 1);
-        assert_eq!(procs[m[0].index].name, "Code.exe");
+        assert_eq!(&*procs[m[0].index].name, "Code.exe");
 
         // Port query (`:3000`, `port:3000`) matches PIDs from live socket set.
         let mut port_pids = FxHashSet::default();

@@ -95,7 +95,7 @@ pub fn populate_process_menu(
                     .icon(centered_menu_icon(AppIcon::Power))
                     .on_click(move |_, window, cx| {
                         e1.update(cx, |this, cx| {
-                            this.action_kill(pid, n1.clone(), window, cx);
+                            this.action_kill(pid, n1.to_string(), window, cx);
                         });
                     }),
             )
@@ -104,7 +104,7 @@ pub fn populate_process_menu(
                     .icon(centered_menu_icon(AppIcon::ListTree))
                     .on_click(move |_, window, cx| {
                         e2.update(cx, |this, cx| {
-                            this.action_kill_tree(pid, n2.clone(), window, cx);
+                            this.action_kill_tree(pid, n2.to_string(), window, cx);
                         });
                     }),
             )
@@ -114,7 +114,7 @@ pub fn populate_process_menu(
                     .disabled(!can_dump)
                     .on_click(move |_, window, cx| {
                         e_restart.update(cx, |this, cx| {
-                            this.action_restart_process(pid, n_restart.clone(), window, cx);
+                            this.action_restart_process(pid, n_restart.to_string(), window, cx);
                         });
                     }),
             );
@@ -143,7 +143,7 @@ pub fn populate_process_menu(
         }))
         .on_click(move |_, window, cx| {
             e3.update(cx, |this, cx| {
-                this.action_toggle_suspend(pid, n3.clone(), is_suspended, window, cx);
+                this.action_toggle_suspend(pid, n3.to_string(), is_suspended, window, cx);
             });
         }),
     )
@@ -153,7 +153,7 @@ pub fn populate_process_menu(
             .checked(is_eco)
             .on_click(move |_, window, cx| {
                 e4.update(cx, |this, cx| {
-                    this.action_toggle_eco(pid, n4.clone(), is_eco, window, cx);
+                    this.action_toggle_eco(pid, n4.to_string(), is_eco, window, cx);
                 });
             }),
     )
@@ -172,7 +172,7 @@ pub fn populate_process_menu(
                         .checked(cur_prio == Some(prio))
                         .on_click(move |_, window, cx| {
                             e_p.update(cx, |this, cx| {
-                                this.action_set_priority(pid, n_p.clone(), prio, window, cx);
+                                this.action_set_priority(pid, n_p.to_string(), prio, window, cx);
                             });
                         }),
                 );
@@ -185,7 +185,7 @@ pub fn populate_process_menu(
             .icon(centered_menu_icon(AppIcon::Sliders))
             .on_click(move |_, window, cx| {
                 e6.update(cx, |this, cx| {
-                    this.open_affinity_dialog(pid, n6.clone(), window, cx);
+                    this.open_affinity_dialog(pid, n6.to_string(), window, cx);
                 });
             }),
     )
@@ -196,7 +196,7 @@ pub fn populate_process_menu(
             .disabled(!can_dump)
             .on_click(move |_, window, cx| {
                 e_mini.update(cx, |this, cx| {
-                    this.action_create_dump(pid, n_mini.clone(), DumpKind::Mini, window, cx);
+                    this.action_create_dump(pid, n_mini.to_string(), DumpKind::Mini, window, cx);
                 });
             }),
     )
@@ -206,7 +206,7 @@ pub fn populate_process_menu(
             .disabled(!can_dump)
             .on_click(move |_, window, cx| {
                 e_full.update(cx, |this, cx| {
-                    this.action_create_dump(pid, n_full.clone(), DumpKind::Full, window, cx);
+                    this.action_create_dump(pid, n_full.to_string(), DumpKind::Full, window, cx);
                 });
             }),
     )
@@ -217,7 +217,7 @@ pub fn populate_process_menu(
             .disabled(path_open.is_none())
             .on_click(move |_, window, cx| {
                 e7.update(cx, |this, cx| {
-                    this.action_open_location(path_open.clone(), n7.clone(), window, cx);
+                    this.action_open_location(path_open.clone(), n7.to_string(), window, cx);
                 });
             }),
     )
@@ -254,7 +254,7 @@ pub fn populate_process_menu(
             .disabled(pid == 0)
             .on_click(move |_, window, cx| {
                 e_cmdline.update(cx, |this, cx| {
-                    this.action_copy_command_line(pid, n_cmdline.clone(), window, cx);
+                    this.action_copy_command_line(pid, n_cmdline.to_string(), window, cx);
                 });
             }),
     )
@@ -264,7 +264,12 @@ pub fn populate_process_menu(
             .disabled(path_props.is_none())
             .on_click(move |_, window, cx| {
                 e_props.update(cx, |this, cx| {
-                    this.action_open_properties(path_props.clone(), n_props.clone(), window, cx);
+                    this.action_open_properties(
+                        path_props.clone(),
+                        n_props.to_string(),
+                        window,
+                        cx,
+                    );
                 });
             }),
     )
@@ -285,7 +290,7 @@ pub fn populate_process_menu(
                     .icon(centered_menu_icon(IconName::Search))
                     .on_click(move |_, window, cx| {
                         eg.update(cx, |this, cx| {
-                            this.action_search_online(ng.clone(), window, cx);
+                            this.action_search_online(ng.to_string(), window, cx);
                         });
                     }),
             )
@@ -295,7 +300,7 @@ pub fn populate_process_menu(
                     .disabled(pv.is_none())
                     .on_click(move |_, window, cx| {
                         ev.update(cx, |this, cx| {
-                            this.action_virustotal_sha256(pv.clone(), nv.clone(), window, cx);
+                            this.action_virustotal_sha256(pv.clone(), nv.to_string(), window, cx);
                         });
                     }),
             )

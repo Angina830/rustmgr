@@ -112,10 +112,13 @@ impl RustMgrApp {
             return;
         }
         let prev = self.inspector.active_tab;
-        if prev == InspectorTab::Handles {
-            self.inspector.release_handles();
-        } else if prev == InspectorTab::Memory {
-            self.inspector.release_memory();
+        match prev {
+            InspectorTab::Overview => {}
+            InspectorTab::Threads => self.inspector.release_threads(),
+            InspectorTab::Modules => self.inspector.release_modules(),
+            InspectorTab::Network => self.inspector.release_sockets(),
+            InspectorTab::Handles => self.inspector.release_handles(),
+            InspectorTab::Memory => self.inspector.release_memory(),
         }
         self.inspector.active_tab = tab;
         self.reset_scroll_to_top(ScrollTarget::Inspector);

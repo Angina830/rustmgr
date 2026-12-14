@@ -36,10 +36,10 @@ pub struct SystemSnapshot {
     /// DXGI VRAM + PDH 3D/Copy/Video/Compute GPU metrics.
     pub gpu: GpuTelemetry,
     /// Rolling 60-interval history buffers for graphs and sparklines.
-    pub history: PerformanceHistory,
+    pub history: Arc<PerformanceHistory>,
     /// Session-cumulative resource usage per application for the App History tab.
     #[serde(default)]
-    pub app_history: Vec<AppHistoryEntry>,
+    pub app_history: Arc<[AppHistoryEntry]>,
 }
 
 impl SystemSnapshot {
@@ -56,8 +56,8 @@ impl SystemSnapshot {
             disk: DiskTelemetry::default(),
             network: NetworkTelemetry::default(),
             gpu: GpuTelemetry::default(),
-            history: PerformanceHistory::default(),
-            app_history: Vec::new(),
+            history: Arc::new(PerformanceHistory::default()),
+            app_history: Arc::from([]),
         }
     }
 

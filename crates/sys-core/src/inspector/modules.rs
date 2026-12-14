@@ -59,7 +59,7 @@ const CERT_E_UNTRUSTEDROOT: i32 = 0x800B_0109u32 as i32;
 const CERT_E_REVOKED: i32 = 0x800B_010Cu32 as i32;
 const CRYPT_E_SECURITY_SETTINGS: i32 = 0x8009_2026u32 as i32;
 
-const MAX_SIGNATURE_CACHE_ENTRIES: usize = 4096;
+const MAX_SIGNATURE_CACHE_ENTRIES: usize = 512;
 
 /// Digital signature verification outcome for a loaded executable or DLL.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -161,6 +161,13 @@ impl SignatureCache {
         guard.insert(key, status.clone());
         status
     }
+
+    /// Clears all cached signature entries and shrinks the backing map to zero capacity.
+    pub fn clear(&self) {
+        let mut guard = self.entries.write();
+        guard.clear();
+        guard.shrink_to_fit();
+    }
 }
 
 impl Default for SignatureCache {
@@ -169,11 +176,19 @@ impl Default for SignatureCache {
     }
 }
 
+static GLOBAL_SIGNATURE_CACHE: OnceLock<SignatureCache> = OnceLock::new();
+
 /// Returns the global process-wide [`SignatureCache`].
 #[must_use]
 pub fn global_signature_cache() -> &'static SignatureCache {
-    static CACHE: OnceLock<SignatureCache> = OnceLock::new();
-    CACHE.get_or_init(SignatureCache::new)
+    GLOBAL_SIGNATURE_CACHE.get_or_init(SignatureCache::new)
+}
+
+/// Clears the global [`SignatureCache`] (if initialized) and shrinks its backing storage.
+pub fn clear_signature_cache() {
+    if let Some(cache) = GLOBAL_SIGNATURE_CACHE.get() {
+        cache.clear();
+    }
 }
 
 /// Enumerates loaded modules (64-bit and 32-bit WoW64) for `pid`.

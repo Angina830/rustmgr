@@ -544,7 +544,7 @@ pub fn ensure_process_tree_action_allowed(root_pid: u32) -> std::result::Result<
 
     for p in &procs {
         create_times.insert(p.pid, p.create_time_100ns);
-        names.insert(p.pid, p.name.as_str());
+        names.insert(p.pid, p.name.as_ref());
     }
     for p in &procs {
         if p.pid != 0

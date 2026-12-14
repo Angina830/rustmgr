@@ -12,8 +12,8 @@ Workspace crates: `crates/sys-core` (zero-GUI Win32/NTAPI core), `crates/service
 ## 1. `crates/sys-core/` — Zero-GUI Win32 / NTAPI Engine
 - `src/lib.rs` — public crate exports.
 - `src/error.rs` — `SysError`, Win32 error & `NTSTATUS` classification (`is_access_denied`, timeouts).
-- `src/snapshot.rs` — immutable `SystemSnapshot`, `SystemHistory`, and top-level telemetry structs.
-- `src/poller.rs` — `TelemetryPoller` background thread (configurable interval, pause/resume, manual refresh).
+- `src/snapshot.rs` — immutable `SystemSnapshot` (`Arc<PerformanceHistory>`, `Arc<[AppHistoryEntry]>`).
+- `src/poller.rs` — `TelemetryPoller` background thread with visibility-gated `CollectorDemand` (pause/resume, manual refresh, minimized/tab gating).
 - `src/failover.rs` — `%LOCALAPPDATA%\rustmgr\crash.log`, Shift-at-startup check, zero-GPU `MessageBoxW`, emergency `taskmgr.exe` launch.
 - `src/startup.rs` — Registry (`Run`, `StartupApproved`) & Startup folder enumeration and enable/disable.
 - `src/services.rs` — Win32 SCM service list + start / stop / restart operations.
@@ -22,7 +22,7 @@ Workspace crates: `crates/sys-core` (zero-GUI Win32/NTAPI core), `crates/service
   - `ntapi.rs` — dynamically resolved `ntdll.dll` exports & x64 ABI structs (`SystemProcessInformation`, `SystemExtendedHandleInformation`).
   - `privilege.rs` — elevation status, `SeDebugPrivilege`, UAC self-relaunch, IME-safe main window finder.
   - `strings.rs` — UTF-16 helpers & `DosDeviceMapper` (`\Device\HarddiskVolumeN` -> drive letters).
-  - `tray.rs` — Win32 notification-area tray icon + popup menu controller.
+  - `tray.rs` — Win32 notification-area tray icon + popup menu controller over `flume` channel.
 - `src/telemetry/` — live hardware metrics:
   - `live.rs` — orchestrates collectors and updates 60 s rolling history buffers.
   - `ring_buffer.rs` — fixed-capacity `RingBuffer<f32>` history storage.
@@ -32,14 +32,14 @@ Workspace crates: `crates/sys-core` (zero-GUI Win32/NTAPI core), `crates/service
   - `network.rs` — `GetIfTable2` per-adapter & aggregate RX/TX throughput and link speeds.
   - `gpu.rs` — DXGI adapters (distinct-LUID deduplication, VRAM) + PDH GPU engines + per-PID GPU%.
 - `src/process/` — process collection, search, sorting, metadata, and control:
-  - `types.rs` — `ProcessInfo`, `ProcessKey`, `ProcessCategory`, `ProcessStatus`, `ProcessPriority`, `IconImage`.
-  - `collector.rs` — single-syscall `NtQuerySystemInformation(SystemProcessInformation)` + cycle-time CPU & disk I/O deltas.
+  - `types.rs` — `ProcessInfo` (`Arc<str>` name & interned username), `ProcessKey`, `ProcessCategory`, `ProcessStatus`, `ProcessPriority`, `IconImage`.
+  - `collector.rs` — single-syscall `NtQuerySystemInformation(SystemProcessInformation)` + cycle-time CPU & disk I/O deltas + idle shrink.
   - `view.rs` — flat, grouped (`Apps`/`Background`/`Windows`), and PPID-tree builders.
   - `search.rs` — fuzzy search (`nucleo-matcher`) over name, PID, description, path.
   - `metadata/` — async `ProcessMetadataCache` & bounded lazy `GlobalLazyIconCache`:
-    - `mod.rs` — cache structs, bounded LRU icon store, global lazy icon service.
+    - `mod.rs` — cache structs, bounded LRU icon store (`MAX_CACHED_ICONS = 64`), global lazy icon service.
     - `win32_info.rs` — process username, token elevation, exe path, file version info.
-    - `shell_icon.rs` — COM/GDI shell small-icon RGBA extraction (`SHGetFileInfoW`).
+    - `shell_icon.rs` — COM-free small-icon RGBA extraction (`PrivateExtractIconsW`).
     - `tests.rs` — metadata & lazy icon unit tests.
   - `actions/` — process control & shell operations:
     - `lifecycle.rs` — kill, kill-tree, suspend, resume, restart process, Explorer restart.
@@ -72,11 +72,12 @@ Workspace crates: `crates/sys-core` (zero-GUI Win32/NTAPI core), `crates/service
   - `scm.rs` — `ServiceState`, `ServiceInfo`, install/start/stop/uninstall `rustmgr-svc`.
   - `tests.rs` — framing & roundtrip tests.
 - `src/single_instance/` — per-session single instance:
-  - `mod.rs` — `SingleInstanceGuard`, `IpcCommand`, session pipe naming.
+  - `mod.rs` — `SingleInstanceGuard`, `IpcCommand`, session pipe naming (`flume` receiver).
   - `security.rs` — same-user Medium-IL SDDL DACL (`SameUserSecurityAttributes`).
   - `pipe.rs` — overlapped IPC server loop & client command forwarding.
   - `tests.rs` — DACL, burst handoff & pipe tests.
 - `examples/bench.rs` — telemetry microbenchmark (`cargo run --release -p sys-core --example bench`).
+- `examples/footprint_audit.rs` — memory/thread/handle-type footprint diagnostic (`cargo run --release -p sys-core --example footprint_audit`).
 
 ## 2. `crates/service/` — Optional Privileged Helper Service (`rustmgr-svc.exe`)
 - `src/main.rs` — CLI entry (`--console` debug mode vs Windows SCM dispatch).
@@ -88,7 +89,7 @@ Workspace crates: `crates/sys-core` (zero-GUI Win32/NTAPI core), `crates/service
 ## 3. `crates/app/` — GPUI Desktop Frontend (`rustmgr.exe`)
 - `src/main.rs`, `build.rs` — panic/GPU failover, headless/escape-hatch CLI trampolines, single instance, window boot, `.ico`/manifest.
 - `src/assets.rs` — embedded `Inter` & `JetBrains Mono` fonts, `rustmgr_40.png`, custom SVG `AppIcon` enum.
-- `src/icons.rs` — bounded LRU GPU `IconCache` (`MAX_CACHED_ICONS` + `window.drop_image`).
+- `src/icons.rs` — bounded LRU GPU `IconCache` (`MAX_CACHED_ICONS = 64`, content-hash keyed, `clear()` via `window.drop_image`).
 - `src/format.rs`, `src/export.rs` — byte/rate/percent/uptime formatters; CSV & JSON table exporters.
 - `src/i18n/` — `Language`, `Strings`, `tr()`, enum label helpers (`mod.rs`), static string tables `en.rs` and `ru.rs`.
 - `src/theme/` — `ThemeStyle`, `ColorMode`, `ThemePalette` (`mod.rs`), 4 palettes (`palettes.rs`), `AppPreferences` & proportional `ProcessColumnWidths` (`prefs.rs`), `TypeScale`/`Space` tokens (`tokens.rs`), `tests.rs`.
@@ -98,12 +99,12 @@ Workspace crates: `crates/sys-core` (zero-GUI Win32/NTAPI core), `crates/service
   - `charts.rs` — smooth C1-continuous oscilloscope `area_chart` & `sparkline` canvas painters.
   - `ellipsis.rs` — UTF-8 / Cyrillic-safe `ellipsis_text` & `ellipsis_text_with_suffix` (avoids GPUI 0.2.2 DirectWrite panic).
 - `src/app/` — root `RustMgrApp` view entity & domain controllers:
-  - `mod.rs` — `actions!(rustmgr, [...])`, `bind_app_keys`, `RustMgrApp` struct, `EarlyStartupHandles`, `new()`, `prewarm_ui_subsystems`.
+  - `mod.rs` — `actions!(rustmgr, [...])`, `bind_app_keys`, `RustMgrApp`, `EarlyStartupHandles` (zero startup COM/SCM probe), minimize/restore reclamation, direct `flume::recv_async()` IPC.
   - `launch.rs` — CLI flags, `HeadlessCommand`, `HelperServiceOp`, `ActiveTab`, `LaunchOptions`, elevation relaunch args.
-  - `types.rs` — UI state enums (`PerfResource`, `InspectorTab`, `LoadState`, `InspectorState`, `PerfChartCache`, `SystemIntegrationSnapshot`).
+  - `types.rs` — UI state enums (`PerfResource`, `InspectorTab`, `LoadState`, `InspectorState` with `release_all_payloads`, `PerfChartCache`, `SystemIntegrationSnapshot`).
   - `animation.rs` — `ScrollTarget`, `SmoothScrollState`, `ScalarAnim`, snapshot diff/flashes, frame pacing, smooth wheel math.
-  - `tray.rs` — `format_tray_tooltip` and Win32 tray menu sync.
-  - `prefs_ctrl.rs` — sorting, filters, columns, theme/language/speed/sidebar/inspector toggles, selection.
+  - `tray.rs` — `format_tray_tooltip`, Win32 tray menu sync, direct `flume::recv_async()` event loop.
+  - `prefs_ctrl.rs` — sorting, filters, columns, `compute_collector_demand` / `sync_collector_demand`, tab-switch cache & working-set reclamation.
   - `inspector_ctrl.rs` — async per-tab inspector loaders, module signature verify, thread actions, File Lock Finder scan/kill.
   - `process_actions.rs` — toasts, kill/kill-tree/suspend/Eco/priority/affinity/restart/dump/properties/VirusTotal/Run Task dialogs.
   - `extra_actions.rs` — Startup toggle, Service start/stop/restart, jump-to-details, CSV/JSON table export.

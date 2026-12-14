@@ -68,21 +68,10 @@ impl RustMgrApp {
         self.tray = Some(ctrl);
         self.tray_bridge_gen = self.tray_bridge_gen.wrapping_add(1);
         let bridge_gen = self.tray_bridge_gen;
-        let (async_tx, async_rx) = flume::unbounded::<TrayEvent>();
-        std::thread::Builder::new()
-            .name("rustmgr-tray-bridge".to_string())
-            .spawn(move || {
-                while let Ok(ev) = tray_rx.recv() {
-                    if async_tx.send(ev).is_err() {
-                        break;
-                    }
-                }
-            })
-            .ok();
 
         let window_handle = window.window_handle();
         cx.spawn(async move |this, cx| {
-            while let Ok(ev) = async_rx.recv_async().await {
+            while let Ok(ev) = tray_rx.recv_async().await {
                 let keep = cx.update_window(window_handle, |_, window, cx| {
                     this.update(cx, |app, cx| {
                         if app.tray_bridge_gen != bridge_gen {
@@ -93,6 +82,7 @@ impl RustMgrApp {
                                 let _ = restore_current_process_main_window();
                                 window.activate_window();
                                 cx.activate(true);
+                                app.exit_minimized_low_footprint(cx);
                             }
                             TrayEvent::ToggleAlwaysOnTop => {
                                 app.toggle_always_on_top(window, cx);

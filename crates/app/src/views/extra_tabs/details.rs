@@ -150,7 +150,7 @@ pub fn render_details_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> im
                         &p,
                     )
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.action_kill(pid, nm.clone(), window, cx);
+                        this.action_kill(pid, nm.to_string(), window, cx);
                     })),
                 )
             }

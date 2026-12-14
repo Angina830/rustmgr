@@ -65,7 +65,7 @@ pub fn render_process_inspector(
     let lang = app.prefs.language;
     let s = tr(lang);
     let icon_img = app.resolve_process_icon(&proc, window);
-    let user_lbl = proc.username.clone().unwrap_or_else(|| "—".to_string());
+    let user_lbl = proc.username.as_deref().unwrap_or("—");
     let active_tab = app.inspector.active_tab;
 
     let tab_content = match active_tab {

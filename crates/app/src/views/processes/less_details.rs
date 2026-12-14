@@ -232,7 +232,7 @@ pub(super) fn render_less_details_view(
                                         if is_exp {
                                             this.action_restart_explorer(pid, window, cx);
                                         } else {
-                                            this.action_kill(pid, name.clone(), window, cx);
+                                            this.action_kill(pid, name.to_string(), window, cx);
                                         }
                                     });
                                 }),

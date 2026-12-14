@@ -34,11 +34,11 @@ pub use launch::{
     LaunchOptions, NO_SHIFT_BYPASS_ARG, START_SERVICE_ARG, STOP_SERVICE_ARG, UNINSTALL_SERVICE_ARG,
     build_elevation_relaunch_args, window_title_for_elevation,
 };
+#[cfg(test)]
+pub(crate) use prefs_ctrl::collector_demand_for_state;
 #[allow(unused_imports)]
 pub(crate) use render::footer_shows_uptime;
-pub(crate) use system_integration::{
-    is_service_transport_error, query_system_integration_snapshot, retry_via_service,
-};
+pub(crate) use system_integration::{is_service_transport_error, retry_via_service};
 #[allow(unused_imports)]
 pub(crate) use tray::tray_menu_labels;
 pub use types::{
@@ -75,9 +75,10 @@ use sys_core::snapshot::SystemSnapshot;
 use sys_core::startup::{StartupEntry, StartupSource};
 use sys_core::win32::privilege::{
     hide_current_process_main_window, is_current_process_main_window_iconic,
-    restore_current_process_main_window,
+    is_current_process_main_window_visible, restore_current_process_main_window,
 };
 use sys_core::win32::tray::TrayController;
+use sys_core::{clear_global_icon_cache, clear_signature_cache, trim_process_working_set};
 
 use crate::i18n::tr;
 use crate::icons::IconCache;
@@ -241,6 +242,8 @@ pub struct RustMgrApp {
     pub(crate) inspector_scroll_handle: ScrollHandle,
     pub(crate) inspector_list_scroll_handle: UniformListScrollHandle,
     pub(crate) icon_cache: IconCache,
+    pub(crate) window_minimized_or_hidden: bool,
+    pub(crate) pending_icon_cache_clear: bool,
     pub(crate) is_paused: bool,
     pub(crate) ctrl_freeze_active: bool,
     pending_snapshot_during_ctrl: Option<Arc<SystemSnapshot>>,
@@ -272,16 +275,15 @@ pub struct RustMgrApp {
     pub(crate) _subscriptions: Vec<Subscription>,
 }
 
-/// Background telemetry poller and system-integration probe started before `Application::new()`
-/// so process/CPU/memory collection runs concurrently with DirectX/DirectWrite initialization.
+/// Background telemetry poller started before `Application::new()` so process/CPU/memory
+/// collection runs concurrently with DirectX/DirectWrite initialization.
 pub(crate) struct EarlyStartupHandles {
     pub(crate) poller: TelemetryPoller,
     pub(crate) wake_rx: flume::Receiver<()>,
-    pub(crate) integration_rx: Option<flume::Receiver<SystemIntegrationSnapshot>>,
 }
 
 impl EarlyStartupHandles {
-    /// Launches background telemetry collection and IFEO/service status probing in `< 1 ms`.
+    /// Launches background telemetry collection in `< 1 ms` (without eager SCM/IFEO/COM probes).
     pub(crate) fn spawn(poll_interval_ms: u64) -> Self {
         let poll_ms = poll_interval_ms.clamp(250, 5000);
         let (wake_tx, wake_rx) = flume::bounded::<()>(1);
@@ -295,25 +297,7 @@ impl EarlyStartupHandles {
         })
         .expect("failed to start live TelemetryPoller");
 
-        let (int_tx, int_rx) = flume::bounded::<SystemIntegrationSnapshot>(1);
-        let integration_rx = if std::thread::Builder::new()
-            .name("rustmgr-sys-probe".to_string())
-            .spawn(move || {
-                let _ = int_tx.send(query_system_integration_snapshot());
-                prewarm_ui_subsystems();
-            })
-            .is_ok()
-        {
-            Some(int_rx)
-        } else {
-            None
-        };
-
-        Self {
-            poller,
-            wake_rx,
-            integration_rx,
-        }
+        Self { poller, wake_rx }
     }
 }
 
@@ -352,11 +336,7 @@ impl RustMgrApp {
         }
 
         let poll_ms = prefs.poll_interval_ms.clamp(250, 5000);
-        let EarlyStartupHandles {
-            poller,
-            wake_rx,
-            mut integration_rx,
-        } = early;
+        let EarlyStartupHandles { poller, wake_rx } = early;
 
         // Drain any wake signal emitted before reading the initial snapshot; any newer
         // snapshot published afterward re-signals `wake_rx` cleanly.
@@ -366,6 +346,14 @@ impl RustMgrApp {
         cx.spawn(async move |this, cx| {
             while wake_rx.recv_async().await.is_ok() {
                 let updated = this.update(cx, |app, cx| {
+                    if !app.window_minimized_or_hidden && is_current_process_main_window_iconic() {
+                        app.enter_minimized_low_footprint(None, cx);
+                    } else if app.window_minimized_or_hidden
+                        && !is_current_process_main_window_iconic()
+                        && is_current_process_main_window_visible()
+                    {
+                        app.exit_minimized_low_footprint(cx);
+                    }
                     let snap = app.poller.snapshot();
                     if app.ctrl_freeze_active {
                         app.pending_snapshot_during_ctrl = Some(snap);
@@ -398,33 +386,22 @@ impl RustMgrApp {
 
         if let Some(guard) = &single_instance {
             let ipc_rx = guard.commands().clone();
-            let (ipc_async_tx, ipc_async_rx) = flume::unbounded::<IpcCommand>();
-            std::thread::Builder::new()
-                .name("rustmgr-ipc-bridge".to_string())
-                .spawn(move || {
-                    while let Ok(cmd) = ipc_rx.recv() {
-                        if ipc_async_tx.send(cmd).is_err() {
-                            break;
-                        }
-                    }
-                })
-                .ok();
-
             let window_handle = window.window_handle();
             cx.spawn(async move |this, cx| {
-                while let Ok(cmd) = ipc_async_rx.recv_async().await {
+                while let Ok(cmd) = ipc_rx.recv_async().await {
                     let res = cx.update_window(window_handle, |_, window, cx| {
                         let _ = restore_current_process_main_window();
                         window.activate_window();
                         cx.activate(true);
-                        if let IpcCommand::Activate { args } = &cmd {
-                            let _ = this.update(cx, |app, cx| {
-                                if let Some(target_tab) = ActiveTab::from_cli_args(args) {
-                                    app.set_active_tab(target_tab, cx);
-                                }
-                                cx.notify();
-                            });
-                        }
+                        let _ = this.update(cx, |app, cx| {
+                            app.exit_minimized_low_footprint(cx);
+                            if let IpcCommand::Activate { args } = &cmd
+                                && let Some(target_tab) = ActiveTab::from_cli_args(args)
+                            {
+                                app.set_active_tab(target_tab, cx);
+                            }
+                            cx.notify();
+                        });
                     });
                     if res.is_err() {
                         break;
@@ -557,6 +534,8 @@ impl RustMgrApp {
             inspector_scroll_handle: ScrollHandle::new(),
             inspector_list_scroll_handle: UniformListScrollHandle::new(),
             icon_cache: IconCache::new(),
+            window_minimized_or_hidden: false,
+            pending_icon_cache_clear: false,
             is_paused: false,
             ctrl_freeze_active: false,
             pending_snapshot_during_ctrl: None,
@@ -585,66 +564,71 @@ impl RustMgrApp {
             _subscriptions: vec![search_sub, extra_search_sub],
         };
 
+        app.sync_collector_demand();
         if initial_tab == ActiveTab::Startup {
             app.refresh_startup_entries(cx);
         } else if initial_tab == ActiveTab::Services {
             app.refresh_services_list(cx);
-        }
-        // Consume pre-spawned IFEO & helper-service probe if already finished during GPU init,
-        // or await completion off the UI thread.
-        match integration_rx.take() {
-            Some(rx) => match rx.try_recv() {
-                Ok(snap) => {
-                    app.apply_system_integration_snapshot(snap, cx);
-                }
-                Err(_) => {
-                    let req_gen = app.system_integration_gen;
-                    cx.spawn(async move |this, cx| {
-                        let Ok(snap) = rx.recv_async().await else {
-                            return;
-                        };
-                        let _ = this.update(cx, |app, cx| {
-                            if app.system_integration_gen != req_gen {
-                                return;
-                            }
-                            app.apply_system_integration_snapshot(snap, cx);
-                            cx.notify();
-                        });
-                    })
-                    .detach();
-                }
-            },
-            None => app.refresh_system_integration_status(cx),
+        } else if initial_tab == ActiveTab::Settings {
+            app.refresh_system_integration_status(cx);
         }
 
+        // One-shot post-warmup working-set trim off the UI thread so startup D3D11/DWrite
+        // transient pages return promptly to Windows without touching the UI loop.
+        cx.spawn(async move |_, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(2500))
+                .await;
+            cx.background_executor()
+                .spawn(async {
+                    trim_process_working_set();
+                })
+                .await;
+        })
+        .detach();
+
         let activation_sub = cx.observe_window_activation(window, |this, window, cx| {
-            let active = window.is_window_active();
-            if !active {
-                this.clear_ctrl_freeze(cx);
-                if this.prefs.minimize_to_tray && this.tray.is_some() {
-                    if is_current_process_main_window_iconic() {
-                        let _ = hide_current_process_main_window();
-                    } else {
-                        let win_handle = window.window_handle();
-                        cx.spawn(async move |entity, cx| {
-                            cx.background_executor()
-                                .timer(Duration::from_millis(60))
-                                .await;
-                            let _ = cx.update_window(win_handle, |_, window, cx| {
-                                if !window.is_window_active()
-                                    && is_current_process_main_window_iconic()
-                                {
-                                    let _ = entity.update(cx, |app, _cx| {
-                                        if app.prefs.minimize_to_tray && app.tray.is_some() {
-                                            let _ = hide_current_process_main_window();
-                                        }
-                                    });
-                                }
-                            });
-                        })
-                        .detach();
-                    }
+            if window.is_window_active() {
+                if this.window_minimized_or_hidden {
+                    this.exit_minimized_low_footprint(cx);
                 }
+                return;
+            }
+
+            this.clear_ctrl_freeze(cx);
+            if is_current_process_main_window_iconic() || !is_current_process_main_window_visible()
+            {
+                if this.prefs.minimize_to_tray
+                    && this.tray.is_some()
+                    && is_current_process_main_window_visible()
+                {
+                    let _ = hide_current_process_main_window();
+                }
+                this.enter_minimized_low_footprint(Some(window), cx);
+            } else {
+                let win_handle = window.window_handle();
+                cx.spawn(async move |entity, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(120))
+                        .await;
+                    let _ = cx.update_window(win_handle, |_, window, cx| {
+                        if !window.is_window_active()
+                            && (is_current_process_main_window_iconic()
+                                || !is_current_process_main_window_visible())
+                        {
+                            let _ = entity.update(cx, |app, cx| {
+                                if app.prefs.minimize_to_tray
+                                    && app.tray.is_some()
+                                    && is_current_process_main_window_visible()
+                                {
+                                    let _ = hide_current_process_main_window();
+                                }
+                                app.enter_minimized_low_footprint(Some(window), cx);
+                            });
+                        }
+                    });
+                })
+                .detach();
             }
         });
         app._subscriptions.push(activation_sub);
@@ -652,47 +636,72 @@ impl RustMgrApp {
 
         app
     }
-}
 
-/// Pre-warms Windows COM drag-drop registration (`CLSID_DragDropHelper`) and the shared
-/// DirectWrite system font collection in parallel while the main thread initializes D3D11/DXGI.
-pub(super) fn prewarm_ui_subsystems() {
-    use windows::Win32::Graphics::DirectWrite::{
-        DWRITE_FACTORY_TYPE_SHARED, DWriteCreateFactory, IDWriteFactory,
-    };
-    use windows::Win32::System::Com::{
-        CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
-        CoUninitialize,
-    };
-    use windows::core::{GUID, IUnknown};
-
-    const CLSID_DRAG_DROP_HELPER: GUID = GUID::from_u128(0x4657_278a_411b_11d2_839a_00c0_4fd9_18d0);
-
-    // SAFETY: Balanced COM initialization/cleanup on this dedicated background thread.
-    let com_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
-    if com_ok {
-        // SAFETY: Instantiates and immediately drops `CLSID_DragDropHelper` to load its
-        // in-proc server (`shell32.dll`) concurrently with D3D11 device setup.
-        if let Ok(helper) = unsafe {
-            CoCreateInstance::<_, IUnknown>(&CLSID_DRAG_DROP_HELPER, None, CLSCTX_INPROC_SERVER)
-        } {
-            drop(helper);
+    /// Reclaims process rows, icon textures, inspector payloads, and background collector buffers
+    /// when the main window is minimized or hidden to the system tray.
+    pub(crate) fn enter_minimized_low_footprint(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.window_minimized_or_hidden {
+            if self.pending_icon_cache_clear
+                && let Some(w) = window
+            {
+                self.pending_icon_cache_clear = false;
+                self.icon_cache.clear(w);
+            }
+            return;
         }
-        // SAFETY: Paired with successful `CoInitializeEx` on this thread.
-        unsafe {
-            CoUninitialize();
+        self.window_minimized_or_hidden = true;
+        self.pending_icon_cache_clear = true;
+        self.poller.set_interval(Duration::from_millis(3000));
+        self.sync_collector_demand();
+        if let Some(w) = window {
+            self.pending_icon_cache_clear = false;
+            self.icon_cache.clear(w);
         }
+        clear_global_icon_cache();
+        clear_signature_cache();
+        self.perf_chart_cache = PerfChartCache::default();
+        self.startup_entries = None;
+        self.services_list = None;
+        self.projected.rows.clear();
+        self.projected.rows.shrink_to_fit();
+        self.projected_dirty = true;
+        self.exiting_flashes.clear();
+        self.exiting_flashes.shrink_to_fit();
+        self.spawn_flashes.clear();
+        self.spawn_flashes.shrink_to_fit();
+        self.known_process_keys.clear();
+        self.known_process_keys.shrink_to_fit();
+        self.closing_inspector_snapshot = None;
+        self.pending_snapshot_during_ctrl = None;
+        self.inspector.release_all_payloads();
+        cx.background_executor()
+            .spawn(async {
+                trim_process_working_set();
+            })
+            .detach();
+        cx.notify();
     }
 
-    // SAFETY: Creates the process-shared DirectWrite factory and touches the system font
-    // collection ALPC cache without retaining COM ownership.
-    if let Ok(factory) =
-        unsafe { DWriteCreateFactory::<IDWriteFactory>(DWRITE_FACTORY_TYPE_SHARED) }
-    {
-        let mut collection = None;
-        // SAFETY: Reads the cached system font collection pointer.
-        let _ = unsafe { factory.GetSystemFontCollection(&mut collection, false) };
-        drop(collection);
-        drop(factory);
+    /// Restores normal polling cadence, visibility-gated collector demand, and active secondary tab
+    /// caches when the main window is restored from minimized or tray-hidden state.
+    pub(crate) fn exit_minimized_low_footprint(&mut self, cx: &mut Context<Self>) {
+        if !self.window_minimized_or_hidden {
+            return;
+        }
+        self.window_minimized_or_hidden = false;
+        let poll_ms = self.prefs.poll_interval_ms.clamp(250, 5000);
+        self.poller.set_interval(Duration::from_millis(poll_ms));
+        self.sync_collector_demand();
+        self.poller.refresh_now();
+        if self.active_tab == ActiveTab::Startup && self.startup_entries.is_none() {
+            self.refresh_startup_entries(cx);
+        } else if self.active_tab == ActiveTab::Services && self.services_list.is_none() {
+            self.refresh_services_list(cx);
+        }
+        cx.notify();
     }
 }

@@ -630,3 +630,19 @@ fn single_pass_filtered_handle_query_skips_unrelated_entries() {
     assert!(!live_own.is_empty());
     assert!(live_own.iter().all(|e| e.unique_process_id == my_pid));
 }
+
+#[test]
+fn count_process_handles_by_type_returns_nonzero_counts_for_current_process() {
+    let counts = count_process_handles_by_type(std::process::id())
+        .expect("count_process_handles_by_type must succeed for current process");
+    assert!(!counts.is_empty(), "expected non-empty handle type counts");
+    let total: usize = counts.iter().map(|(_, count)| *count).sum();
+    assert!(total > 0, "expected summed handle counts > 0");
+    for pair in counts.windows(2) {
+        assert!(
+            pair[0].1 > pair[1].1 || (pair[0].1 == pair[1].1 && pair[0].0 <= pair[1].0),
+            "expected descending count / ascending name sort, got {:?}",
+            counts
+        );
+    }
+}

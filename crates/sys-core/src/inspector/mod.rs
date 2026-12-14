@@ -18,8 +18,8 @@ pub mod threads;
 pub mod token;
 
 pub use handles::{
-    FileLockSource, FileLockerInfo, HandleInfo, HandleScanResult, enumerate_process_handles,
-    find_file_lockers,
+    FileLockSource, FileLockerInfo, HandleInfo, HandleScanResult, count_process_handles_by_type,
+    enumerate_process_handles, find_file_lockers,
 };
 pub use memory_map::{
     MAX_MEMORY_REGIONS, MemoryMapResult, MemoryRegionInfo, MemoryRegionState, MemoryRegionType,
@@ -29,8 +29,8 @@ pub use minidump::{
     DumpKind, DumpResult, default_dump_path, sanitize_dump_name, write_process_minidump,
 };
 pub use modules::{
-    ModuleInfo, SignatureCache, SignatureStatus, enumerate_process_modules, global_signature_cache,
-    resolve_address_to_module, verify_file_signature,
+    ModuleInfo, SignatureCache, SignatureStatus, clear_signature_cache, enumerate_process_modules,
+    global_signature_cache, resolve_address_to_module, verify_file_signature,
 };
 pub use network::{
     SocketEntry, SocketProtocol, TcpState, enumerate_all_sockets, enumerate_process_sockets,

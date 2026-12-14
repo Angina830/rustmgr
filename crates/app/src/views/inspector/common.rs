@@ -1,4 +1,4 @@
-use gpui::{Context, Hsla, IntoElement, div, img, prelude::*, px};
+use gpui::{Context, Hsla, IntoElement, div, prelude::*, px};
 use gpui_component::button::Button;
 use gpui_component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
 use sys_core::inspector::IntegrityLevel;
@@ -6,6 +6,7 @@ use sys_core::inspector::IntegrityLevel;
 use crate::app::RustMgrApp;
 use crate::assets::{AppIcon, TabularStyled as _, tabular_font_features};
 use crate::components::ellipsis::ellipsis_text;
+use crate::components::render_process_icon;
 use crate::i18n::tr;
 use crate::theme::{ThemePalette, TypeScale};
 
@@ -196,21 +197,5 @@ pub(super) fn render_icon_slot(
     icon_img: Option<std::sync::Arc<gpui::RenderImage>>,
     p: &ThemePalette,
 ) -> impl IntoElement {
-    div()
-        .size(px(18.0))
-        .flex_shrink_0()
-        .flex()
-        .items_center()
-        .justify_center()
-        .child(if let Some(render_img) = icon_img {
-            img(render_img)
-                .size(px(16.0))
-                .rounded(px(2.0))
-                .into_any_element()
-        } else {
-            Icon::new(AppIcon::AppWindow)
-                .size(px(14.0))
-                .text_color(p.text_muted)
-                .into_any_element()
-        })
+    render_process_icon(icon_img, 18.0, 16.0, p)
 }

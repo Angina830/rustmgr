@@ -5,14 +5,16 @@
 //! segmented controls, and icon buttons align cleanly without `rem`-scaling drift.
 
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui::{
-    App, Div, ElementId, FontWeight, Hsla, MouseButton, SharedString, Stateful, Window, div,
-    prelude::*, px,
+    App, Div, ElementId, FontWeight, Hsla, MouseButton, RenderImage, SharedString, Stateful,
+    Window, div, img, prelude::*, px,
 };
 use gpui_component::tooltip::Tooltip;
 use gpui_component::{Icon, h_flex};
 
+use crate::assets::AppIcon;
 use crate::components::ellipsis::ellipsis_text;
 use crate::theme::{Space, ThemePalette, TypeScale};
 
@@ -205,6 +207,32 @@ pub fn icon_btn(
         ButtonTone::Ghost
     };
     action_btn(id, tone, Some(icon), None, false, size_px, tooltip, p)
+}
+
+/// Renders a process icon inside a fixed square slot, falling back to a muted
+/// [`AppIcon::AppWindow`] placeholder when no executable icon is available.
+pub fn render_process_icon(
+    icon: Option<Arc<RenderImage>>,
+    slot_px: f32,
+    img_px: f32,
+    p: &ThemePalette,
+) -> Div {
+    let container = div()
+        .w(px(slot_px))
+        .h(px(slot_px))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center();
+
+    match icon {
+        Some(ri) => container.child(img(ri).size(px(img_px)).rounded(px(2.0))),
+        None => container.child(
+            Icon::new(AppIcon::AppWindow)
+                .size(px((img_px - 2.0).max(12.0)))
+                .text_color(p.text_muted),
+        ),
+    }
 }
 
 /// Renders a quiet colored 6px status dot next to crisp neutral text (no filled box or border).

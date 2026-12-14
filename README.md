@@ -91,20 +91,21 @@ Measured via `PrintWindow` pixel-change detection from click / `Ctrl+Tab` to the
 | **Details** | 60.1 ms | **35.1 ms** | **1.7x** |
 | **Average (all 7 tabs)** | **177.5 ms** | **27.0 ms** | **6.57x** |
 
-### Desktop App Overhead (`scripts/bench.ps1`)
+### Desktop App Overhead (`scripts/bench.ps1`, `v1.3.0`)
+
+Measured on **AMD Ryzen 5 5600 (6C/12T), 32 GB RAM, Windows 10 22H2 (10.0.19045.0)** with **323 live processes** (`v1.3.0` release build):
 
 | Scenario | CPU (%) | Working Set | Private Bytes | Handles |
 | --- | :---: | :---: | :---: | :---: |
-| `rustmgr` — Minimized | **0.13%** | 72.6 MB | 81.2 MB | 1,317 |
-| `rustmgr` — Performance (**Eco 1 FPS** chart) | 0.31% | **71.0 MB** | 79.9 MB | 1,318 |
-| `rustmgr` — Processes | 0.31% | 82.3 MB | 90.9 MB | 1,416 |
-| `rustmgr` — Performance (CPU Overall, 20 FPS chart) | 0.49% | 71.2 MB | 78.0 MB | 1,317 |
-| `rustmgr` — Performance (12 Logical Cores) | 0.65% | 72.2 MB | 78.7 MB | 1,317 |
-| `rustmgr` — Performance (GPU 0, DXGI + PDH) | 0.78% | 72.6 MB | 81.2 MB | 1,317 |
-| `Taskmgr.exe` (Windows baseline, active Processes tab) | **0.05%** | **63.7 MB** | **35.3 MB** | **775** |
+| `rustmgr` — Minimized | **0.03%** | **2.4 MB** | 65.7 MB | 1,314 |
+| `rustmgr` — Performance (**Eco 1 FPS** chart) | 0.31% | **20.9 MB** | 66.6 MB | 1,314 |
+| `rustmgr` — Processes | 0.21% | **23.9 MB** | 60.5 MB | 1,316 |
+| `rustmgr` — Performance (CPU / Per-Core / GPU, 20 FPS charts) | 0.65–0.73% | **21.1–22.0 MB** | 67.0–68.1 MB | 1,318 |
+| `Taskmgr.exe` (Windows baseline, active Processes tab) | **0.13%** | 65.2 MB | **36.7 MB** | **777** |
 
-- **End-to-end startup (`scripts/bench.ps1`, isolated binary)**: `191.4 ms` window visible median, **`220.2 ms` interactive ready** median (`p95`: **220.9 ms**, 5 runs).
-- **20 s fast-poll soak test** (250 ms polling = ~80 ticks on Performance): **+2.97 MB** Private Bytes (`79.32 -> 82.29 MB`), **+1** handle (`1,209 -> 1,210`).
+- **Working Set reduction (`v1.2.1` -> `v1.3.0`, `footprint_audit`)**: `87.58 MB -> 21.40 MB` on **Processes** (`61.20 -> 59.94 MB` Private, `1,437 -> 1,331` Handles), `69.47 MB -> 17.85 MB` on **Performance** (`66.85 -> 66.52 MB` Private, `37 -> 34` Threads, `1,340 -> 1,331` Handles), and `69.61 MB -> 20.43 MB` at 1.5 s (`2.4 MB` at 5 s steady state in `bench.ps1`) when **Minimized** (`67.51 -> 67.12 MB` Private, `1,341 -> 1,332` Handles). Active Working Set (`2.4–23.9 MB`) is **~2.7–3x lower** than `Taskmgr.exe`'s `65.2 MB` WS; the remaining `60.5–68.1 MB` Private Bytes and `~1.3k` kernel handles reflect the unedited vendored Direct3D 11 / DXGI / DirectWrite runtime floor.
+- **End-to-end startup (`scripts/bench.ps1`, isolated binary, `v1.3.0`)**: `198.6 ms` window visible median, **`209.1 ms` interactive ready** median (`p95`: **`210.6 ms`**).
+- **20 s fast-poll soak test** (250 ms polling): **`1,210 -> 1,211`** handles (**+1** handle).
 
 ### Backend Microbenchmarks (`sys-core`)
 
@@ -126,10 +127,10 @@ Reproduce locally with `cargo run --release -p sys-core --example bench` (or `sc
 
 ## Installation
 
-Pre-built Windows x64 `v1.2.1` release artifacts are published via [GitHub Releases](https://github.com/Angina830/rustmgr/releases/tag/v1.2.1):
+Pre-built Windows x64 `v1.3.0` release artifacts are published via [GitHub Releases](https://github.com/Angina830/rustmgr/releases/tag/v1.3.0):
 
-- **NSIS Windows Installer (recommended)**: [Download `rustmgr-v1.2.1-windows-x64-setup.exe`](https://github.com/Angina830/rustmgr/releases/download/v1.2.1/rustmgr-v1.2.1-windows-x64-setup.exe) (source in [packaging/nsis/rustmgr.nsi](packaging/nsis/rustmgr.nsi)) — 64-bit Program Files install, optional Start Menu / Desktop shortcuts, opt-in `rustmgr-svc` helper service, and `/S` silent mode. The uninstaller automatically runs `rustmgr.exe --disable-ifeo` and `--uninstall-service` before deleting files so Windows Task Manager is always restored cleanly.
-- **Portable ZIP**: [Download `rustmgr-v1.2.1-windows-x64.zip`](https://github.com/Angina830/rustmgr/releases/download/v1.2.1/rustmgr-v1.2.1-windows-x64.zip) — Extract anywhere and run `rustmgr.exe` (keep `rustmgr-svc.exe` in the same folder if you plan to enable the optional helper service).
+- **NSIS Windows Installer (recommended)**: [Download `rustmgr-v1.3.0-windows-x64-setup.exe`](https://github.com/Angina830/rustmgr/releases/download/v1.3.0/rustmgr-v1.3.0-windows-x64-setup.exe) (source in [packaging/nsis/rustmgr.nsi](packaging/nsis/rustmgr.nsi)) — 64-bit Program Files install, optional Start Menu / Desktop shortcuts, opt-in `rustmgr-svc` helper service, and `/S` silent mode. The uninstaller automatically runs `rustmgr.exe --disable-ifeo` and `--uninstall-service` before deleting files so Windows Task Manager is always restored cleanly.
+- **Portable ZIP**: [Download `rustmgr-v1.3.0-windows-x64.zip`](https://github.com/Angina830/rustmgr/releases/download/v1.3.0/rustmgr-v1.3.0-windows-x64.zip) — Extract anywhere and run `rustmgr.exe` (keep `rustmgr-svc.exe` in the same folder if you plan to enable the optional helper service).
 - **Scoop** ([Angina830/scoop-bucket](https://github.com/Angina830/scoop-bucket) / [packaging/scoop/rustmgr.json](packaging/scoop/rustmgr.json)):
   ```powershell
   scoop bucket add angina830 https://github.com/Angina830/scoop-bucket
@@ -141,7 +142,7 @@ Pre-built Windows x64 `v1.2.1` release artifacts are published via [GitHub Relea
   winget install --manifest .\packaging\winget
   ```
   *(Ready for `microsoft/winget-pkgs` submission as `Angina830.rustmgr`.)*
-- **Verify downloads**: Check [SHA256SUMS.txt](https://github.com/Angina830/rustmgr/releases/download/v1.2.1/SHA256SUMS.txt) or verify GitHub build provenance with `gh attestation verify rustmgr-v1.2.1-windows-x64-setup.exe --owner Angina830`.
+- **Verify downloads**: Check [SHA256SUMS.txt](https://github.com/Angina830/rustmgr/releases/download/v1.3.0/SHA256SUMS.txt) or verify GitHub build provenance with `gh attestation verify rustmgr-v1.3.0-windows-x64-setup.exe --owner Angina830`.
 
 ## Build and run
 
@@ -221,17 +222,17 @@ MIT, see [LICENSE-MIT](LICENSE-MIT).
 
 ### Установка и политика подписи кода
 
-- **Установщик NSIS (рекомендуется):** [Скачать `rustmgr-v1.2.1-windows-x64-setup.exe`](https://github.com/Angina830/rustmgr/releases/download/v1.2.1/rustmgr-v1.2.1-windows-x64-setup.exe) ([packaging/nsis/rustmgr.nsi](packaging/nsis/rustmgr.nsi)) — установка в 64-битный `Program Files`, опциональная установка `rustmgr-svc`, тихий режим `/S`. Деинсталлятор автоматически вызывает `rustmgr.exe --disable-ifeo` и `--uninstall-service` до удаления файлов.
-- **Портативный ZIP:** [Скачать `rustmgr-v1.2.1-windows-x64.zip`](https://github.com/Angina830/rustmgr/releases/download/v1.2.1/rustmgr-v1.2.1-windows-x64.zip) — распакуйте в любую папку и запустите `rustmgr.exe` (оставьте `rustmgr-svc.exe` рядом для опционального сервиса).
+- **Установщик NSIS (рекомендуется):** [Скачать `rustmgr-v1.3.0-windows-x64-setup.exe`](https://github.com/Angina830/rustmgr/releases/download/v1.3.0/rustmgr-v1.3.0-windows-x64-setup.exe) ([packaging/nsis/rustmgr.nsi](packaging/nsis/rustmgr.nsi)) — установка в 64-битный `Program Files`, опциональная установка `rustmgr-svc`, тихий режим `/S`. Деинсталлятор автоматически вызывает `rustmgr.exe --disable-ifeo` и `--uninstall-service` до удаления файлов.
+- **Портативный ZIP:** [Скачать `rustmgr-v1.3.0-windows-x64.zip`](https://github.com/Angina830/rustmgr/releases/download/v1.3.0/rustmgr-v1.3.0-windows-x64.zip) — распакуйте в любую папку и запустите `rustmgr.exe` (оставьте `rustmgr-svc.exe` рядом для опционального сервиса).
 - **Scoop** ([Angina830/scoop-bucket](https://github.com/Angina830/scoop-bucket)) с безопасным `pre_uninstall`-хуком (`scoop bucket add angina830 https://github.com/Angina830/scoop-bucket; scoop install angina830/rustmgr`) и **WinGet** v1.6.0 ([packaging/winget/](packaging/winget/)).
-- **Политика подписи кода и проверка сборок:** официальные релизы собираются публично через GitHub Actions ([.github/workflows/release.yml](.github/workflows/release.yml)) с [SHA256SUMS.txt](https://github.com/Angina830/rustmgr/releases/download/v1.2.1/SHA256SUMS.txt) и **GitHub Artifact Attestations** (`gh attestation verify <file> --owner Angina830`). В релизный workflow интегрирована автоматическая Authenticode-подпись через **SignPath Foundation** (*Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/)*), сейчас неактивна: заявку SignPath Foundation пока отклонили из-за низкой популярности проекта; поэтому подлинность проверяется по `SHA256SUMS.txt` и build-provenance аттестациям. `rustmgr` не собирает телеметрию и не совершает сетевых запросов.
+- **Политика подписи кода и проверка сборок:** официальные релизы собираются публично через GitHub Actions ([.github/workflows/release.yml](.github/workflows/release.yml)) с [SHA256SUMS.txt](https://github.com/Angina830/rustmgr/releases/download/v1.3.0/SHA256SUMS.txt) и **GitHub Artifact Attestations** (`gh attestation verify <file> --owner Angina830`). В релизный workflow интегрирована автоматическая Authenticode-подпись через **SignPath Foundation** (*Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/)*), сейчас неактивна: заявку SignPath Foundation пока отклонили из-за низкой популярности проекта; поэтому подлинность проверяется по `SHA256SUMS.txt` и build-provenance аттестациям. `rustmgr` не собирает телеметрию и не совершает сетевых запросов.
 
 ### Краткие итоги бенчмарков (подробнее в [таблицах выше](#benchmark))
 
-- **Холодный старт ускорен в 2.73× против предыдущей версии (`v1.0.0 @ 77ed482`):** отзывчивый UI за **`218.8 мс`** (`162.0 мс` при резидентном бинарнике) против **`597.7 мс`**; первый отрисованный кадр с живыми процессами и CPU% — **`254.4 мс`** против **`643.7 мс`** (`20.94 MiB` EXE вместо `25.60 MiB`, `-18.2%`).
+- **Холодный старт (`v1.3.0`):** `198.6 мс` до показа окна, **`209.1 мс`** медиана до интерактивной готовности (`210.6 мс` p95), что примерно в **2.86× быстрее** предыдущего `v1.0.0 @ 77ed482` (`597.7 мс`; `20.94 MiB` EXE вместо `25.60 MiB`, `-18.2%`).
 - **Переключение вкладок в среднем в 6.57× быстрее**, чем в стандартном Диспетчере задач Windows (`27.0 мс` против `177.5 мс`; на `Пользователях` и `Службах` — в `24–38×` быстрее).
-- **CPU и память:** `0.13%` в свёрнутом состоянии, `0.31%` CPU в `Процессах` / **Eco-режиме 1 FPS** (`71.0 MB` Working Set), `0.49%` CPU на живом 20 FPS графике ЦП (`8.19 мс` полный тик бэкенда).
-- **Компромиссы:** выше Private Bytes (`78.0–90.9 MB` против `35.3 MB` у `Taskmgr.exe` из-за GPU-буферов GPUI) и чуть медленнее изолированный холодный запуск до показа окна (`188.2 мс` против `163.2 мс` у `Taskmgr.exe`).
+- **CPU и память (`v1.3.0`, `323` процесса):** `0.03%` CPU и **`2.4 MB` Working Set** в свёрнутом состоянии, `0.21%` CPU и **`23.9 MB` WS** в `Процессах`, `0.31%` CPU и **`20.9 MB` WS** в **Eco-режиме 1 FPS**, `0.65–0.73%` CPU и **`21.1–22.0 MB` WS** на живых 20 FPS графиках (`Performance`); 20-секундный soak @ 250 мс дал `1,210 -> 1,211` хэндлов (`+1`).
+- **Баланс и компромиссы:** рабочий набор (`2.4–23.9 MB` WS) в **~2.7–3× ниже**, чем у `Taskmgr.exe` (`65.2 MB` WS), тогда как Private Bytes (`60.5–68.1 MB` против `36.7 MB` у `Taskmgr.exe`) и `~1,314–1,318` хэндлов (против `777` у `Taskmgr.exe`) отражают базовый слой неизменённого вендорного Direct3D 11 / DXGI / DirectWrite рантайма; изолированный холодный запуск до показа окна — `198.6 мс` против `163.2 мс` у `Taskmgr.exe`.
 
 ### Сборка и запуск
 
@@ -248,7 +249,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 ### Примечания и частые вопросы
 
-- **Почему Windows SmartScreen предупреждает при первом запуске?** Релизные бинари пока не имеют Authenticode-подписи (заявку SignPath Foundation отклонили из-за низкой популярности проекта). Подлинность сборки всегда можно проверить через [SHA256SUMS.txt](https://github.com/Angina830/rustmgr/releases/download/v1.2.1/SHA256SUMS.txt) и `gh attestation verify <file> --owner Angina830`, либо собрать из исходников.
+- **Почему Windows SmartScreen предупреждает при первом запуске?** Релизные бинари пока не имеют Authenticode-подписи (заявку SignPath Foundation отклонили из-за низкой популярности проекта). Подлинность сборки всегда можно проверить через [SHA256SUMS.txt](https://github.com/Angina830/rustmgr/releases/download/v1.3.0/SHA256SUMS.txt) и `gh attestation verify <file> --owner Angina830`, либо собрать из исходников.
 - **Как вернуть стандартный Диспетчер задач, если включён IFEO?** Нажмите `Ctrl+Shift+M` внутри `rustmgr`, удерживайте `Shift` при запуске, выполните `rustmgr.exe --native-taskmgr` / `--disable-ifeo` или удалите программу через установщик (деинсталлятор снимает IFEO автоматически). Любой краш или сбой GPU при старте также сам откатывает IFEO и запускает штатный `taskmgr.exe`.
 - Действия над защищёнными и чужими процессами требуют прав администратора (воспользуйтесь кнопкой **UAC** в шапке или установите опциональный сервис `rustmgr-svc` в **Настройки → Система**).
 - Утилиты, перебирающие и управляющие процессами, могут вызывать эвристику антивирусов; весь исходный код открыт для аудита и самостоятельной сборки.

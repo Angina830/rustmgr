@@ -7,7 +7,7 @@ use std::ptr::{null, null_mut};
 use serde::{Deserialize, Serialize};
 use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS};
 use windows_sys::Win32::System::Performance::{PDH_HCOUNTER, PdhCollectQueryData};
-use windows_sys::Win32::System::ProcessStatus::{GetPerformanceInfo, PERFORMANCE_INFORMATION};
+use windows_sys::Win32::System::ProcessStatus::{K32GetPerformanceInfo, PERFORMANCE_INFORMATION};
 use windows_sys::Win32::System::Registry::{
     HKEY_LOCAL_MACHINE, KEY_READ, REG_DWORD, REG_SZ, RegOpenKeyExW, RegQueryValueExW,
 };
@@ -120,13 +120,21 @@ impl CpuCollector {
             static_info: query_cpu_static_info(),
             prev_cores: Vec::new(),
             pdh: None,
-            pdh_scratch: Vec::with_capacity(8 * 1024),
+            pdh_scratch: Vec::new(),
         }
     }
 
-    /// Attaches background-primed PDH `% Processor Utility` counters.
-    pub(crate) fn attach_pdh(&mut self, pdh: CpuPdhQuery) {
-        self.pdh = Some(pdh);
+    /// Lazily initializes `% Processor Utility` PDH counters when demanded.
+    pub fn ensure_pdh(&mut self) {
+        if self.pdh.is_none() {
+            self.pdh = init_cpu_pdh();
+        }
+    }
+
+    /// Releases PDH query handles and scratch buffers when CPU PDH counters are not needed.
+    pub fn release_pdh(&mut self) {
+        self.pdh = None;
+        self.pdh_scratch = Vec::new();
     }
 
     /// Returns static processor hardware metadata.
@@ -307,7 +315,7 @@ fn query_system_counts() -> (u32, u32, u32) {
     let mut pi: PERFORMANCE_INFORMATION = unsafe { std::mem::zeroed() };
     pi.cb = size_of::<PERFORMANCE_INFORMATION>() as u32;
     // SAFETY: `pi.cb` is initialized to the struct size.
-    if unsafe { GetPerformanceInfo(&mut pi, pi.cb) } != 0 {
+    if unsafe { K32GetPerformanceInfo(&mut pi, pi.cb) } != 0 {
         (pi.ProcessCount, pi.ThreadCount, pi.HandleCount)
     } else {
         (0, 0, 0)

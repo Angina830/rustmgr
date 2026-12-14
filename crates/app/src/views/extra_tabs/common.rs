@@ -1,4 +1,4 @@
-use gpui::{Corner, ElementId, Entity, IntoElement, div, img, prelude::*, px};
+use gpui::{Corner, ElementId, Entity, IntoElement, div, prelude::*, px};
 use gpui_component::button::Button;
 use gpui_component::input::Input;
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
@@ -6,7 +6,9 @@ use gpui_component::{Icon, IconName, Side, Sizable as _, h_flex, v_flex};
 
 use crate::app::{ExportScope, RustMgrApp};
 use crate::assets::{AppIcon, TabularStyled as _, tabular_font_features};
-use crate::components::controls::{CONTROL_HEIGHT, ICON_SIZE, status_dot_label};
+use crate::components::controls::{
+    CONTROL_HEIGHT, ICON_SIZE, render_process_icon, status_dot_label,
+};
 use crate::components::ellipsis::ellipsis_text;
 use crate::export::ExportFormat;
 use crate::i18n::tr;
@@ -254,17 +256,5 @@ pub(super) fn small_icon_slot(
     icon: Option<std::sync::Arc<gpui::RenderImage>>,
     p: &ThemePalette,
 ) -> impl IntoElement {
-    div()
-        .size(px(16.0))
-        .flex_shrink_0()
-        .flex()
-        .items_center()
-        .justify_center()
-        .child(match icon {
-            Some(ri) => img(ri).size(px(15.0)).into_any_element(),
-            None => Icon::new(AppIcon::Cpu)
-                .xsmall()
-                .text_color(p.text_muted)
-                .into_any_element(),
-        })
+    render_process_icon(icon, 16.0, 15.0, p)
 }

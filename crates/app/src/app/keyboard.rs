@@ -202,7 +202,7 @@ impl RustMgrApp {
             return;
         }
         if let Some(proc) = self.selected_process_info().cloned() {
-            self.action_kill(proc.pid, proc.name, window, cx);
+            self.action_kill(proc.pid, proc.name.to_string(), window, cx);
         }
     }
 
@@ -719,7 +719,7 @@ impl RustMgrApp {
                     .as_deref()
                     .and_then(|m| m.exe_path.as_ref())
                     .map(|p| p.display().to_string())
-                    .unwrap_or_else(|| proc.name.clone());
+                    .unwrap_or_else(|| proc.name.to_string());
                 format!(
                     "{} (PID {}) | {} | CPU {:.1}% | MEM {} | {path}",
                     proc.display_name(),
@@ -749,7 +749,7 @@ impl RustMgrApp {
             return;
         }
         if let Some(proc) = self.selected_process_info().cloned() {
-            self.action_kill_tree(proc.pid, proc.name, window, cx);
+            self.action_kill_tree(proc.pid, proc.name.to_string(), window, cx);
         }
     }
 

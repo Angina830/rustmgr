@@ -159,7 +159,12 @@ pub(super) fn render_overview_tab(
                                     if is_exp {
                                         this.action_restart_explorer(pid, window, cx);
                                     } else {
-                                        this.action_kill(pid, name_for_kill.clone(), window, cx);
+                                        this.action_kill(
+                                            pid,
+                                            name_for_kill.to_string(),
+                                            window,
+                                            cx,
+                                        );
                                     }
                                 },
                             )),
@@ -181,7 +186,7 @@ pub(super) fn render_overview_tab(
                                     move |this, _, window, cx| {
                                         this.action_kill_tree(
                                             pid,
-                                            name_for_tree.clone(),
+                                            name_for_tree.to_string(),
                                             window,
                                             cx,
                                         );
@@ -208,7 +213,7 @@ pub(super) fn render_overview_tab(
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.action_toggle_suspend(
                                         pid,
-                                        name_for_susp.clone(),
+                                        name_for_susp.to_string(),
                                         is_suspended,
                                         window,
                                         cx,
@@ -224,7 +229,7 @@ pub(super) fn render_overview_tab(
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.action_toggle_eco(
                                         pid,
-                                        name_for_eco.clone(),
+                                        name_for_eco.to_string(),
                                         is_eco,
                                         window,
                                         cx,
@@ -240,7 +245,7 @@ pub(super) fn render_overview_tab(
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.open_affinity_dialog(
                                         pid,
-                                        name_for_aff.clone(),
+                                        name_for_aff.to_string(),
                                         window,
                                         cx,
                                     );
@@ -256,7 +261,7 @@ pub(super) fn render_overview_tab(
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.action_open_location(
                                         path_for_open.clone(),
-                                        name_for_loc.clone(),
+                                        name_for_loc.to_string(),
                                         window,
                                         cx,
                                     );
@@ -273,7 +278,7 @@ pub(super) fn render_overview_tab(
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.action_create_dump(
                                         pid,
-                                        name_for_mini.clone(),
+                                        name_for_mini.to_string(),
                                         DumpKind::Mini,
                                         window,
                                         cx,
@@ -291,7 +296,7 @@ pub(super) fn render_overview_tab(
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.action_create_dump(
                                         pid,
-                                        name_for_full.clone(),
+                                        name_for_full.to_string(),
                                         DumpKind::Full,
                                         window,
                                         cx,

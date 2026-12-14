@@ -1,9 +1,9 @@
 //! Asynchronous background metadata cache for executable paths, version strings, and
-//! lazy on-demand RGBA shell icons.
+//! lazy on-demand RGBA PE icons.
 //!
-//! Keeps disk I/O (`GetFileVersionInfoW`, `SHGetFileInfoW`, GDI bitmap conversion)
+//! Keeps disk I/O (`GetFileVersionInfoW`, `PrivateExtractIconsW`, GDI bitmap conversion)
 //! completely off the fast `NtQuerySystemInformation` polling thread, and avoids
-//! eagerly extracting shell icons for hundreds of unseen background processes.
+//! eagerly extracting icons for hundreds of unseen background processes.
 
 mod shell_icon;
 #[cfg(test)]
@@ -16,22 +16,22 @@ pub use win32_info::{
 };
 
 use std::path::{Path, PathBuf};
-use std::ptr::null;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
-use crossbeam_channel::{Sender, TrySendError, bounded, select};
-use parking_lot::RwLock;
+use crossbeam_channel::{RecvTimeoutError, Sender, TrySendError, bounded};
+use parking_lot::{Mutex, RwLock};
 use rustc_hash::{FxHashMap, FxHashSet};
-use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 
 use crate::process::types::{IconImage, ProcessKey, ProcessMetadata};
 
 pub(super) const MAX_PENDING_REQUESTS: usize = 512;
 pub(super) const MAX_PENDING_ICON_REQUESTS: usize = 256;
-pub(super) const MAX_PATH_CACHE_ENTRIES: usize = 512;
-pub(super) const MAX_FAILED_ICON_PATHS: usize = 512;
+pub(super) const MAX_PATH_CACHE_ENTRIES: usize = 256;
+pub(super) const MAX_FAILED_ICON_PATHS: usize = 1024;
+const ICON_WORKER_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Maximum number of distinct executable paths retaining extracted RGBA icons simultaneously.
 pub const MAX_CACHED_ICONS: usize = 192;
@@ -144,43 +144,74 @@ impl BoundedIconStore {
     fn len(&self) -> usize {
         self.by_path.len()
     }
+
+    fn clear(&mut self) {
+        self.by_path.clear();
+        self.by_path.shrink_to_fit();
+        self.icon_pool.clear();
+        self.icon_pool.shrink_to_fit();
+        self.failed_paths.clear();
+        self.failed_paths.shrink_to_fit();
+        self.in_flight.clear();
+        self.in_flight.shrink_to_fit();
+    }
 }
 
 pub(super) struct CacheState {
     /// Maps `(pid, create_time)` -> resolved metadata (or negative cache entry for inaccessible processes).
     by_process: FxHashMap<ProcessKey, Arc<ProcessMetadata>>,
-    /// Maps `(pid, create_time)` -> resolved owner username (e.g. `"zakur"`, `"SYSTEM"`).
-    by_process_user: FxHashMap<ProcessKey, Option<String>>,
+    /// Maps `(pid, create_time)` -> resolved owner username (interned `Arc<str>`).
+    by_process_user: FxHashMap<ProcessKey, Option<Arc<str>>>,
+    /// Interns repeated usernames across processes (e.g. `"SYSTEM"`, `"LOCAL SERVICE"`).
+    username_intern: FxHashMap<Box<str>, Arc<str>>,
     /// Maps `(pid, create_time)` -> resolved token elevation (`Some(true)` = elevated).
     by_process_elevated: FxHashMap<ProcessKey, Option<bool>>,
     /// Deduplicates metadata across processes sharing the same executable path (lowercase key).
     by_exe_path: FxHashMap<String, Arc<ProcessMetadata>>,
-    /// Bounded LRU cache of extracted shell icons keyed by lowercase executable path.
-    icons: BoundedIconStore,
+    /// Bounded LRU cache of extracted icons (`None` in lazy mode so zero store memory is allocated).
+    icons: Option<BoundedIconStore>,
     /// Tracks process keys currently queued or in-flight to prevent duplicate work.
     in_flight: FxHashSet<ProcessKey>,
 }
 
 impl CacheState {
-    fn new(max_icons: usize) -> Self {
+    fn new(lazy_icons: bool, max_icons: usize) -> Self {
         Self {
             by_process: FxHashMap::default(),
             by_process_user: FxHashMap::default(),
+            username_intern: FxHashMap::default(),
             by_process_elevated: FxHashMap::default(),
             by_exe_path: FxHashMap::default(),
-            icons: BoundedIconStore::new(max_icons),
+            icons: (!lazy_icons).then(|| BoundedIconStore::new(max_icons)),
             in_flight: FxHashSet::default(),
         }
     }
+
+    fn intern_username(&mut self, username: Option<String>) -> Option<Arc<str>> {
+        let name = username?;
+        if let Some(existing) = self.username_intern.get(name.as_str()) {
+            return Some(Arc::clone(existing));
+        }
+        let arc: Arc<str> = Arc::from(name.as_str());
+        if self.username_intern.len() < 128 {
+            self.username_intern
+                .insert(name.into_boxed_str(), Arc::clone(&arc));
+        }
+        Some(arc)
+    }
+}
+
+fn system_username_arc() -> Arc<str> {
+    static SYSTEM_NAME: OnceLock<Arc<str>> = OnceLock::new();
+    Arc::clone(SYSTEM_NAME.get_or_init(|| Arc::from("SYSTEM")))
 }
 
 /// Asynchronous cache resolving process executable paths, version strings, and
-/// (lazily by default) bounded RGBA shell icons.
+/// (lazily by default) bounded RGBA icons.
 pub struct ProcessMetadataCache {
     state: Arc<RwLock<CacheState>>,
     shutdown: Arc<AtomicBool>,
     meta_tx: Option<Sender<ProcessKey>>,
-    icon_tx: Option<Sender<PathBuf>>,
     worker: Option<JoinHandle<()>>,
     lazy_icons: bool,
 }
@@ -201,7 +232,7 @@ impl ProcessMetadataCache {
     }
 
     /// Spawns the background metadata worker thread with eager icon extraction (extracts
-    /// shell icons as processes are discovered, still bounded to [`MAX_CACHED_ICONS`]).
+    /// icons as processes are discovered, still bounded to [`MAX_CACHED_ICONS`]).
     #[must_use]
     pub fn new_eager() -> Self {
         Self::with_options(false, MAX_CACHED_ICONS)
@@ -210,61 +241,23 @@ impl ProcessMetadataCache {
     /// Spawns a metadata cache with explicit icon laziness and LRU capacity settings.
     #[must_use]
     pub fn with_options(lazy_icons: bool, max_icons: usize) -> Self {
-        let state = Arc::new(RwLock::new(CacheState::new(max_icons)));
+        let state = Arc::new(RwLock::new(CacheState::new(lazy_icons, max_icons)));
         let shutdown = Arc::new(AtomicBool::new(false));
         let (meta_tx, meta_rx) = bounded::<ProcessKey>(MAX_PENDING_REQUESTS);
-        let (icon_tx, icon_rx) = bounded::<PathBuf>(MAX_PENDING_ICON_REQUESTS);
 
         let state_worker = Arc::clone(&state);
         let shutdown_worker = Arc::clone(&shutdown);
         let worker = thread::Builder::new()
             .name("rustmgr-metadata".to_string())
             .spawn(move || {
-                // Only initialize STA COM when this worker extracts shell icons eagerly;
-                // lazy icon extraction runs on `GlobalLazyIconCache`'s dedicated STA thread.
-                let com_ok = if !lazy_icons {
-                    // SAFETY: Paired with `CoUninitialize` before thread exit if succeeded.
-                    unsafe { CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32) >= 0 }
-                } else {
-                    false
-                };
-
                 while !shutdown_worker.load(Ordering::Acquire) {
-                    // Always prioritize on-demand visible icon requests ahead of bulk metadata.
-                    if let Ok(path) = icon_rx.try_recv() {
-                        resolve_icon_and_store(&state_worker, &path);
-                        continue;
+                    let Ok(key) = meta_rx.recv() else {
+                        break;
+                    };
+                    if shutdown_worker.load(Ordering::Acquire) {
+                        break;
                     }
-
-                    select! {
-                        recv(icon_rx) -> msg => {
-                            match msg {
-                                Ok(path) => {
-                                    if !shutdown_worker.load(Ordering::Acquire) {
-                                        resolve_icon_and_store(&state_worker, &path);
-                                    }
-                                }
-                                Err(_) => break,
-                            }
-                        }
-                        recv(meta_rx) -> msg => {
-                            match msg {
-                                Ok(key) => {
-                                    if !shutdown_worker.load(Ordering::Acquire) {
-                                        resolve_and_store(&state_worker, key, lazy_icons);
-                                    }
-                                }
-                                Err(_) => break,
-                            }
-                        }
-                    }
-                }
-
-                if com_ok {
-                    // SAFETY: Matches successful `CoInitializeEx` on this same thread.
-                    unsafe {
-                        CoUninitialize();
-                    }
+                    resolve_and_store(&state_worker, key, lazy_icons);
                 }
             })
             .ok();
@@ -273,7 +266,6 @@ impl ProcessMetadataCache {
             state,
             shutdown,
             meta_tx: Some(meta_tx),
-            icon_tx: Some(icon_tx),
             worker,
             lazy_icons,
         }
@@ -296,7 +288,7 @@ impl ProcessMetadataCache {
     pub fn get_or_enqueue_with_user(
         &self,
         key: ProcessKey,
-    ) -> (Option<Arc<ProcessMetadata>>, Option<String>) {
+    ) -> (Option<Arc<ProcessMetadata>>, Option<Arc<str>>) {
         let (meta, user, _) = self.get_or_enqueue_with_identity(key);
         (meta, user)
     }
@@ -307,9 +299,9 @@ impl ProcessMetadataCache {
     pub fn get_or_enqueue_with_identity(
         &self,
         key: ProcessKey,
-    ) -> (Option<Arc<ProcessMetadata>>, Option<String>, Option<bool>) {
+    ) -> (Option<Arc<ProcessMetadata>>, Option<Arc<str>>, Option<bool>) {
         if key.pid == 0 || key.pid == 4 {
-            return (None, Some("SYSTEM".to_string()), Some(true));
+            return (None, Some(system_username_arc()), Some(true));
         }
         {
             let guard = self.state.read();
@@ -343,51 +335,6 @@ impl ProcessMetadataCache {
         (None, None, None)
     }
 
-    /// Enqueues lazy asynchronous shell-icon extraction for `exe_path` if not already
-    /// cached, negative-cached, or in-flight. Never blocks the caller.
-    pub fn request_icon(&self, exe_path: impl AsRef<Path>) {
-        let path = exe_path.as_ref();
-        if path.as_os_str().is_empty() {
-            return;
-        }
-        let path_key = normalize_exe_path_key(path);
-        {
-            let guard = self.state.read();
-            if guard.icons.get_touch(&path_key).is_some()
-                || guard.icons.should_skip_enqueue(&path_key)
-            {
-                return;
-            }
-        }
-
-        let Some(tx) = self.icon_tx.as_ref() else {
-            return;
-        };
-        let mut guard = self.state.write();
-        if guard.icons.should_skip_enqueue(&path_key) {
-            return;
-        }
-        if guard.icons.in_flight.insert(path_key.clone()) {
-            match tx.try_send(path.to_path_buf()) {
-                Ok(()) => {}
-                Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
-                    guard.icons.in_flight.remove(&path_key);
-                }
-            }
-        }
-    }
-
-    /// Batch helper enqueueing lazy icon extraction for multiple visible executable paths.
-    pub fn request_icons<I, P>(&self, exe_paths: I)
-    where
-        I: IntoIterator<Item = P>,
-        P: AsRef<Path>,
-    {
-        for path in exe_paths {
-            self.request_icon(path);
-        }
-    }
-
     /// Non-blocking O(1) lookup of an already-extracted icon for `exe_path` (updates LRU recency).
     #[must_use]
     pub fn get_cached_icon(&self, exe_path: impl AsRef<Path>) -> Option<Arc<IconImage>> {
@@ -396,23 +343,11 @@ impl ProcessMetadataCache {
             return None;
         }
         let path_key = normalize_exe_path_key(path);
-        self.state.read().icons.get_touch(&path_key)
+        self.state.read().icons.as_ref()?.get_touch(&path_key)
     }
 
-    /// Fast combined path: returns the cached icon immediately if present, or schedules
-    /// asynchronous lazy extraction and returns `None` for the current frame.
-    #[must_use]
-    pub fn get_or_request_icon(&self, exe_path: impl AsRef<Path>) -> Option<Arc<IconImage>> {
-        let path = exe_path.as_ref();
-        if let Some(icon) = self.get_cached_icon(path) {
-            return Some(icon);
-        }
-        self.request_icon(path);
-        None
-    }
-
-    /// Synchronously extracts and caches the small shell icon for `exe_path` (updating any
-    /// cached [`ProcessMetadata`] entries referencing that path).
+    /// Synchronously extracts and caches the small PE icon for `exe_path` when eager icon
+    /// storage is enabled (updating any cached [`ProcessMetadata`] entries referencing that path).
     #[must_use]
     pub fn resolve_icon_now(&self, exe_path: impl AsRef<Path>) -> Option<Arc<IconImage>> {
         resolve_icon_and_store(&self.state, exe_path.as_ref())
@@ -421,20 +356,24 @@ impl ProcessMetadataCache {
     /// Returns the number of executable paths currently holding cached icons.
     #[must_use]
     pub fn cached_icon_count(&self) -> usize {
-        self.state.read().icons.len()
+        self.state
+            .read()
+            .icons
+            .as_ref()
+            .map_or(0, BoundedIconStore::len)
     }
 
     /// Enforces the bounded LRU icon capacity and trims unreferenced deduplicated bitmaps.
     pub fn evict_icons_if_needed(&self) {
         let mut guard = self.state.write();
-        let evicted = guard.icons.evict_if_needed();
+        let Some(icons) = guard.icons.as_mut() else {
+            return;
+        };
+        let evicted = icons.evict_if_needed();
+        icons.icon_pool.retain(|_, arc| Arc::strong_count(arc) > 1);
         for evicted_key in evicted {
             update_metadata_icon_for_path(&mut guard, &evicted_key, None);
         }
-        guard
-            .icons
-            .icon_pool
-            .retain(|_, arc| Arc::strong_count(arc) > 1);
     }
 
     /// Synchronously resolves metadata for a single PID (useful for on-demand inspector or tests).
@@ -451,20 +390,48 @@ impl ProcessMetadataCache {
         guard.by_process_user.retain(|k, _| active.contains(k));
         guard.by_process_elevated.retain(|k, _| active.contains(k));
         guard.in_flight.retain(|k| active.contains(k));
+        if guard.username_intern.len() > 64 {
+            guard
+                .username_intern
+                .retain(|_, arc| Arc::strong_count(arc) > 1);
+        }
         if guard.by_exe_path.len() > MAX_PATH_CACHE_ENTRIES {
             // Only evict unreferenced exe paths so live processes keep stable Arc pointers.
             guard
                 .by_exe_path
                 .retain(|_, arc| Arc::strong_count(arc) > 1);
         }
-        let evicted = guard.icons.evict_if_needed();
+        let evicted = if let Some(icons) = guard.icons.as_mut() {
+            let evicted = icons.evict_if_needed();
+            icons.icon_pool.retain(|_, arc| Arc::strong_count(arc) > 1);
+            evicted
+        } else {
+            Vec::new()
+        };
         for evicted_key in evicted {
             update_metadata_icon_for_path(&mut guard, &evicted_key, None);
         }
+    }
+
+    /// Prunes unreferenced cached paths/usernames, clears optional eager icons, and shrinks
+    /// hash table capacities to release idle memory.
+    pub fn trim_caches(&self) {
+        let mut guard = self.state.write();
         guard
-            .icons
-            .icon_pool
+            .by_exe_path
             .retain(|_, arc| Arc::strong_count(arc) > 1);
+        guard.by_exe_path.shrink_to_fit();
+        guard.by_process.shrink_to_fit();
+        guard.by_process_user.shrink_to_fit();
+        guard.by_process_elevated.shrink_to_fit();
+        guard.in_flight.shrink_to_fit();
+        guard
+            .username_intern
+            .retain(|_, arc| Arc::strong_count(arc) > 1);
+        guard.username_intern.shrink_to_fit();
+        if let Some(icons) = guard.icons.as_mut() {
+            icons.clear();
+        }
     }
 }
 
@@ -477,9 +444,8 @@ impl Default for ProcessMetadataCache {
 impl Drop for ProcessMetadataCache {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::Release);
-        // Drop senders BEFORE joining so a sleeping `select!` wakes immediately.
+        // Drop sender BEFORE joining so a sleeping `recv` wakes immediately.
         drop(self.meta_tx.take());
-        drop(self.icon_tx.take());
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
         }
@@ -491,27 +457,47 @@ impl Drop for ProcessMetadataCache {
 // ---------------------------------------------------------------------------
 
 pub(super) static ICON_READY_CALLBACK: RwLock<Option<IconReadyCallback>> = RwLock::new(None);
+static GLOBAL_LAZY_ICON_CACHE: OnceLock<GlobalLazyIconCache> = OnceLock::new();
 
 pub(super) struct GlobalLazyIconCache {
     store: Arc<RwLock<BoundedIconStore>>,
-    tx: Sender<PathBuf>,
+    worker_tx: Arc<Mutex<Option<Sender<PathBuf>>>>,
 }
 
 impl GlobalLazyIconCache {
     fn init() -> Self {
-        let store = Arc::new(RwLock::new(BoundedIconStore::new(MAX_CACHED_ICONS)));
-        let (tx, rx) = bounded::<PathBuf>(MAX_PENDING_ICON_REQUESTS);
+        Self {
+            store: Arc::new(RwLock::new(BoundedIconStore::new(MAX_CACHED_ICONS))),
+            worker_tx: Arc::new(Mutex::new(None)),
+        }
+    }
 
-        let store_worker = Arc::clone(&store);
-        let _ = thread::Builder::new()
+    fn spawn_worker(
+        store_worker: Arc<RwLock<BoundedIconStore>>,
+        worker_tx: Arc<Mutex<Option<Sender<PathBuf>>>>,
+    ) -> Option<Sender<PathBuf>> {
+        let (tx, rx) = bounded::<PathBuf>(MAX_PENDING_ICON_REQUESTS);
+        thread::Builder::new()
             .name("rustmgr-lazy-icons".to_string())
             .spawn(move || {
-                // SAFETY: Paired with `CoUninitialize` before thread exit if succeeded.
-                let com_hr = unsafe { CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32) };
-                let com_ok = com_hr >= 0;
-
                 let mut newly_ready = 0usize;
-                while let Ok(path) = rx.recv() {
+                loop {
+                    let path = match rx.recv_timeout(ICON_WORKER_IDLE_TIMEOUT) {
+                        Ok(path) => path,
+                        Err(RecvTimeoutError::Timeout) => {
+                            let mut tx_guard = worker_tx.lock();
+                            if let Ok(path) = rx.try_recv() {
+                                path
+                            } else {
+                                // Clear the sender under lock before exiting so no future
+                                // `request()` can push into an orphaned channel.
+                                *tx_guard = None;
+                                break;
+                            }
+                        }
+                        Err(RecvTimeoutError::Disconnected) => break,
+                    };
+
                     let path_key = normalize_exe_path_key(&path);
                     let extracted = extract_small_icon_rgba(&path);
                     let got_icon = extracted.is_some();
@@ -530,16 +516,9 @@ impl GlobalLazyIconCache {
                         }
                     }
                 }
-
-                if com_ok {
-                    // SAFETY: Matches successful `CoInitializeEx` on this same thread.
-                    unsafe {
-                        CoUninitialize();
-                    }
-                }
-            });
-
-        Self { store, tx }
+            })
+            .ok()
+            .map(|_| tx)
     }
 
     fn request(&self, path: &Path) {
@@ -553,16 +532,42 @@ impl GlobalLazyIconCache {
                 return;
             }
         }
-        let mut guard = self.store.write();
-        if guard.should_skip_enqueue(&path_key) {
-            return;
+
+        let mut tx_guard = self.worker_tx.lock();
+        {
+            let mut guard = self.store.write();
+            if guard.get_touch(&path_key).is_some() || guard.should_skip_enqueue(&path_key) {
+                return;
+            }
+            if !guard.in_flight.insert(path_key.clone()) {
+                return;
+            }
         }
-        if guard.in_flight.insert(path_key.clone()) {
-            match self.tx.try_send(path.to_path_buf()) {
-                Ok(()) => {}
-                Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
-                    guard.in_flight.remove(&path_key);
+
+        let sent = if let Some(tx) = tx_guard.as_ref() {
+            match tx.try_send(path.to_path_buf()) {
+                Ok(()) => true,
+                Err(TrySendError::Full(_)) => {
+                    self.store.write().in_flight.remove(&path_key);
+                    true
                 }
+                Err(TrySendError::Disconnected(_)) => false,
+            }
+        } else {
+            false
+        };
+
+        if !sent {
+            if let Some(new_tx) =
+                Self::spawn_worker(Arc::clone(&self.store), Arc::clone(&self.worker_tx))
+            {
+                if new_tx.try_send(path.to_path_buf()).is_err() {
+                    self.store.write().in_flight.remove(&path_key);
+                }
+                *tx_guard = Some(new_tx);
+            } else {
+                *tx_guard = None;
+                self.store.write().in_flight.remove(&path_key);
             }
         }
     }
@@ -577,8 +582,7 @@ impl GlobalLazyIconCache {
 }
 
 pub(super) fn global_lazy_icon_cache() -> &'static GlobalLazyIconCache {
-    static GLOBAL: OnceLock<GlobalLazyIconCache> = OnceLock::new();
-    GLOBAL.get_or_init(GlobalLazyIconCache::init)
+    GLOBAL_LAZY_ICON_CACHE.get_or_init(GlobalLazyIconCache::init)
 }
 
 /// Registers an optional repaint/wake callback invoked on the background icon thread whenever
@@ -627,7 +631,17 @@ pub fn get_or_request_icon_for_path(exe_path: impl AsRef<Path>) -> Option<Arc<Ic
 /// Returns the number of executable paths currently cached in the process-wide lazy icon cache.
 #[must_use]
 pub fn cached_global_icon_count() -> usize {
-    global_lazy_icon_cache().store.read().len()
+    GLOBAL_LAZY_ICON_CACHE
+        .get()
+        .map_or(0, |cache| cache.store.read().len())
+}
+
+/// Clears all cached bitmaps, failed paths, and in-flight entries in the process-wide
+/// lazy icon cache, shrinking its hash maps back to zero capacity.
+pub fn clear_global_icon_cache() {
+    if let Some(cache) = GLOBAL_LAZY_ICON_CACHE.get() {
+        cache.store.write().clear();
+    }
 }
 
 pub(super) fn normalize_exe_path_key(path: &Path) -> String {
@@ -672,24 +686,32 @@ pub(super) fn resolve_icon_and_store(
         return None;
     }
     let path_key = normalize_exe_path_key(path);
-    if let Some(existing) = state.read().icons.get_touch(&path_key) {
-        state.write().icons.in_flight.remove(&path_key);
-        return Some(existing);
+    {
+        let guard = state.read();
+        let icons = guard.icons.as_ref()?;
+        if let Some(existing) = icons.get_touch(&path_key) {
+            drop(guard);
+            if let Some(icons_w) = state.write().icons.as_mut() {
+                icons_w.in_flight.remove(&path_key);
+            }
+            return Some(existing);
+        }
     }
 
     let raw_icon = extract_small_icon_rgba(path);
     let mut guard = state.write();
-    let (stored, evicted) = guard.icons.insert_extracted(path_key.clone(), raw_icon);
+    let (stored, evicted) = {
+        let icons = guard.icons.as_mut()?;
+        let (stored, evicted) = icons.insert_extracted(path_key.clone(), raw_icon);
+        icons.icon_pool.retain(|_, arc| Arc::strong_count(arc) > 1);
+        (stored, evicted)
+    };
     for evicted_key in evicted {
         update_metadata_icon_for_path(&mut guard, &evicted_key, None);
     }
     if let Some(ref shared) = stored {
         update_metadata_icon_for_path(&mut guard, &path_key, Some(Arc::clone(shared)));
     }
-    guard
-        .icons
-        .icon_pool
-        .retain(|_, arc| Arc::strong_count(arc) > 1);
     stored
 }
 
@@ -708,8 +730,9 @@ pub(super) fn resolve_and_store(
         let existing = state.read().by_exe_path.get(&path_key).cloned();
         if let Some(existing) = existing {
             let mut guard = state.write();
+            let interned_user = guard.intern_username(username);
             guard.by_process.insert(key, Arc::clone(&existing));
-            guard.by_process_user.insert(key, username);
+            guard.by_process_user.insert(key, interned_user);
             guard.by_process_elevated.insert(key, elevated);
             guard.in_flight.remove(&key);
             return existing;
@@ -718,7 +741,12 @@ pub(super) fn resolve_and_store(
         let mut meta = query_version_info(path);
         meta.exe_path = Some(path.clone());
 
-        let eager_raw_icon = if lazy_icons || state.read().icons.get_touch(&path_key).is_some() {
+        let has_cached_icon = state
+            .read()
+            .icons
+            .as_ref()
+            .is_some_and(|icons| icons.get_touch(&path_key).is_some());
+        let eager_raw_icon = if lazy_icons || has_cached_icon {
             None
         } else {
             extract_small_icon_rgba(path)
@@ -726,29 +754,27 @@ pub(super) fn resolve_and_store(
 
         let mut guard = state.write();
         let mut evicted_keys = Vec::new();
-        if let Some(existing_icon) = guard.icons.get_touch(&path_key) {
-            meta.icon = Some(existing_icon);
-        } else if !lazy_icons {
-            let (stored, evicted) = guard
-                .icons
-                .insert_extracted(path_key.clone(), eager_raw_icon);
-            meta.icon = stored;
-            evicted_keys = evicted;
+        if let Some(icons) = guard.icons.as_mut() {
+            if let Some(existing_icon) = icons.get_touch(&path_key) {
+                meta.icon = Some(existing_icon);
+            } else if !lazy_icons {
+                let (stored, evicted) = icons.insert_extracted(path_key.clone(), eager_raw_icon);
+                meta.icon = stored;
+                evicted_keys = evicted;
+            }
+            if !lazy_icons {
+                icons.icon_pool.retain(|_, arc| Arc::strong_count(arc) > 1);
+            }
         }
         for evicted_key in evicted_keys {
             update_metadata_icon_for_path(&mut guard, &evicted_key, None);
         }
-        if !lazy_icons {
-            guard
-                .icons
-                .icon_pool
-                .retain(|_, arc| Arc::strong_count(arc) > 1);
-        }
 
+        let interned_user = guard.intern_username(username);
         let arc = Arc::new(meta);
         guard.by_exe_path.insert(path_key, Arc::clone(&arc));
         guard.by_process.insert(key, Arc::clone(&arc));
-        guard.by_process_user.insert(key, username);
+        guard.by_process_user.insert(key, interned_user);
         guard.by_process_elevated.insert(key, elevated);
         guard.in_flight.remove(&key);
         return arc;
@@ -757,8 +783,9 @@ pub(super) fn resolve_and_store(
     // Negative cache entry so we don't repeatedly fail on PPL/kernel processes every tick.
     let empty = Arc::new(ProcessMetadata::default());
     let mut guard = state.write();
+    let interned_user = guard.intern_username(username);
     guard.by_process.insert(key, Arc::clone(&empty));
-    guard.by_process_user.insert(key, username);
+    guard.by_process_user.insert(key, interned_user);
     guard.by_process_elevated.insert(key, elevated);
     guard.in_flight.remove(&key);
     empty
@@ -770,7 +797,7 @@ mod test_imports {
     pub use crate::process::types::{IconImage, ProcessKey, ProcessMetadata};
     pub use crate::win32::handle::{OwnedGdiObject, OwnedHIcon, OwnedHandle};
     pub use crate::win32::strings::{from_wide_null, from_wide_ptr, to_wide_null};
-    pub use crossbeam_channel::{Sender, TrySendError, bounded, select};
+    pub use crossbeam_channel::{Sender, TrySendError, bounded};
     pub use parking_lot::RwLock;
     pub use rustc_hash::{FxHashMap, FxHashSet};
     pub use std::ffi::c_void;
@@ -792,15 +819,11 @@ mod test_imports {
     pub use windows_sys::Win32::Storage::FileSystem::{
         GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
     };
-    pub use windows_sys::Win32::System::Com::{
-        COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize,
-    };
     pub use windows_sys::Win32::System::Threading::{
         OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
         QueryFullProcessImageNameW,
     };
-    pub use windows_sys::Win32::UI::Shell::{
-        SHFILEINFOW, SHGFI_ICON, SHGFI_SMALLICON, SHGetFileInfoW,
+    pub use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetIconInfo, ICONINFO, PrivateExtractIconsW,
     };
-    pub use windows_sys::Win32::UI::WindowsAndMessaging::{GetIconInfo, ICONINFO};
 }

@@ -215,7 +215,7 @@ mod tests {
             parent_pid: 100,
             create_time_100ns: 1,
             session_id: 1,
-            name: "app.exe".to_string(),
+            name: Arc::from("app.exe"),
             cpu_percent: 12.345,
             cpu_time_100ns: 0,
             memory_private_bytes: 1_048_576,
@@ -234,7 +234,7 @@ mod tests {
             status: ProcessStatus::Running,
             has_visible_window: true,
             category: ProcessCategory::App,
-            username: Some("ЗАКУР".to_string()),
+            username: Some(Arc::from("ЗАКУР")),
             is_elevated: Some(true),
             metadata: Some(Arc::new(ProcessMetadata {
                 exe_path: Some(PathBuf::from(r#"C:\Программы\"Test, Inc"\app.exe"#)),

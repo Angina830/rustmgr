@@ -51,41 +51,79 @@ fn cache_resolve_now_and_deduplicate() {
 }
 
 #[test]
-fn lazy_icon_request_extracts_on_demand_and_updates_metadata() {
-    let cache = ProcessMetadataCache::new_lazy();
+fn lazy_mode_allocates_no_icon_store_and_eager_resolves_icon() {
+    let lazy_cache = ProcessMetadataCache::new_lazy();
+    assert!(lazy_cache.is_lazy_icons());
+    assert!(lazy_cache.state.read().icons.is_none());
+    assert_eq!(lazy_cache.cached_icon_count(), 0);
+
+    let eager_cache = ProcessMetadataCache::new_eager();
+    assert!(!eager_cache.is_lazy_icons());
+    assert!(eager_cache.state.read().icons.is_some());
     let key = ProcessKey {
         pid: std::process::id(),
         create_time_100ns: 42,
     };
-    let initial = cache.resolve_now(key);
-    let exe_path = initial.exe_path.clone().expect("own exe path");
-    assert!(initial.icon.is_none());
-    assert!(cache.get_cached_icon(&exe_path).is_none());
-
-    cache.request_icon(&exe_path);
-    let deadline = Instant::now() + Duration::from_secs(3);
-    let mut extracted = None;
-    while Instant::now() < deadline {
-        if let Some(icon) = cache.get_cached_icon(&exe_path) {
-            extracted = Some(icon);
-            break;
-        }
-        thread::sleep(Duration::from_millis(10));
+    let meta = eager_cache.resolve_now(key);
+    let exe_path = meta.exe_path.clone().expect("own exe path");
+    // Ensure resolve_icon_now works on eager cache (test binary may or may not embed an icon).
+    let _ = eager_cache.resolve_icon_now(&exe_path);
+    let cmd = PathBuf::from(r"C:\Windows\System32\cmd.exe");
+    if cmd.exists() {
+        let icon = eager_cache
+            .resolve_icon_now(&cmd)
+            .expect("cmd.exe must resolve in eager icon store");
+        assert!(icon.width > 0 && icon.height > 0);
+        assert!(eager_cache.cached_icon_count() >= 1);
+        assert!(
+            eager_cache
+                .get_cached_icon(&cmd)
+                .is_some_and(|cached| Arc::ptr_eq(&cached, &icon))
+        );
     }
 
-    let icon = extracted.expect("on-demand lazy icon request must resolve");
-    assert!(icon.width > 0 && icon.height > 0);
-    assert_eq!(cache.cached_icon_count(), 1);
+    eager_cache.trim_caches();
+    assert_eq!(eager_cache.cached_icon_count(), 0);
+}
 
-    let refreshed = cache
-        .get_or_enqueue(key)
-        .expect("cached process metadata must reflect newly loaded icon");
+#[test]
+fn extract_small_icon_rgba_extracts_real_system_binary_icon() {
+    let candidates = [
+        PathBuf::from(r"C:\Windows\explorer.exe"),
+        PathBuf::from(r"C:\Windows\System32\notepad.exe"),
+        PathBuf::from(r"C:\Windows\System32\cmd.exe"),
+    ];
+    let mut tested_any = false;
+    for bin in &candidates {
+        if !bin.exists() {
+            continue;
+        }
+        tested_any = true;
+        let icon = extract_small_icon_rgba(bin).unwrap_or_else(|| {
+            panic!(
+                "PrivateExtractIconsW should extract icon from {}",
+                bin.display()
+            )
+        });
+        assert_eq!(icon.width, 16);
+        assert_eq!(icon.height, 16);
+        assert_eq!(icon.rgba.len(), 16 * 16 * 4);
+    }
     assert!(
-        refreshed
-            .icon
-            .as_ref()
-            .is_some_and(|ic| Arc::ptr_eq(ic, &icon))
+        tested_any,
+        "at least one standard Windows system binary must exist"
     );
+
+    // Non-existent path must return None cleanly without panicking.
+    assert!(extract_small_icon_rgba(Path::new(r"C:\nonexistent_rustmgr_binary.exe")).is_none());
+}
+
+#[test]
+fn username_interning_shares_single_arc_allocation() {
+    let mut state = CacheState::new(true, MAX_CACHED_ICONS);
+    let u1 = state.intern_username(Some("SYSTEM".to_string())).unwrap();
+    let u2 = state.intern_username(Some("SYSTEM".to_string())).unwrap();
+    assert!(Arc::ptr_eq(&u1, &u2));
 }
 
 #[test]
@@ -146,4 +184,7 @@ fn global_lazy_icon_api_loads_system_exe_icon() {
     );
     assert!(cached_global_icon_count() >= 1);
     assert!(cached_global_icon_count() <= MAX_CACHED_ICONS);
+
+    clear_global_icon_cache();
+    assert_eq!(cached_global_icon_count(), 0);
 }

@@ -551,3 +551,117 @@ fn format_tray_tooltip_contains_cpu_ram_and_gpu_percentages() {
     assert!(tip_ru.contains("ОЗУ 55%"));
     assert!(tip_ru.contains("GPU 3%"));
 }
+
+#[test]
+fn inspector_state_release_all_payloads_clears_overview_and_heavy_tabs() {
+    let mut st = InspectorState {
+        active_tab: InspectorTab::Overview,
+        peb: LoadState::Loading,
+        token: LoadState::AccessDenied,
+        threads: LoadState::Loading,
+        modules: LoadState::Loading,
+        modules_sig_verifying: true,
+        sockets: LoadState::Loading,
+        handles: LoadState::Loading,
+        memory_map: LoadState::Loading,
+        env_expanded: true,
+        privs_expanded: true,
+        ..InspectorState::default()
+    };
+
+    let prev_gens = (
+        st.overview_gen,
+        st.threads_gen,
+        st.modules_gen,
+        st.sockets_gen,
+        st.handles_gen,
+        st.memory_gen,
+    );
+    st.release_all_payloads();
+
+    assert!(matches!(st.peb, LoadState::Idle));
+    assert!(matches!(st.token, LoadState::Idle));
+    assert!(matches!(st.threads, LoadState::Idle));
+    assert!(matches!(st.modules, LoadState::Idle));
+    assert!(!st.modules_sig_verifying);
+    assert!(matches!(st.sockets, LoadState::Idle));
+    assert!(matches!(st.handles, LoadState::Idle));
+    assert!(matches!(st.memory_map, LoadState::Idle));
+    assert!(!st.env_expanded);
+    assert!(!st.privs_expanded);
+    assert_ne!(st.overview_gen, prev_gens.0);
+    assert_ne!(st.threads_gen, prev_gens.1);
+    assert_ne!(st.modules_gen, prev_gens.2);
+    assert_ne!(st.sockets_gen, prev_gens.3);
+    assert_ne!(st.handles_gen, prev_gens.4);
+    assert_ne!(st.memory_gen, prev_gens.5);
+}
+
+#[test]
+fn compute_collector_demand_gates_collectors_by_tab_columns_and_minimize() {
+    use sys_core::poller::CollectorDemand;
+
+    // Processes tab with GPU column visible, Split View off: only GPU PDH is active.
+    assert_eq!(
+        collector_demand_for_state(false, ActiveTab::Processes, false, false, true),
+        CollectorDemand {
+            minimized: false,
+            cpu_pdh: false,
+            disk_pdh: false,
+            gpu_pdh: true,
+            gpu_dxgi: false,
+            network: false,
+            perf_history: false,
+            app_history: false,
+        }
+    );
+
+    // Processes tab with GPU column hidden: all heavy PDH/DXGI/network collectors off.
+    assert_eq!(
+        collector_demand_for_state(false, ActiveTab::Processes, false, false, false),
+        CollectorDemand::processes_default(false, false)
+    );
+
+    // Performance tab: full PDH + DXGI + network + rolling history.
+    assert_eq!(
+        collector_demand_for_state(false, ActiveTab::Performance, false, false, false),
+        CollectorDemand::performance()
+    );
+
+    // Processes + Split View: identical to Performance demand.
+    assert_eq!(
+        collector_demand_for_state(false, ActiveTab::Processes, true, false, false),
+        CollectorDemand::performance()
+    );
+
+    // AppHistory tab: only app_history active.
+    assert_eq!(
+        collector_demand_for_state(false, ActiveTab::AppHistory, false, false, true),
+        CollectorDemand {
+            minimized: false,
+            cpu_pdh: false,
+            disk_pdh: false,
+            gpu_pdh: false,
+            gpu_dxgi: false,
+            network: false,
+            perf_history: false,
+            app_history: true,
+        }
+    );
+
+    // Less-Details hides Split View and GPU column even if persisted prefs enable them.
+    assert_eq!(
+        collector_demand_for_state(false, ActiveTab::Processes, true, true, true),
+        CollectorDemand::processes_default(false, false)
+    );
+
+    // Minimized / hidden window overrides every tab (including Performance & AppHistory).
+    assert_eq!(
+        collector_demand_for_state(true, ActiveTab::Performance, true, false, true),
+        CollectorDemand::minimized()
+    );
+    assert_eq!(
+        collector_demand_for_state(true, ActiveTab::AppHistory, false, false, true),
+        CollectorDemand::minimized()
+    );
+}

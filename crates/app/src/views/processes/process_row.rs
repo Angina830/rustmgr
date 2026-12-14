@@ -1,4 +1,4 @@
-use gpui::{Context, Entity, IntoElement, MouseButton, MouseDownEvent, div, img, prelude::*, px};
+use gpui::{Context, Entity, IntoElement, MouseButton, MouseDownEvent, div, prelude::*, px};
 use gpui_component::menu::ContextMenuExt as _;
 use gpui_component::{Icon, IconName, h_flex};
 use sys_core::process::{ProcessInfo, ProcessPriority, ProcessStatus, SearchMatchField};
@@ -6,6 +6,7 @@ use sys_core::process::{ProcessInfo, ProcessPriority, ProcessStatus, SearchMatch
 use crate::app::RustMgrApp;
 use crate::assets::{TabularStyled as _, tabular_font_features};
 use crate::components::ellipsis::{ellipsis_text, ellipsis_text_with_suffix};
+use crate::components::render_process_icon;
 use crate::format::{format_memory_compact, format_percent, format_rate, heat_ratio};
 use crate::i18n::{Language, status_label_i18n, tr};
 use crate::theme::{ProcessColumnVisibility, ProcessColumnWidths, ThemePalette, TypeScale};
@@ -414,23 +415,7 @@ pub(crate) fn render_icon_slot(
     icon_img: Option<std::sync::Arc<gpui::RenderImage>>,
     p: &ThemePalette,
 ) -> impl IntoElement {
-    div()
-        .flex()
-        .items_center()
-        .justify_center()
-        .size(px(16.0))
-        .flex_shrink_0()
-        .map(|el| match icon_img {
-            Some(render_img) => el.child(img(render_img).size(px(16.0))),
-            None => el.child(
-                div()
-                    .size(px(14.0))
-                    .rounded(px(3.0))
-                    .bg(p.elevated_bg)
-                    .border_1()
-                    .border_color(p.border_subtle),
-            ),
-        })
+    render_process_icon(icon_img, 16.0, 16.0, p)
 }
 
 pub(super) fn render_status_cell(

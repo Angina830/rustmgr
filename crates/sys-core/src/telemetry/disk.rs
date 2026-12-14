@@ -144,15 +144,11 @@ pub(crate) struct DiskDeferredData {
     pdh: Option<DiskPdhQuery>,
 }
 
-/// Initializes static physical disk metadata and primes English `\PhysicalDisk(*)` PDH counters.
-pub(crate) fn init_disk_deferred() -> DiskDeferredData {
-    let static_info = query_static_physical_disk_info();
+/// Opens and primes English `\PhysicalDisk(*)` PDH counters.
+fn init_disk_pdh() -> Option<DiskPdhQuery> {
     let Some(query) = OwnedPdhQuery::open() else {
         debug!("PdhOpenQueryW failed for DiskCollector; continuing with volume-only data");
-        return DiskDeferredData {
-            static_info,
-            pdh: None,
-        };
+        return None;
     };
 
     let raw = query.raw();
@@ -166,18 +162,22 @@ pub(crate) fn init_disk_deferred() -> DiskDeferredData {
     // SAFETY: `raw` is an open PDH query handle.
     let primed = unsafe { PdhCollectQueryData(raw) } == ERROR_SUCCESS;
 
-    DiskDeferredData {
-        static_info,
-        pdh: Some(DiskPdhQuery {
-            query,
-            active_counter,
-            read_counter,
-            write_counter,
-            latency_counter,
-            queue_counter,
-            primed,
-        }),
-    }
+    Some(DiskPdhQuery {
+        query,
+        active_counter,
+        read_counter,
+        write_counter,
+        latency_counter,
+        queue_counter,
+        primed,
+    })
+}
+
+/// Initializes static physical disk metadata and primes English `\PhysicalDisk(*)` PDH counters.
+pub(crate) fn init_disk_deferred() -> DiskDeferredData {
+    let static_info = query_static_physical_disk_info();
+    let pdh = init_disk_pdh();
+    DiskDeferredData { static_info, pdh }
 }
 
 /// Stateful PDH disk performance collector using locale-independent English counter names.
@@ -209,7 +209,7 @@ impl DiskCollector {
     pub fn new_deferred() -> Self {
         Self {
             pdh: None,
-            pdh_scratch: Vec::with_capacity(16 * 1024),
+            pdh_scratch: Vec::new(),
             disk_static_info: FxHashMap::default(),
             cached_volumes: Vec::new(),
             ticks_until_volume_refresh: 0,
@@ -220,6 +220,23 @@ impl DiskCollector {
     pub(crate) fn attach_deferred(&mut self, data: DiskDeferredData) {
         self.disk_static_info = data.static_info;
         self.pdh = data.pdh;
+    }
+
+    /// Lazily initializes static physical disk metadata and PDH counters when demanded.
+    pub fn ensure_pdh(&mut self) {
+        if self.pdh.is_none() {
+            if self.disk_static_info.is_empty() {
+                self.attach_deferred(init_disk_deferred());
+            } else {
+                self.pdh = init_disk_pdh();
+            }
+        }
+    }
+
+    /// Releases PDH query handles and scratch buffers when disk PDH counters are not needed.
+    pub fn release_pdh(&mut self) {
+        self.pdh = None;
+        self.pdh_scratch = Vec::new();
     }
 
     /// Forces the next [`Self::collect`] tick to refresh logical volume capacities immediately.

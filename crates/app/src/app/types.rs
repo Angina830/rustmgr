@@ -236,6 +236,26 @@ impl InspectorState {
         self.memory_map = LoadState::Idle;
     }
 
+    /// Releases the Threads payload when switching away from the Threads tab.
+    pub fn release_threads(&mut self) {
+        self.threads_gen = self.threads_gen.wrapping_add(1);
+        self.threads = LoadState::Idle;
+        self.prev_thread_sample = None;
+    }
+
+    /// Releases the Modules payload when switching away from the Modules tab.
+    pub fn release_modules(&mut self) {
+        self.modules_gen = self.modules_gen.wrapping_add(1);
+        self.modules = LoadState::Idle;
+        self.modules_sig_verifying = false;
+    }
+
+    /// Releases the Network sockets payload when switching away from the Network tab.
+    pub fn release_sockets(&mut self) {
+        self.sockets_gen = self.sockets_gen.wrapping_add(1);
+        self.sockets = LoadState::Idle;
+    }
+
     /// Releases the Handles payload when switching away from the Handles tab.
     pub fn release_handles(&mut self) {
         self.handles_gen = self.handles_gen.wrapping_add(1);
@@ -246,6 +266,17 @@ impl InspectorState {
     pub fn release_memory(&mut self) {
         self.memory_gen = self.memory_gen.wrapping_add(1);
         self.memory_map = LoadState::Idle;
+    }
+
+    /// Releases every cached inspector payload (including Overview PEB/Token) back to `Idle`
+    /// and invalidates all in-flight per-tab requests.
+    pub fn release_all_payloads(&mut self) {
+        self.overview_gen = self.overview_gen.wrapping_add(1);
+        self.peb = LoadState::Idle;
+        self.token = LoadState::Idle;
+        self.env_expanded = false;
+        self.privs_expanded = false;
+        self.release_heavy_payloads();
     }
 
     pub fn next_overview_gen(&mut self) -> u64 {

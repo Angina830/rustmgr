@@ -5,6 +5,7 @@ use std::mem::{size_of, zeroed};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicIsize, Ordering};
 
 use windows_sys::Win32::Foundation::{
     ERROR_CANCELLED, ERROR_NOT_ALL_ASSIGNED, GetLastError, HWND, LPARAM, LUID, S_FALSE, S_OK,
@@ -17,13 +18,15 @@ use windows_sys::Win32::Security::{
 use windows_sys::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
 };
+use windows_sys::Win32::System::Memory::{GetProcessHeap, HeapCompact, SetProcessWorkingSetSizeEx};
+use windows_sys::Win32::System::ProcessStatus::K32EmptyWorkingSet;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows_sys::Win32::UI::Shell::{
     SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     ASFW_ANY, AllowSetForegroundWindow, EnumWindows, GW_OWNER, GWL_EXSTYLE, GetForegroundWindow,
-    GetWindow, GetWindowLongW, GetWindowTextLengthW, GetWindowThreadProcessId, IsIconic,
+    GetWindow, GetWindowLongW, GetWindowTextLengthW, GetWindowThreadProcessId, IsIconic, IsWindow,
     IsWindowVisible, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, SetForegroundWindow, ShowWindow,
     WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
@@ -322,11 +325,11 @@ fn select_best_main_window(candidates: &[WindowCandidate]) -> Option<usize> {
     best.map(|(_, hwnd)| hwnd)
 }
 
-/// Finds the primary visible, unowned, activatable top-level application window belonging
-/// to the current process, or returns `null_mut()` when running headless. Used as
-/// `SHELLEXECUTEINFOW.hwnd` so the Windows UAC consent prompt appears centered and focused
-/// on the active monitor.
-fn find_current_process_main_window() -> HWND {
+static CACHED_MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
+
+/// Scans top-level windows belonging to the current process for the primary visible, unowned,
+/// activatable application window, or returns `null_mut()` when running headless.
+fn scan_current_process_main_window() -> HWND {
     struct EnumCtx {
         target_pid: u32,
         foreground: HWND,
@@ -372,16 +375,71 @@ fn find_current_process_main_window() -> HWND {
     select_best_main_window(&ctx.candidates).map_or(null_mut(), |addr| addr as HWND)
 }
 
+/// Returns the cached primary application `HWND` for the current process, validating it via
+/// `IsWindow` and re-scanning with `EnumWindows` only when unset or destroyed.
+fn find_current_process_main_window() -> HWND {
+    let raw = CACHED_MAIN_HWND.load(Ordering::Relaxed);
+    if raw != 0 {
+        let hwnd = raw as HWND;
+        // SAFETY: `IsWindow` safely validates whether `hwnd` is still an existing Win32 window.
+        if unsafe { IsWindow(hwnd) } != 0 {
+            let mut pid = 0u32;
+            // SAFETY: `hwnd` is a valid existing window handle.
+            unsafe {
+                GetWindowThreadProcessId(hwnd, &mut pid);
+            }
+            if pid == std::process::id() {
+                return hwnd;
+            }
+        }
+        CACHED_MAIN_HWND.store(0, Ordering::Relaxed);
+    }
+
+    let hwnd = scan_current_process_main_window();
+    if !hwnd.is_null() {
+        CACHED_MAIN_HWND.store(hwnd as isize, Ordering::Relaxed);
+    }
+    hwnd
+}
+
 /// Returns `true` when the current process's primary application window is currently minimized
-/// (`IsIconic`).
+/// (`IsIconic`), using the O(1) cached `HWND`.
 #[must_use]
 pub fn is_current_process_main_window_iconic() -> bool {
     let hwnd = find_current_process_main_window();
     if hwnd.is_null() {
         return false;
     }
-    // SAFETY: `hwnd` belongs to our own process and is valid.
+    // SAFETY: `hwnd` belongs to our own process and was validated with `IsWindow`.
     unsafe { IsIconic(hwnd) != 0 }
+}
+
+/// Returns `true` when the current process's primary application window is currently visible
+/// (`IsWindowVisible`), using the O(1) cached `HWND`.
+#[must_use]
+pub fn is_current_process_main_window_visible() -> bool {
+    let hwnd = find_current_process_main_window();
+    if hwnd.is_null() {
+        return false;
+    }
+    // SAFETY: `hwnd` belongs to our own process and was validated with `IsWindow`.
+    unsafe { IsWindowVisible(hwnd) != 0 }
+}
+
+/// Compacts the process default heap and trims the working set of the current process
+/// so freed Rust allocations are returned to the OS immediately on minimize/idle transitions.
+pub fn trim_process_working_set() {
+    // SAFETY: `GetProcessHeap` returns the default process heap (or null on failure);
+    // `HeapCompact` safely coalesces free blocks.
+    unsafe {
+        let heap = GetProcessHeap();
+        if !heap.is_null() {
+            HeapCompact(heap, 0);
+        }
+        let current = GetCurrentProcess();
+        K32EmptyWorkingSet(current);
+        SetProcessWorkingSetSizeEx(current, usize::MAX, usize::MAX, 0);
+    }
 }
 
 /// Hides the current process's primary window from the taskbar (used when minimizing to tray).
@@ -445,6 +503,9 @@ pub fn restore_current_process_main_window() -> bool {
             EnumWindows(Some(enum_any_cb), (&mut ctx as *mut EnumAnyCtx) as LPARAM);
         }
         hwnd = select_best_main_window(&ctx.candidates).map_or(null_mut(), |addr| addr as HWND);
+        if !hwnd.is_null() {
+            CACHED_MAIN_HWND.store(hwnd as isize, Ordering::Relaxed);
+        }
     }
     if hwnd.is_null() {
         return false;
@@ -711,5 +772,12 @@ mod tests {
             parsed.push(unsafe { from_wide_ptr(ptr) });
         }
         assert_eq!(parsed, original);
+    }
+
+    #[test]
+    fn trim_process_working_set_and_window_queries_run_safely() {
+        trim_process_working_set();
+        let _ = is_current_process_main_window_iconic();
+        let _ = is_current_process_main_window_visible();
     }
 }

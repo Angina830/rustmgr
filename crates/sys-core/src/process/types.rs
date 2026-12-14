@@ -131,7 +131,7 @@ pub struct ProcessInfo {
     pub parent_pid: u32,
     pub create_time_100ns: i64,
     pub session_id: u32,
-    pub name: String,
+    pub name: Arc<str>,
     /// Normalized CPU usage across all logical cores (`0.0..=100.0`).
     pub cpu_percent: f32,
     /// Cumulative kernel + user CPU time in 100-nanosecond units.
@@ -159,7 +159,7 @@ pub struct ProcessInfo {
     pub category: ProcessCategory,
     /// Process owner account name (e.g. `"zakur"` or `"SYSTEM"`), resolved asynchronously.
     #[serde(default)]
-    pub username: Option<String>,
+    pub username: Option<Arc<str>>,
     /// Whether the process runs with an elevated (admin/SYSTEM) token, resolved asynchronously.
     #[serde(default)]
     pub is_elevated: Option<bool>,

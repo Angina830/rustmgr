@@ -114,6 +114,43 @@ pub(super) fn ensure_type_index_cache_populated() {
     });
 }
 
+/// Counts open kernel handles owned by `pid`, grouped by resolved kernel object type name,
+/// using only `NtQueryObject(ObjectTypesInformation)` and
+/// `NtQuerySystemInformation(SystemExtendedHandleInformation)`.
+///
+/// Unlike [`enumerate_process_handles`], this never calls `OpenProcess`, `DuplicateHandle`, or
+/// spawns `ObjectNameWorker` threads. Returns `(type_name, count)` pairs sorted descending by
+/// count, tie-breaking ascending by type name.
+pub fn count_process_handles_by_type(pid: u32) -> Result<Vec<(String, usize)>> {
+    ensure_type_index_cache_populated();
+    let pid_usize = pid as usize;
+    let (_total_system_handles, pid_entries) =
+        query_system_handles_filtered(|e| e.unique_process_id == pid_usize)?;
+    if pid_entries.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut by_index: FxHashMap<u16, usize> = FxHashMap::default();
+    for entry in pid_entries {
+        *by_index.entry(entry.object_type_index).or_insert(0) += 1;
+    }
+
+    let cache = type_index_cache().read();
+    let mut by_name: FxHashMap<String, usize> = FxHashMap::default();
+    for (type_idx, count) in by_index {
+        let name = cache
+            .get(&type_idx)
+            .cloned()
+            .unwrap_or_else(|| format!("Type#{type_idx}"));
+        *by_name.entry(name).or_insert(0) += count;
+    }
+    drop(cache);
+
+    let mut counts: Vec<(String, usize)> = by_name.into_iter().collect();
+    counts.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    Ok(counts)
+}
+
 /// Enumerates open handles for `pid` using `NtQuerySystemInformation(SystemExtendedHandleInformation)`
 /// with hang-proof bounded timeouts on `NtQueryObject(ObjectNameInformation)`.
 pub fn enumerate_process_handles(pid: u32) -> Result<HandleScanResult> {

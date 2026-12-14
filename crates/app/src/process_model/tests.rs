@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use rustc_hash::{FxHashMap, FxHashSet};
 use sys_core::process::{
     ProcessCategory, ProcessInfo, ProcessSearcher, ProcessSortColumn, ProcessStatus,
@@ -21,7 +23,7 @@ fn mock_proc(
         parent_pid,
         create_time_100ns: create_time,
         session_id: 1,
-        name: name.to_string(),
+        name: Arc::from(name),
         cpu_percent: cpu,
         cpu_time_100ns: 0,
         memory_private_bytes: 1024 * 1024,

@@ -235,7 +235,12 @@ impl Focusable for RustMgrApp {
 
 impl Render for RustMgrApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // Step 0: Clear stale cross-tab filter text when switching between extra sidebar tabs.
+        // Step 0: Reclaim GPU sprite atlas icons when deferred by an icon-less tab switch or
+        // minimize transition, and clear stale cross-tab filter text between extra sidebar tabs.
+        if self.pending_icon_cache_clear {
+            self.pending_icon_cache_clear = false;
+            self.icon_cache.clear(window);
+        }
         if self.extra_search_clear_pending {
             self.extra_search_clear_pending = false;
             self.extra_search_input
@@ -288,7 +293,8 @@ impl Render for RustMgrApp {
                 self.projected_dirty = true;
             }
         }
-        let perf_visible = self.is_performance_visible(viewport_w);
+        let perf_visible =
+            !self.window_minimized_or_hidden && self.is_performance_visible(viewport_w);
         if perf_visible {
             self.advance_chart_scroll(window_active);
             if self.prefs.eco_charts_1fps {
@@ -303,8 +309,12 @@ impl Render for RustMgrApp {
             }
         }
 
-        // Step 3: Recompute process projection (including active group expand/collapse animations).
-        self.ensure_projected();
+        // Step 3: Recompute process projection only while the Processes view is active and visible.
+        if !self.window_minimized_or_hidden
+            && (self.active_tab == ActiveTab::Processes || self.prefs.less_details)
+        {
+            self.ensure_projected();
+        }
 
         // Step 4: Clear closing inspector snapshot and release heavy per-tab payloads once close
         // animation settles so closed inspector tabs never linger in RAM.

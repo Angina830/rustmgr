@@ -18,6 +18,73 @@ use crate::snapshot::SystemSnapshot;
 /// Default polling interval (1 second).
 pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
+/// Visibility-gated demand flags controlling which heavyweight Windows collectors,
+/// PDH queries, DXGI adapters, and history buffers [`TelemetryPoller`] keeps active.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CollectorDemand {
+    pub minimized: bool,
+    pub cpu_pdh: bool,
+    pub disk_pdh: bool,
+    pub gpu_pdh: bool,
+    pub gpu_dxgi: bool,
+    pub network: bool,
+    pub perf_history: bool,
+    pub app_history: bool,
+}
+
+impl CollectorDemand {
+    /// Minimal demand for the default Processes / Details / Services / Startup tabs.
+    #[must_use]
+    pub const fn processes_default(gpu_col: bool, net_col: bool) -> Self {
+        Self {
+            minimized: false,
+            cpu_pdh: false,
+            disk_pdh: false,
+            gpu_pdh: gpu_col,
+            gpu_dxgi: false,
+            network: net_col,
+            perf_history: false,
+            app_history: false,
+        }
+    }
+
+    /// Full demand for the Performance tab (all PDH queries, DXGI VRAM, network, and rolling history).
+    #[must_use]
+    pub const fn performance() -> Self {
+        Self {
+            minimized: false,
+            cpu_pdh: true,
+            disk_pdh: true,
+            gpu_pdh: true,
+            gpu_dxgi: true,
+            network: true,
+            perf_history: true,
+            app_history: false,
+        }
+    }
+
+    /// Idle/minimized demand releasing PDH, DXGI, process buffers, and app history.
+    #[must_use]
+    pub const fn minimized() -> Self {
+        Self {
+            minimized: true,
+            cpu_pdh: false,
+            disk_pdh: false,
+            gpu_pdh: false,
+            gpu_dxgi: false,
+            network: false,
+            perf_history: false,
+            app_history: false,
+        }
+    }
+}
+
+impl Default for CollectorDemand {
+    fn default() -> Self {
+        Self::processes_default(true, true)
+    }
+}
+
 /// Trait implemented by snapshot collectors (live Windows collector or deterministic test double).
 pub trait SnapshotProducer: Send + 'static {
     /// Collects the next immutable [`SystemSnapshot`] given the previous sequence number.
@@ -26,6 +93,10 @@ pub trait SnapshotProducer: Send + 'static {
     /// Optional hook invoked right before an explicit user-triggered refresh (`refresh_now`)
     /// so collectors can bypass staggered caches (e.g. EcoQoS state or volume capacities).
     fn on_explicit_refresh(&mut self) {}
+
+    /// Optional hook invoked immediately when [`TelemetryPoller::set_demand`] changes active
+    /// collector visibility/tab requirements.
+    fn on_demand_changed(&mut self, _demand: CollectorDemand) {}
 }
 
 /// Optional GUI-agnostic wake/repaint hook invoked whenever a new snapshot is published.
@@ -70,6 +141,7 @@ impl Default for PollerConfig {
 enum ControlMsg {
     RefreshNow,
     IntervalChanged,
+    UpdateDemand(CollectorDemand),
     Shutdown,
 }
 
@@ -167,6 +239,11 @@ impl TelemetryPoller {
         let _ = self.ctrl_tx.send(ControlMsg::IntervalChanged);
     }
 
+    /// Updates visibility-gated collector demand flags, waking the poller thread immediately.
+    pub fn set_demand(&self, demand: CollectorDemand) {
+        let _ = self.ctrl_tx.send(ControlMsg::UpdateDemand(demand));
+    }
+
     /// Returns the active polling interval.
     #[must_use]
     pub fn interval(&self) -> Duration {
@@ -221,6 +298,12 @@ fn run_poller_loop<P: SnapshotProducer>(
             }
             Ok(ControlMsg::IntervalChanged) => {
                 // Loop restarts with updated interval_ms.
+            }
+            Ok(ControlMsg::UpdateDemand(demand)) => {
+                producer.on_demand_changed(demand);
+                if !paused.load(Ordering::SeqCst) {
+                    collect_and_publish(&mut producer, &mut sequence, &latest, &on_snapshot);
+                }
             }
             Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
                 if !paused.load(Ordering::SeqCst) {

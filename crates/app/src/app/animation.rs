@@ -180,7 +180,10 @@ impl RustMgrApp {
             self.collapsed_tree_nodes.retain(|k| live.contains(k));
         }
         // If selected process exited, keep closing snapshot briefly and animate inspector shut.
-        if let Some(sel_key) = self.selected_process {
+        if !self.window_minimized_or_hidden
+            && !self.snapshot.processes.is_empty()
+            && let Some(sel_key) = self.selected_process
+        {
             let still_alive = self.snapshot.processes.iter().any(|p| p.key() == sel_key);
             if !still_alive {
                 self.selected_process = None;
@@ -207,7 +210,10 @@ impl RustMgrApp {
             self.tick_interval_ms = target_ms;
         }
 
-        if self.prefs.highlight_process_lifecycle {
+        if self.prefs.highlight_process_lifecycle
+            && !self.window_minimized_or_hidden
+            && !snap.processes.is_empty()
+        {
             let mut next_keys: FxHashSet<ProcessKey> =
                 FxHashSet::with_capacity_and_hasher(snap.processes.len(), Default::default());
             if self.known_process_keys.is_empty() {

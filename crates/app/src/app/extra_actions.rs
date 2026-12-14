@@ -194,7 +194,7 @@ impl RustMgrApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.active_tab = ActiveTab::Details;
+        self.set_active_tab(ActiveTab::Details, cx);
         self.extra_search_clear_pending = false;
         let pid_str = pid.to_string();
         self.extra_search_input

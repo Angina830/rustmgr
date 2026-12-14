@@ -8,6 +8,7 @@ pub mod memory;
 pub mod network;
 pub mod ring_buffer;
 
+pub use crate::poller::CollectorDemand;
 pub use cpu::{CpuCollector, CpuStaticInfo, CpuTelemetry};
 pub use disk::{DiskCollector, DiskTelemetry, LogicalVolumeInfo, PhysicalDiskTelemetry};
 pub use gpu::{GpuAdapterTelemetry, GpuCollector, GpuTelemetry};

@@ -52,9 +52,10 @@ pub(crate) fn visible_user_rows(
         }
         let user_lbl = proc
             .username
-            .clone()
+            .as_deref()
             .filter(|u| !u.is_empty())
-            .unwrap_or_else(|| unknown_user.to_string());
+            .unwrap_or(unknown_user)
+            .to_string();
         if !q.is_empty()
             && !user_lbl.to_ascii_lowercase().contains(&q)
             && !proc.display_name().to_ascii_lowercase().contains(&q)
@@ -167,7 +168,7 @@ pub fn render_users_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> impl
                         &p,
                     )
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.action_kill(pid, nm.clone(), window, cx);
+                        this.action_kill(pid, nm.to_string(), window, cx);
                     })),
                 )
             }

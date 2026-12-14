@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{Receiver, unbounded};
+use flume::{Receiver, unbounded};
 use serde::{Deserialize, Serialize};
 use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, GetLastError};
 use windows_sys::Win32::System::Threading::{CreateEventW, CreateMutexW, SetEvent};
@@ -244,7 +244,7 @@ mod test_imports {
     pub use crate::win32::handle::{OwnedHandle, OwnedLocalAlloc};
     pub use crate::win32::privilege::allow_any_set_foreground_window;
     pub use crate::win32::strings::{from_wide_ptr, to_wide_null};
-    pub use crossbeam_channel::{Receiver, Sender, unbounded};
+    pub use flume::{Receiver, Sender, unbounded};
     pub use serde::{Deserialize, Serialize};
     pub use std::ffi::c_void;
     pub use std::mem::{size_of, zeroed};
