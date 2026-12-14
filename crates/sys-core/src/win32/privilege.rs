@@ -23,8 +23,9 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     ASFW_ANY, AllowSetForegroundWindow, EnumWindows, GW_OWNER, GWL_EXSTYLE, GetForegroundWindow,
-    GetWindow, GetWindowLongW, GetWindowTextLengthW, GetWindowThreadProcessId, IsWindowVisible,
-    SW_SHOWNORMAL, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    GetWindow, GetWindowLongW, GetWindowTextLengthW, GetWindowThreadProcessId, IsIconic,
+    IsWindowVisible, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, SetForegroundWindow, ShowWindow,
+    WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 use windows_sys::core::BOOL;
 
@@ -369,6 +370,95 @@ fn find_current_process_main_window() -> HWND {
         EnumWindows(Some(enum_cb), (&mut ctx as *mut EnumCtx) as LPARAM);
     }
     select_best_main_window(&ctx.candidates).map_or(null_mut(), |addr| addr as HWND)
+}
+
+/// Returns `true` when the current process's primary application window is currently minimized
+/// (`IsIconic`).
+#[must_use]
+pub fn is_current_process_main_window_iconic() -> bool {
+    let hwnd = find_current_process_main_window();
+    if hwnd.is_null() {
+        return false;
+    }
+    // SAFETY: `hwnd` belongs to our own process and is valid.
+    unsafe { IsIconic(hwnd) != 0 }
+}
+
+/// Hides the current process's primary window from the taskbar (used when minimizing to tray).
+pub fn hide_current_process_main_window() -> bool {
+    let hwnd = find_current_process_main_window();
+    if hwnd.is_null() {
+        return false;
+    }
+    // SAFETY: `hwnd` belongs to our own process and is valid.
+    unsafe {
+        ShowWindow(hwnd, SW_HIDE);
+    }
+    true
+}
+
+/// Shows, un-minimizes, and foregrounds the current process's main application window
+/// (works even when hidden in the system tray).
+pub fn restore_current_process_main_window() -> bool {
+    struct EnumAnyCtx {
+        target_pid: u32,
+        foreground: HWND,
+        candidates: Vec<WindowCandidate>,
+    }
+
+    unsafe extern "system" fn enum_any_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        // SAFETY: `lparam` points to `EnumAnyCtx` alive during `EnumWindows`.
+        let ctx = unsafe { &mut *(lparam as *mut EnumAnyCtx) };
+        let mut pid = 0u32;
+        // SAFETY: Read-only Win32 query on enumerated window handle.
+        unsafe {
+            GetWindowThreadProcessId(hwnd, &mut pid);
+        }
+        if pid == ctx.target_pid {
+            // SAFETY: Read-only Win32 queries on our own process window.
+            let has_owner = !unsafe { GetWindow(hwnd, GW_OWNER) }.is_null();
+            let ex_style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
+            let has_title = unsafe { GetWindowTextLengthW(hwnd) } > 0;
+            // Treat our hidden main app window (non-toolwindow, titled, unowned) as restorable.
+            ctx.candidates.push(WindowCandidate {
+                hwnd: hwnd as usize,
+                visible: true,
+                has_owner,
+                ex_style,
+                has_title,
+                is_foreground: hwnd == ctx.foreground,
+            });
+        }
+        1
+    }
+
+    let mut hwnd = find_current_process_main_window();
+    if hwnd.is_null() {
+        let mut ctx = EnumAnyCtx {
+            target_pid: std::process::id(),
+            // SAFETY: `GetForegroundWindow` has no preconditions.
+            foreground: unsafe { GetForegroundWindow() },
+            candidates: Vec::new(),
+        };
+        // SAFETY: Synchronous callback populates `ctx`.
+        unsafe {
+            EnumWindows(Some(enum_any_cb), (&mut ctx as *mut EnumAnyCtx) as LPARAM);
+        }
+        hwnd = select_best_main_window(&ctx.candidates).map_or(null_mut(), |addr| addr as HWND);
+    }
+    if hwnd.is_null() {
+        return false;
+    }
+
+    // SAFETY: `hwnd` belongs to our own process and is valid.
+    unsafe {
+        ShowWindow(hwnd, SW_SHOW);
+        if IsIconic(hwnd) != 0 {
+            ShowWindow(hwnd, SW_RESTORE);
+        }
+        SetForegroundWindow(hwnd);
+    }
+    true
 }
 
 /// Relaunches the current executable with UAC Administrator elevation (`ShellExecuteExW` with

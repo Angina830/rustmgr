@@ -230,7 +230,8 @@ impl ProcessCollector {
                 ProcessStatus::Running
             };
 
-            let (metadata, username) = self.metadata_cache.get_or_enqueue_with_user(key);
+            let (metadata, username, is_elevated) =
+                self.metadata_cache.get_or_enqueue_with_identity(key);
             let has_visible_window = visible_window_pids.contains(&pid);
             let category = classify_process(
                 pid,
@@ -271,6 +272,7 @@ impl ProcessCollector {
                 has_visible_window,
                 category,
                 username,
+                is_elevated,
                 metadata,
             });
 

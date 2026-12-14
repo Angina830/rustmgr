@@ -587,6 +587,7 @@ mod tests {
             has_visible_window: true,
             category: ProcessCategory::App,
             username: Some("zakur".to_string()),
+            is_elevated: Some(false),
             metadata: None,
         };
 

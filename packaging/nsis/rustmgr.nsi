@@ -77,6 +77,8 @@ BrandingText "${APP_NAME} ${VERSION} (${APP_PUBLISHER})"
 ; ----------------------------------------------------------------------------
 ; MUI2 Interface Settings
 ; ----------------------------------------------------------------------------
+!define MUI_ICON "..\..\crates\app\assets\icons\rustmgr.ico"
+!define MUI_UNICON "..\..\crates\app\assets\icons\rustmgr.ico"
 !define MUI_ABORTWARNING
 !define MUI_COMPONENTSPAGE_SMALLDESC
 

@@ -5,6 +5,7 @@
 mod app;
 mod assets;
 mod components;
+mod export;
 mod format;
 mod i18n;
 mod icons;
@@ -18,8 +19,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    App, Application, Bounds, Focusable, TitlebarOptions, WindowBounds, WindowOptions, prelude::*,
-    px, size,
+    App, Application, Bounds, Focusable, TitlebarOptions, WindowBounds, WindowOptions, point,
+    prelude::*, px, size,
 };
 use gpui_component::{Root, TitleBar};
 use sys_core::failover::{
@@ -35,12 +36,12 @@ use sys_core::single_instance::{IpcCommand, SingleInstanceGuard, SingleInstanceO
 use sys_core::win32::privilege::{enable_debug_privilege, is_elevated};
 
 use crate::app::{
-    AppLaunchContext, EarlyStartupHandles, HeadlessCommand, LaunchOptions, RustMgrApp,
+    ActiveTab, AppLaunchContext, EarlyStartupHandles, HeadlessCommand, LaunchOptions, RustMgrApp,
     bind_app_keys, window_title_for_elevation,
 };
 use crate::assets::{AppAssets, register_embedded_fonts};
 use crate::i18n::{Language, tr};
-use crate::theme::{AppPreferences, ThemePalette};
+use crate::theme::{AppPreferences, ThemePalette, clamp_window_geometry};
 
 /// Maximum time an elevated relaunch waits for the departing non-elevated instance to release
 /// its single-instance lock before falling back to activation forwarding.
@@ -225,7 +226,15 @@ fn main() {
 
     let prefs = AppPreferences::load();
     let initial_palette = ThemePalette::for_theme(prefs.theme);
-    let initial_tab = launch.initial_tab;
+    let initial_tab = if !launch.explicit_tab && prefs.remember_window_geometry {
+        prefs
+            .last_tab_slug
+            .as_deref()
+            .and_then(ActiveTab::from_slug)
+            .unwrap_or(launch.initial_tab)
+    } else {
+        launch.initial_tab
+    };
     let allow_multiple = launch.allow_multiple;
 
     // Kick off non-blocking background telemetry collection + metadata resolution + IFEO/service
@@ -249,12 +258,40 @@ fn main() {
             .detach();
 
             let lang = prefs.language;
-            let bounds = Bounds::centered(None, size(px(1260.0), px(800.0)), cx);
+            let window_bounds = if prefs.remember_window_geometry
+                && let Some(saved) = prefs.window_geometry
+            {
+                let displays: Vec<(f32, f32, f32, f32)> = cx
+                    .displays()
+                    .into_iter()
+                    .map(|d| {
+                        let b = d.bounds();
+                        (
+                            f32::from(b.origin.x),
+                            f32::from(b.origin.y),
+                            f32::from(b.size.width),
+                            f32::from(b.size.height),
+                        )
+                    })
+                    .collect();
+                let clamped = clamp_window_geometry(saved, &displays);
+                let bounds = Bounds::new(
+                    point(px(clamped.x), px(clamped.y)),
+                    size(px(clamped.width), px(clamped.height)),
+                );
+                if clamped.maximized {
+                    WindowBounds::Maximized(bounds)
+                } else {
+                    WindowBounds::Windowed(bounds)
+                }
+            } else {
+                WindowBounds::Windowed(Bounds::centered(None, size(px(1260.0), px(800.0)), cx))
+            };
             let mut titlebar: TitlebarOptions = TitleBar::title_bar_options();
             titlebar.title = Some(window_title_for_elevation(elevated, lang).into());
 
             let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_bounds: Some(window_bounds),
                 // Fits comfortably down to 1080p @ 200% DPI (960x540 logical / ~492px work area).
                 window_min_size: Some(size(px(860.0), px(460.0))),
                 window_background: initial_palette.window_background,
@@ -277,6 +314,13 @@ fn main() {
                         window,
                         cx,
                     )
+                });
+                let app_for_close = app_view.clone();
+                window.on_window_should_close(cx, move |window, cx| {
+                    app_for_close.update(cx, |app, _cx| {
+                        app.save_session_state(window);
+                    });
+                    true
                 });
                 let focus_handle = app_view.read(cx).focus_handle(cx);
                 window.focus(&focus_handle);

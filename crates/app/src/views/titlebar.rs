@@ -5,13 +5,13 @@
 //! Includes quick utility buttons for UAC Administrator elevation (or Admin status badge),
 //! Run New Task, Always on Top, and native Windows Task Manager.
 
-use gpui::{Context, IntoElement, Window, div, prelude::*, px};
+use gpui::{Context, IntoElement, Window, div, img, prelude::*, px};
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::tooltip::Tooltip;
 use gpui_component::{Disableable as _, Icon, IconName, Sizable as _, TitleBar, h_flex};
 
 use crate::app::{ActiveTab, RustMgrApp};
-use crate::assets::AppIcon;
+use crate::assets::{APP_ICON_PNG_PATH, AppIcon};
 use crate::i18n::{Strings, tr};
 use crate::theme::ThemePalette;
 
@@ -49,10 +49,11 @@ pub fn render_titlebar(
         .bg(p.titlebar_bg)
         .border_color(p.border_subtle)
         .child(
-            // Left: sidebar toggle + quiet active view title
+            // Left: app brand icon + sidebar toggle + quiet active view title
             h_flex()
                 .items_center()
                 .gap_2()
+                .child(img(APP_ICON_PNG_PATH).size(px(16.0)).flex_shrink_0())
                 .when(!app.prefs.less_details, |el| {
                     el.child(
                         Button::new("titlebar-toggle-sidebar")

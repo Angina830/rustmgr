@@ -2,7 +2,8 @@
 //! CPU Affinity, Efficiency Mode (EcoQoS), and Open File Location.
 
 use std::ffi::c_void;
-use std::mem::size_of;
+use std::io::Read as _;
+use std::mem::{size_of, zeroed};
 use std::os::windows::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -10,20 +11,30 @@ use std::ptr::{null, null_mut};
 use std::time::Duration;
 
 use rustc_hash::{FxHashMap, FxHashSet};
-use windows_sys::Win32::Foundation::{HWND, LPARAM};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, S_FALSE, S_OK};
+use windows_sys::Win32::Security::Cryptography::{
+    BCRYPT_ALG_HANDLE, BCRYPT_HASH_HANDLE, BCRYPT_SHA256_ALGORITHM, BCryptCloseAlgorithmProvider,
+    BCryptCreateHash, BCryptDestroyHash, BCryptFinishHash, BCryptHashData,
+    BCryptOpenAlgorithmProvider,
+};
+use windows_sys::Win32::System::Com::{
+    COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
+};
 use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, REG_EXPAND_SZ, REG_SZ, RegOpenKeyExW,
     RegQueryValueExW,
 };
 use windows_sys::Win32::System::Threading::{
-    GetPriorityClass, GetProcessAffinityMask, OpenProcess,
+    CreateProcessW, GetPriorityClass, GetProcessAffinityMask, OpenProcess, PROCESS_INFORMATION,
     PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
     PROCESS_POWER_THROTTLING_STATE, PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
     PROCESS_SET_INFORMATION, PROCESS_SUSPEND_RESUME, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
-    ProcessPowerThrottling, SetPriorityClass, SetProcessAffinityMask, SetProcessInformation,
-    TerminateProcess, WaitForSingleObject,
+    ProcessPowerThrottling, STARTUPINFOW, SetPriorityClass, SetProcessAffinityMask,
+    SetProcessInformation, TerminateProcess, WaitForSingleObject,
 };
-use windows_sys::Win32::UI::Shell::ShellExecuteW;
+use windows_sys::Win32::UI::Shell::{
+    SEE_MASK_INVOKEIDLIST, SHELLEXECUTEINFOW, ShellExecuteExW, ShellExecuteW,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GW_OWNER, GWL_EXSTYLE, GetWindow, GetWindowLongW, GetWindowThreadProcessId,
     HWND_NOTOPMOST, HWND_TOPMOST, IsWindowVisible, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE,
@@ -642,6 +653,295 @@ pub fn set_current_process_windows_topmost(topmost: bool) -> Result<()> {
     Ok(())
 }
 
+/// Opens Windows Explorer's native File Properties sheet (`ShellExecuteExW("properties")`)
+/// for `path`.
+pub fn open_file_properties(path: &Path) -> Result<()> {
+    if !path.exists() {
+        return Err(SysError::NotFound {
+            context: path.display().to_string(),
+        });
+    }
+    let verb = to_wide_null("properties");
+    let file = to_wide_null(path.as_os_str());
+    // SAFETY: Initialize COM STA cleanly for shell property-sheet extensions on this thread.
+    let com_hr = unsafe {
+        CoInitializeEx(
+            null(),
+            (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
+        )
+    };
+    let com_ok = com_hr == S_OK || com_hr == S_FALSE;
+
+    // SAFETY: Zero-initialized `SHELLEXECUTEINFOW` with exact `cbSize` and valid UTF-16 pointers.
+    let mut sei: SHELLEXECUTEINFOW = unsafe { zeroed() };
+    sei.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
+    sei.fMask = SEE_MASK_INVOKEIDLIST;
+    sei.lpVerb = verb.as_ptr();
+    sei.lpFile = file.as_ptr();
+    sei.nShow = SW_SHOWNORMAL;
+
+    // SAFETY: `sei` points to valid nul-terminated wide strings alive across the call.
+    let ok = unsafe { ShellExecuteExW(&mut sei) };
+    if com_ok {
+        // SAFETY: Matches successful `CoInitializeEx` on the same thread.
+        unsafe { CoUninitialize() };
+    }
+    if ok == 0 {
+        return Err(SysError::last_win32(format!(
+            "ShellExecuteExW(properties, {})",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn percent_encode_component(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() * 2);
+    for &b in input.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(b));
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+/// Builds a sanitized Google Search URL for investigating an executable/process name.
+#[must_use]
+pub fn google_process_search_url(process_name: &str) -> String {
+    let trimmed = process_name.trim();
+    let query = percent_encode_component(&format!("{trimmed} process windows"));
+    format!("https://www.google.com/search?q={query}")
+}
+
+/// Builds a VirusTotal file lookup URL for a lowercase hexadecimal SHA-256 digest.
+#[must_use]
+pub fn virustotal_file_url(sha256_hex: &str) -> String {
+    let clean: String = sha256_hex
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_hexdigit())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    format!("https://www.virustotal.com/gui/file/{clean}")
+}
+
+/// Opens a strictly validated `https://` URL in the user's default browser.
+pub fn open_url_in_browser(url: &str) -> Result<()> {
+    let trimmed = url.trim();
+    if !trimmed.starts_with("https://") || trimmed.len() <= "https://".len() {
+        return Err(SysError::InvalidInput(
+            "Only https:// URLs may be opened in the browser".to_string(),
+        ));
+    }
+    let verb = to_wide_null("open");
+    let target = to_wide_null(trimmed);
+    // SAFETY: `verb` and `target` are NUL-terminated UTF-16 slices alive across `ShellExecuteW`.
+    let res = unsafe {
+        ShellExecuteW(
+            null_mut(),
+            verb.as_ptr(),
+            target.as_ptr(),
+            null(),
+            null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    let code = res as isize;
+    if code <= 32 {
+        return Err(SysError::Win32 {
+            code: code.max(0) as u32,
+            context: format!("ShellExecuteW({trimmed})"),
+        });
+    }
+    Ok(())
+}
+
+/// Streams `path` in 64 KiB chunks and returns its lowercase SHA-256 hex digest using Win32 CNG.
+pub fn compute_file_sha256(path: &Path) -> Result<String> {
+    struct AlgGuard(BCRYPT_ALG_HANDLE);
+    impl Drop for AlgGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: Valid algorithm handle opened by `BCryptOpenAlgorithmProvider`.
+                unsafe {
+                    BCryptCloseAlgorithmProvider(self.0, 0);
+                }
+            }
+        }
+    }
+    struct HashGuard(BCRYPT_HASH_HANDLE);
+    impl Drop for HashGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: Valid hash handle created by `BCryptCreateHash`.
+                unsafe {
+                    BCryptDestroyHash(self.0);
+                }
+            }
+        }
+    }
+
+    let mut file = std::fs::File::open(path)?;
+    let mut alg: BCRYPT_ALG_HANDLE = null_mut();
+    // SAFETY: Opens stateless CNG SHA-256 algorithm provider.
+    let status =
+        unsafe { BCryptOpenAlgorithmProvider(&mut alg, BCRYPT_SHA256_ALGORITHM, null(), 0) };
+    if !nt_success(status) || alg.is_null() {
+        return Err(SysError::from_ntstatus(
+            status,
+            "BCryptOpenAlgorithmProvider(SHA256)",
+        ));
+    }
+    let alg_guard = AlgGuard(alg);
+
+    let mut hash: BCRYPT_HASH_HANDLE = null_mut();
+    // SAFETY: `alg_guard.0` is an open SHA-256 provider handle.
+    let status = unsafe { BCryptCreateHash(alg_guard.0, &mut hash, null_mut(), 0, null(), 0, 0) };
+    if !nt_success(status) || hash.is_null() {
+        return Err(SysError::from_ntstatus(status, "BCryptCreateHash(SHA256)"));
+    }
+    let hash_guard = HashGuard(hash);
+
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buf)?;
+        if read == 0 {
+            break;
+        }
+        // SAFETY: `hash_guard.0` is valid and `buf[..read]` is initialized.
+        let status = unsafe { BCryptHashData(hash_guard.0, buf.as_ptr(), read as u32, 0) };
+        if !nt_success(status) {
+            return Err(SysError::from_ntstatus(status, "BCryptHashData(SHA256)"));
+        }
+    }
+
+    let mut digest = [0u8; 32];
+    // SAFETY: `digest` is exact 32-byte SHA-256 output buffer.
+    let status =
+        unsafe { BCryptFinishHash(hash_guard.0, digest.as_mut_ptr(), digest.len() as u32, 0) };
+    if !nt_success(status) {
+        return Err(SysError::from_ntstatus(status, "BCryptFinishHash(SHA256)"));
+    }
+
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{b:02x}");
+    }
+    Ok(hex)
+}
+
+/// Restarts a running process by snapshotting its command line and working directory from PEB
+/// before termination, waiting cleanly for exit, and relaunching it.
+///
+/// Returns `Ok(Some(new_pid))` when relaunched via `CreateProcessW`, or `Ok(None)` when
+/// delegated to shell (`explorer.exe` / fallback `ShellExecuteW`).
+pub fn restart_process(pid: u32, fallback_exe: Option<&Path>) -> Result<Option<u32>> {
+    if pid <= 4 || pid == std::process::id() {
+        return Err(SysError::AccessDenied {
+            context: format!("refusing to restart protected PID {pid}"),
+        });
+    }
+
+    let peb = crate::inspector::peb::inspect_peb(pid).ok();
+    let image_path = peb
+        .as_ref()
+        .and_then(|p| p.image_path.as_deref())
+        .map(PathBuf::from)
+        .or_else(|| fallback_exe.map(Path::to_path_buf));
+
+    if let Some(ref img) = image_path
+        && let Some(fname) = img.file_name().and_then(|n| n.to_str())
+        && is_windows_explorer(fname)
+    {
+        restart_explorer(pid)?;
+        return Ok(None);
+    }
+
+    let cmdline = peb
+        .as_ref()
+        .and_then(|p| p.command_line.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| image_path.as_ref().map(|p| format!("\"{}\"", p.display())))
+        .ok_or_else(|| SysError::NotFound {
+            context: format!("unable to resolve launch command for PID {pid}"),
+        })?;
+    let cwd = peb
+        .as_ref()
+        .and_then(|p| p.current_directory.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && Path::new(s).is_dir())
+        .map(str::to_string);
+
+    // Hold a synchronize handle BEFORE terminating so single-instance apps release locks first.
+    // SAFETY: Standard read-only wait handle.
+    let sync_handle = OwnedHandle::new(unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) });
+    kill_process(pid)?;
+    if let Some(ref h) = sync_handle {
+        // SAFETY: `h.raw()` is a valid `PROCESS_SYNCHRONIZE` handle.
+        unsafe {
+            WaitForSingleObject(h.raw(), 2_500);
+        }
+    }
+
+    let mut cmd_wide = to_wide_null(&cmdline);
+    let cwd_wide = cwd.as_deref().map(to_wide_null);
+    let cwd_ptr = cwd_wide.as_ref().map_or(null(), |w| w.as_ptr());
+
+    // SAFETY: Zero-initialized Win32 `STARTUPINFOW` and `PROCESS_INFORMATION`.
+    let mut si: STARTUPINFOW = unsafe { zeroed() };
+    si.cb = size_of::<STARTUPINFOW>() as u32;
+    let mut pi: PROCESS_INFORMATION = unsafe { zeroed() };
+
+    // SAFETY: `cmd_wide` is a mutable NUL-terminated UTF-16 buffer as required by `CreateProcessW`.
+    let ok = unsafe {
+        CreateProcessW(
+            null(),
+            cmd_wide.as_mut_ptr(),
+            null(),
+            null(),
+            0,
+            0,
+            null(),
+            cwd_ptr,
+            &si,
+            &mut pi,
+        )
+    };
+    if ok != 0 {
+        let new_pid = pi.dwProcessId;
+        let _ = OwnedHandle::new(pi.hProcess);
+        let _ = OwnedHandle::new(pi.hThread);
+        return Ok(Some(new_pid));
+    }
+
+    if let Some(ref exe) = image_path {
+        let verb = to_wide_null("open");
+        let file = to_wide_null(exe.as_os_str());
+        // SAFETY: Fallback `ShellExecuteW` when direct `CreateProcessW` fails (e.g. manifest/assoc).
+        let res = unsafe {
+            ShellExecuteW(
+                null_mut(),
+                verb.as_ptr(),
+                file.as_ptr(),
+                null(),
+                cwd_ptr,
+                SW_SHOWNORMAL,
+            )
+        };
+        if (res as isize) > 32 {
+            return Ok(None);
+        }
+    }
+
+    Err(SysError::last_win32(format!("CreateProcessW({cmdline})")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -805,5 +1105,53 @@ mod tests {
         let report = kill_process_tree(pid).expect("kill_process_tree must succeed");
         assert!(report.terminated.contains(&pid));
         child.wait();
+    }
+
+    #[test]
+    fn sha256_matches_nist_vectors_and_url_builders_reject_unsafe_schemes() {
+        let dir = std::env::temp_dir().join(format!("rustmgr-sha-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let empty_file = dir.join("empty.bin");
+        let abc_file = dir.join("abc.txt");
+        std::fs::write(&empty_file, b"").expect("write empty");
+        std::fs::write(&abc_file, b"abc").expect("write abc");
+
+        assert_eq!(
+            compute_file_sha256(&empty_file).expect("sha256 empty"),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            compute_file_sha256(&abc_file).expect("sha256 abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let google = google_process_search_url("svchost.exe & calc");
+        assert!(google.starts_with("https://www.google.com/search?q="));
+        assert!(google.contains("svchost.exe%20%26%20calc"));
+
+        let vt = virustotal_file_url("ABCDEF012345");
+        assert_eq!(vt, "https://www.virustotal.com/gui/file/abcdef012345");
+
+        assert!(open_url_in_browser("http://example.com").is_err());
+        assert!(open_url_in_browser("file:///C:/Windows/win.ini").is_err());
+        assert!(open_url_in_browser("javascript:alert(1)").is_err());
+        assert!(open_url_in_browser("https://").is_err());
+    }
+
+    #[test]
+    fn restart_process_relaunches_harmless_child_and_cleans_up() {
+        let child = ChildTreeGuard::spawn();
+        let pid = child.id();
+        thread::sleep(Duration::from_millis(120));
+
+        let new_pid = restart_process(pid, None)
+            .expect("restart_process must succeed on owned child")
+            .expect("CreateProcessW must return new PID");
+        assert_ne!(new_pid, pid);
+
+        thread::sleep(Duration::from_millis(100));
+        let _ = kill_process_tree(new_pid);
+        drop(child);
     }
 }

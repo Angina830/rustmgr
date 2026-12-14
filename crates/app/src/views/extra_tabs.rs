@@ -9,20 +9,24 @@ use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::ops::Range;
 
-use gpui::{Context, IntoElement, div, img, prelude::*, px, uniform_list};
+use gpui::{Context, Corner, Entity, IntoElement, div, img, prelude::*, px, uniform_list};
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::Input;
-use gpui_component::menu::{ContextMenuExt as _, PopupMenuItem};
+use gpui_component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
 use gpui_component::scroll::Scrollbar;
 use gpui_component::tab::{Tab, TabBar};
-use gpui_component::{Icon, IconName, Sizable as _, h_flex, v_flex};
+use gpui_component::{Icon, IconName, Side, Sizable as _, h_flex, v_flex};
+use rustc_hash::{FxHashMap, FxHashSet};
 use sys_core::process::{ProcessInfo, SortDirection, is_windows_explorer};
 use sys_core::services::{ServiceInfo, ServiceState};
 use sys_core::startup::StartupEntry;
 
-use crate::app::{AppHistorySort, DetailsSort, RustMgrApp, ScrollTarget, ServiceFilter};
+use crate::app::{
+    AppHistorySort, DetailsSort, ExportScope, RustMgrApp, ScrollTarget, ServiceFilter,
+};
 use crate::assets::{AppIcon, TabularStyled as _, tabular_font_features};
 use crate::components::ellipsis::ellipsis_text;
+use crate::export::ExportFormat;
 use crate::format::{
     format_bytes, format_count, format_cpu_time_ms, format_memory_compact, format_percent,
     format_rate,
@@ -338,15 +342,14 @@ pub fn render_app_history_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -
 // 2. Startup Apps
 // ============================================================================
 
-/// Renders the Startup apps tab (`Автозагрузка`) with live Enable / Disable controls.
-pub fn render_startup_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> impl IntoElement {
-    let p = app.palette.clone();
-    let s = tr(app.prefs.language);
-    let q = app.extra_search_query.as_ref().trim().to_ascii_lowercase();
-
-    let entries: Vec<StartupEntry> = app
-        .startup_entries
-        .as_deref()
+/// Filters startup entries by search query for both `Startup apps` view and keyboard nav.
+#[must_use]
+pub(crate) fn filtered_startup_entries(
+    entries: Option<&[StartupEntry]>,
+    query: &str,
+) -> Vec<StartupEntry> {
+    let q = query.trim().to_ascii_lowercase();
+    entries
         .unwrap_or(&[])
         .iter()
         .filter(|e| {
@@ -356,7 +359,17 @@ pub fn render_startup_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> im
                 || e.command.to_ascii_lowercase().contains(&q)
         })
         .cloned()
-        .collect();
+        .collect()
+}
+
+/// Renders the Startup apps tab (`Автозагрузка`) with live Enable / Disable controls.
+pub fn render_startup_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> impl IntoElement {
+    let p = app.palette.clone();
+    let s = tr(app.prefs.language);
+    let entries = filtered_startup_entries(
+        app.startup_entries.as_deref(),
+        app.extra_search_query.as_ref(),
+    );
 
     let total_count = entries.len();
     let selected_entry = app
@@ -598,7 +611,7 @@ pub fn render_startup_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> im
 // 3. Users
 // ============================================================================
 
-enum UserDisplayRow {
+pub(crate) enum UserDisplayRow {
     UserHeader {
         key: String,
         label: String,
@@ -613,15 +626,18 @@ enum UserDisplayRow {
     Process(usize),
 }
 
-/// Renders the Users tab (`Пользователи`) with expandable per-user process breakdowns.
-pub fn render_users_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> impl IntoElement {
-    let p = app.palette.clone();
-    let s = tr(app.prefs.language);
-    let q = app.extra_search_query.as_ref().trim().to_ascii_lowercase();
-    let per_gpu = &app.snapshot.gpu.per_process_gpu_percent;
-
+/// Builds the visible flat row projection for the `Users` tab (used by rendering & keyboard nav).
+#[must_use]
+pub(crate) fn visible_user_rows(
+    processes: &[ProcessInfo],
+    per_gpu: &FxHashMap<u32, f32>,
+    query: &str,
+    expanded_users: &FxHashSet<String>,
+    unknown_user: &str,
+) -> (usize, Vec<UserDisplayRow>) {
+    let q = query.trim().to_ascii_lowercase();
     let mut groups: BTreeMap<(u32, String), Vec<usize>> = BTreeMap::new();
-    for (idx, proc) in app.snapshot.processes.iter().enumerate() {
+    for (idx, proc) in processes.iter().enumerate() {
         if proc.pid == 0 {
             continue;
         }
@@ -629,7 +645,7 @@ pub fn render_users_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> impl
             .username
             .clone()
             .filter(|u| !u.is_empty())
-            .unwrap_or_else(|| s.users_unknown.to_string());
+            .unwrap_or_else(|| unknown_user.to_string());
         if !q.is_empty()
             && !user_lbl.to_ascii_lowercase().contains(&q)
             && !proc.display_name().to_ascii_lowercase().contains(&q)
@@ -647,13 +663,13 @@ pub fn render_users_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> impl
     let mut rows: Vec<UserDisplayRow> = Vec::new();
     for ((session_id, label), mut indices) in groups {
         let key = format!("{session_id}:{label}");
-        let expanded = app.expanded_users.contains(&key) || !q.is_empty();
+        let expanded = expanded_users.contains(&key) || !q.is_empty();
         let mut total_cpu = 0.0_f32;
         let mut total_mem = 0_u64;
         let mut total_disk = 0_u64;
         let mut total_gpu = 0.0_f32;
         for &i in &indices {
-            let pr = &app.snapshot.processes[i];
+            let pr = &processes[i];
             total_cpu += pr.cpu_percent;
             total_mem = total_mem.saturating_add(pr.memory_private_bytes);
             total_disk = total_disk.saturating_add(
@@ -675,13 +691,13 @@ pub fn render_users_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> impl
         });
         if expanded {
             indices.sort_by(|&a, &b| {
-                app.snapshot.processes[b]
+                processes[b]
                     .cpu_percent
-                    .total_cmp(&app.snapshot.processes[a].cpu_percent)
+                    .total_cmp(&processes[a].cpu_percent)
                     .then_with(|| {
-                        app.snapshot.processes[b]
+                        processes[b]
                             .memory_private_bytes
-                            .cmp(&app.snapshot.processes[a].memory_private_bytes)
+                            .cmp(&processes[a].memory_private_bytes)
                     })
             });
             for i in indices {
@@ -689,6 +705,21 @@ pub fn render_users_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> impl
             }
         }
     }
+    (user_count, rows)
+}
+
+/// Renders the Users tab (`Пользователи`) with expandable per-user process breakdowns.
+pub fn render_users_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> impl IntoElement {
+    let p = app.palette.clone();
+    let s = tr(app.prefs.language);
+    let per_gpu = &app.snapshot.gpu.per_process_gpu_percent;
+    let (user_count, rows) = visible_user_rows(
+        &app.snapshot.processes,
+        per_gpu,
+        app.extra_search_query.as_ref(),
+        &app.expanded_users,
+        s.users_unknown,
+    );
 
     let row_count = rows.len();
     let selected = app.selected_process_info().cloned();
@@ -1000,16 +1031,16 @@ pub fn render_users_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> impl
 // 4. Details (Complete flat table including System Idle Process & System)
 // ============================================================================
 
-/// Renders the Details tab (`Подробности`) with full flat process listing including PID 0 & PID 4.
-pub fn render_details_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> impl IntoElement {
-    let p = app.palette.clone();
-    let s = tr(app.prefs.language);
-    let q = app.extra_search_query.as_ref().trim().to_ascii_lowercase();
-    let (sort_col, sort_dir) = app.details_sort;
-
-    let mut indices: Vec<usize> = app
-        .snapshot
-        .processes
+/// Returns sorted, search-filtered process indices matching the `Details` table order.
+#[must_use]
+pub(crate) fn sorted_filtered_details_indices(
+    processes: &[ProcessInfo],
+    query: &str,
+    sort: (DetailsSort, SortDirection),
+) -> Vec<usize> {
+    let q = query.trim().to_ascii_lowercase();
+    let (sort_col, sort_dir) = sort;
+    let mut indices: Vec<usize> = processes
         .iter()
         .enumerate()
         .filter(|(_, pr)| {
@@ -1032,8 +1063,8 @@ pub fn render_details_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> im
         .collect();
 
     indices.sort_by(|&ai, &bi| {
-        let a = &app.snapshot.processes[ai];
-        let b = &app.snapshot.processes[bi];
+        let a = &processes[ai];
+        let b = &processes[bi];
         let ord = match sort_col {
             DetailsSort::Name => a
                 .name
@@ -1059,12 +1090,31 @@ pub fn render_details_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> im
         };
         directed.then_with(|| a.pid.cmp(&b.pid))
     });
+    indices
+}
+
+/// Renders the Details tab (`Подробности`) with full flat process listing including PID 0 & PID 4.
+pub fn render_details_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> impl IntoElement {
+    let p = app.palette.clone();
+    let s = tr(app.prefs.language);
+    let (sort_col, sort_dir) = app.details_sort;
+    let indices = sorted_filtered_details_indices(
+        &app.snapshot.processes,
+        app.extra_search_query.as_ref(),
+        app.details_sort,
+    );
 
     let total_count = indices.len();
     let selected = app.selected_process_info().cloned();
     let actions = h_flex()
         .items_center()
         .gap_1p5()
+        .child(export_table_button(
+            "details-export-btn",
+            ExportScope::Details,
+            app.prefs.language,
+            cx.entity(),
+        ))
         .child(
             Button::new("details-run-task")
                 .ghost()
@@ -1410,16 +1460,15 @@ pub fn render_details_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> im
 // ============================================================================
 
 /// Renders the Services tab (`Службы`) with filter pills and Start / Stop / Restart controls.
-pub fn render_services_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> impl IntoElement {
-    let p = app.palette.clone();
-    let lang = app.prefs.language;
-    let s = tr(lang);
-    let q = app.extra_search_query.as_ref().trim().to_ascii_lowercase();
-    let filter = app.services_filter;
-
-    let mut services: Vec<ServiceInfo> = app
-        .services_list
-        .as_deref()
+/// Returns filtered, sorted service entries matching the `Services` view & keyboard nav.
+#[must_use]
+pub(crate) fn sorted_filtered_services(
+    services: Option<&[ServiceInfo]>,
+    filter: ServiceFilter,
+    query: &str,
+) -> Vec<ServiceInfo> {
+    let q = query.trim().to_ascii_lowercase();
+    let mut list: Vec<ServiceInfo> = services
         .unwrap_or(&[])
         .iter()
         .filter(|sv| {
@@ -1441,7 +1490,7 @@ pub fn render_services_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> i
         .cloned()
         .collect();
 
-    services.sort_by(|a, b| {
+    list.sort_by(|a, b| {
         let state_ord = match (
             a.state == ServiceState::Running,
             b.state == ServiceState::Running,
@@ -1456,6 +1505,19 @@ pub fn render_services_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> i
                 .cmp(&b.name.to_ascii_lowercase())
         })
     });
+    list
+}
+
+pub fn render_services_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> impl IntoElement {
+    let p = app.palette.clone();
+    let lang = app.prefs.language;
+    let s = tr(lang);
+    let filter = app.services_filter;
+    let services = sorted_filtered_services(
+        app.services_list.as_deref(),
+        filter,
+        app.extra_search_query.as_ref(),
+    );
 
     let total_count = services.len();
     let selected_svc = app
@@ -1546,6 +1608,12 @@ pub fn render_services_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> i
                 )
             })
         })
+        .child(export_table_button(
+            "services-export-btn",
+            ExportScope::Services,
+            lang,
+            cx.entity(),
+        ))
         .child(
             Button::new("services-refresh-btn")
                 .ghost()
@@ -1799,6 +1867,39 @@ pub fn render_services_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> i
 // ============================================================================
 // Shared helpers for extra tabs
 // ============================================================================
+
+fn export_table_button(
+    id: &'static str,
+    scope: ExportScope,
+    lang: crate::i18n::Language,
+    entity: Entity<RustMgrApp>,
+) -> impl IntoElement {
+    let s = tr(lang);
+    Button::new(id)
+        .ghost()
+        .small()
+        .icon(Icon::new(AppIcon::Download))
+        .label(s.export_label)
+        .dropdown_menu_with_anchor(Corner::TopRight, move |menu, _, _| {
+            let e_csv = entity.clone();
+            let e_json = entity.clone();
+            menu.check_side(Side::Right)
+                .item(
+                    PopupMenuItem::new(s.export_csv).on_click(move |_, window, cx| {
+                        e_csv.update(cx, |this, cx| {
+                            this.action_export_table(scope, ExportFormat::Csv, window, cx);
+                        });
+                    }),
+                )
+                .item(
+                    PopupMenuItem::new(s.export_json).on_click(move |_, window, cx| {
+                        e_json.update(cx, |this, cx| {
+                            this.action_export_table(scope, ExportFormat::Json, window, cx);
+                        });
+                    }),
+                )
+        })
+}
 
 fn render_tab_header(
     title: &'static str,

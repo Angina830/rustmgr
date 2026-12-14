@@ -33,20 +33,21 @@ use sys_core::process::{
 };
 
 use crate::app::{
-    AffinityEditorState, ResizableColumn, RunTaskDialogState, RustMgrApp, ScrollTarget,
-    can_dump_process,
+    AffinityEditorState, ExportScope, ResizableColumn, RunTaskDialogState, RustMgrApp,
+    ScrollTarget, ToggleableColumn, can_dump_process,
 };
 use crate::assets::{AppIcon, TabularStyled as _, tabular_font_features};
 use crate::components::ellipsis::{ellipsis_text, ellipsis_text_with_suffix};
+use crate::export::ExportFormat;
 use crate::format::{
     ALL_PRIORITIES, format_memory_compact, format_percent, format_percent_int, format_rate,
     heat_ratio,
 };
 use crate::i18n::{Language, category_label_i18n, priority_label_i18n, status_label_i18n, tr};
 use crate::process_model::{
-    ProcessDisplayRow, ProcessViewMode, UiSortColumn, project_less_details_apps,
+    ProcessDisplayRow, ProcessQuickFilter, ProcessViewMode, UiSortColumn, project_less_details_apps,
 };
-use crate::theme::{ProcessColumnWidths, ThemePalette};
+use crate::theme::{ProcessColumnVisibility, ProcessColumnWidths, ThemePalette};
 use crate::views::inspector::{inspector_target_width, render_process_inspector};
 
 const SCROLLBAR_GUTTER: f32 = 14.0;
@@ -113,7 +114,8 @@ pub fn render_processes_view(
         .or_else(|| app.closing_inspector_snapshot.clone());
     let show_inspector_slot = insp_frac > 0.01 && inspector_proc.is_some();
     let cw = app.prefs.column_widths;
-    let total_table_width = cw.name + cw.fixed_columns_sum() + SCROLLBAR_GUTTER;
+    let vis = app.prefs.visible_columns;
+    let total_table_width = cw.name + cw.visible_fixed_sum(vis) + SCROLLBAR_GUTTER;
     let avail_width =
         (f32::from(window.viewport_size().width) - app.animated_sidebar_width()).max(320.0);
 
@@ -471,6 +473,8 @@ fn render_toolbar(
     let lang = app.prefs.language;
     let s = tr(lang);
     let is_searching = !app.search_query.trim().is_empty();
+    let quick_filter = app.quick_filter;
+    let is_filtered = is_searching || quick_filter.is_active();
     let mode_idx = match app.view_mode {
         ProcessViewMode::Grouped => 0,
         ProcessViewMode::Flat => 1,
@@ -483,6 +487,8 @@ fn render_toolbar(
     let entity_mode = cx.entity();
     let entity_action = cx.entity();
     let entity_menu = cx.entity();
+    let entity_filter = cx.entity();
+    let vis = app.prefs.visible_columns;
     let selected_owned = selected.cloned();
     let selected_prio = selected.and_then(|sel| {
         app.selected_priority
@@ -490,7 +496,7 @@ fn render_toolbar(
             .map(|(_, pr)| pr)
     });
 
-    let count_text = if is_searching {
+    let count_text = if is_filtered {
         format!(
             "{} / {}",
             app.projected.matched_process_count, app.projected.total_process_count
@@ -535,31 +541,71 @@ fn render_toolbar(
             this.toggle_toolbar_group_by_type(cx);
         }));
 
-    let search_el = div()
-        .flex_1()
-        .min_w(px(150.0))
-        .max_w(if layout_mode == ToolbarLayoutMode::SingleRow {
-            px(240.0)
+    let filter_btn = Button::new("toolbar-quick-filter")
+        .small()
+        .map(|btn| {
+            if quick_filter.is_active() {
+                btn.primary()
+            } else {
+                btn.outline()
+            }
+        })
+        .icon(Icon::new(AppIcon::Filter))
+        .tooltip(if quick_filter.is_active() {
+            quick_filter.label_i18n(lang)
         } else {
-            px(360.0)
+            s.filter_tooltip
+        })
+        .dropdown_menu_with_anchor(Corner::TopRight, move |menu, _, _| {
+            let mut m = menu
+                .check_side(Side::Right)
+                .label(s.filter_tooltip)
+                .separator();
+            for filter in ProcessQuickFilter::ALL {
+                let ent = entity_filter.clone();
+                m = m.item(
+                    PopupMenuItem::new(filter.label_i18n(lang))
+                        .checked(filter == quick_filter)
+                        .on_click(move |_, _, cx| {
+                            ent.update(cx, |this, cx| {
+                                this.set_quick_filter(filter, cx);
+                            });
+                        }),
+                );
+            }
+            m
+        });
+
+    let search_el = h_flex()
+        .flex_1()
+        .items_center()
+        .gap_1()
+        .min_w(px(176.0))
+        .max_w(if layout_mode == ToolbarLayoutMode::SingleRow {
+            px(274.0)
+        } else {
+            px(394.0)
         })
         .child(
-            Input::new(&app.search_input)
-                .small()
-                .cleanable(true)
-                .prefix(
-                    Icon::new(IconName::Search)
-                        .xsmall()
-                        .text_color(p.text_muted),
-                ),
-        );
+            div().flex_1().min_w_0().child(
+                Input::new(&app.search_input)
+                    .small()
+                    .cleanable(true)
+                    .prefix(
+                        Icon::new(IconName::Search)
+                            .xsmall()
+                            .text_color(p.text_muted),
+                    ),
+            ),
+        )
+        .child(filter_btn);
 
     let count_el = div()
         .flex_shrink_0()
         .whitespace_nowrap()
         .font_features(tabular_font_features())
         .text_size(px(12.0))
-        .text_color(if is_searching { p.accent } else { p.text_muted })
+        .text_color(if is_filtered { p.accent } else { p.text_muted })
         .child(count_text);
 
     let actions_el = h_flex()
@@ -631,11 +677,10 @@ fn render_toolbar(
                 .ghost()
                 .small()
                 .icon(Icon::new(IconName::Ellipsis))
-                .disabled(selected_owned.is_none())
                 .tooltip(s.more_actions_tip)
-                .dropdown_menu_with_anchor(Corner::TopRight, move |menu, window, cx| {
+                .dropdown_menu_with_anchor(Corner::TopRight, move |mut menu, window, cx| {
                     if let Some(ref proc) = selected_owned {
-                        populate_process_menu(
+                        menu = populate_process_menu(
                             menu,
                             proc,
                             selected_prio,
@@ -644,9 +689,11 @@ fn render_toolbar(
                             window,
                             cx,
                         )
+                        .separator();
                     } else {
-                        menu.label(s.no_process_selected)
+                        menu = menu.label(s.no_process_selected).separator();
                     }
+                    populate_table_tools_menu(menu, vis, lang, entity_menu.clone(), window, cx)
                 }),
         )
         .child(
@@ -739,9 +786,12 @@ fn render_table_header(
 ) -> impl IntoElement {
     let snap = &app.snapshot;
     let s = tr(app.prefs.language);
+    let lang = app.prefs.language;
+    let vis = app.prefs.visible_columns;
     let sort_col = app.sort_column;
     let sort_dir = app.sort_direction;
     let resizing_col = app.resizing_column.map(|(c, _, _)| c);
+    let entity_hdr = cx.entity();
     let tnum = tabular_font_features();
 
     let sort_icon = |col: UiSortColumn| -> Option<IconName> {
@@ -910,71 +960,95 @@ fn render_table_header(
                 )
                 .child(resize_handle("res-name", ResizableColumn::Name, cw.name)),
         )
-        .child(header_cell(
-            "hdr-pid",
-            "res-pid",
-            ResizableColumn::Pid,
-            cw.pid,
-            s.col_pid,
-            None,
-            UiSortColumn::Core(ProcessSortColumn::Pid),
-        ))
-        .child(header_cell(
-            "hdr-status",
-            "res-status",
-            ResizableColumn::Status,
-            cw.status,
-            s.col_status,
-            None,
-            UiSortColumn::Core(ProcessSortColumn::Status),
-        ))
-        .child(header_cell(
-            "hdr-cpu",
-            "res-cpu",
-            ResizableColumn::Cpu,
-            cw.cpu,
-            s.col_cpu,
-            Some(format_percent_int(snap.cpu.total_percent)),
-            UiSortColumn::Core(ProcessSortColumn::Cpu),
-        ))
-        .child(header_cell(
-            "hdr-mem",
-            "res-mem",
-            ResizableColumn::Memory,
-            cw.memory,
-            s.col_memory,
-            Some(format_percent_int(snap.memory.usage_percent)),
-            UiSortColumn::Core(ProcessSortColumn::MemoryPrivate),
-        ))
-        .child(header_cell(
-            "hdr-disk",
-            "res-disk",
-            ResizableColumn::Disk,
-            cw.disk,
-            s.col_disk,
-            Some(format_percent_int(snap.disk.total_active_percent)),
-            UiSortColumn::Core(ProcessSortColumn::DiskTotal),
-        ))
-        .child(header_cell(
-            "hdr-gpu",
-            "res-gpu",
-            ResizableColumn::Gpu,
-            cw.gpu,
-            s.col_gpu,
-            Some(format_percent_int(snap.gpu.overall_percent)),
-            UiSortColumn::Gpu,
-        ))
-        .child(header_cell(
-            "hdr-threads",
-            "res-threads",
-            ResizableColumn::Threads,
-            cw.threads,
-            s.col_threads,
-            None,
-            UiSortColumn::Core(ProcessSortColumn::Threads),
-        ))
+        .when(vis.pid, |el| {
+            el.child(header_cell(
+                "hdr-pid",
+                "res-pid",
+                ResizableColumn::Pid,
+                cw.pid,
+                s.col_pid,
+                None,
+                UiSortColumn::Core(ProcessSortColumn::Pid),
+            ))
+        })
+        .when(vis.status, |el| {
+            el.child(header_cell(
+                "hdr-status",
+                "res-status",
+                ResizableColumn::Status,
+                cw.status,
+                s.col_status,
+                None,
+                UiSortColumn::Core(ProcessSortColumn::Status),
+            ))
+        })
+        .when(vis.cpu, |el| {
+            el.child(header_cell(
+                "hdr-cpu",
+                "res-cpu",
+                ResizableColumn::Cpu,
+                cw.cpu,
+                s.col_cpu,
+                Some(format_percent_int(snap.cpu.total_percent)),
+                UiSortColumn::Core(ProcessSortColumn::Cpu),
+            ))
+        })
+        .when(vis.memory, |el| {
+            el.child(header_cell(
+                "hdr-mem",
+                "res-mem",
+                ResizableColumn::Memory,
+                cw.memory,
+                s.col_memory,
+                Some(format_percent_int(snap.memory.usage_percent)),
+                UiSortColumn::Core(ProcessSortColumn::MemoryPrivate),
+            ))
+        })
+        .when(vis.disk, |el| {
+            el.child(header_cell(
+                "hdr-disk",
+                "res-disk",
+                ResizableColumn::Disk,
+                cw.disk,
+                s.col_disk,
+                Some(format_percent_int(snap.disk.total_active_percent)),
+                UiSortColumn::Core(ProcessSortColumn::DiskTotal),
+            ))
+        })
+        .when(vis.gpu, |el| {
+            el.child(header_cell(
+                "hdr-gpu",
+                "res-gpu",
+                ResizableColumn::Gpu,
+                cw.gpu,
+                s.col_gpu,
+                Some(format_percent_int(snap.gpu.overall_percent)),
+                UiSortColumn::Gpu,
+            ))
+        })
+        .when(vis.threads, |el| {
+            el.child(header_cell(
+                "hdr-threads",
+                "res-threads",
+                ResizableColumn::Threads,
+                cw.threads,
+                s.col_threads,
+                None,
+                UiSortColumn::Core(ProcessSortColumn::Threads),
+            ))
+        })
         // Clean flexible spacer fills any remaining width on ultrawide screens
         .child(div().flex_1().min_w_0().h_full())
+        .context_menu(move |menu, window, cx| {
+            populate_columns_menu(
+                menu.check_side(Side::Right),
+                vis,
+                lang,
+                entity_hdr.clone(),
+                window,
+                cx,
+            )
+        })
 }
 
 fn render_visible_rows(
@@ -987,6 +1061,7 @@ fn render_visible_rows(
 ) -> Vec<gpui::AnyElement> {
     let p = app.palette.clone();
     let lang = app.prefs.language;
+    let vis = app.prefs.visible_columns;
     let selected_key = app.selected_process;
     let selected_group = app.selected_group_key.clone();
     let selected_prio = app.selected_priority;
@@ -1039,6 +1114,7 @@ fn render_visible_rows(
                     total_threads,
                     total_mem_bytes,
                     cw,
+                    vis,
                     selected_prio,
                     lang,
                     entity.clone(),
@@ -1071,6 +1147,7 @@ fn render_visible_rows(
                 let cur_prio = selected_prio
                     .filter(|(pid, _)| *pid == proc.pid)
                     .map(|(_, pr)| pr);
+                let spawn_flash = app.spawn_flash_fraction(proc.key());
                 render_process_row(
                     row_idx,
                     proc,
@@ -1081,14 +1158,31 @@ fn render_visible_rows(
                     expanded,
                     search_field,
                     anim_progress,
+                    spawn_flash,
                     is_selected,
                     total_mem_bytes,
                     cw,
+                    vis,
                     cur_prio,
                     lang,
                     entity.clone(),
                     &p,
                     cx,
+                )
+                .into_any_element()
+            }
+            ProcessDisplayRow::Exiting { proc, fade } => {
+                let icon_img = app.resolve_process_icon(&proc, window);
+                render_exiting_row(
+                    row_idx,
+                    *proc,
+                    icon_img,
+                    fade,
+                    total_mem_bytes,
+                    cw,
+                    vis,
+                    lang,
+                    &p,
                 )
                 .into_any_element()
             }
@@ -1151,6 +1245,7 @@ fn render_group_row(
     total_threads: u32,
     system_mem_bytes: u64,
     cw: ProcessColumnWidths,
+    vis: ProcessColumnVisibility,
     selected_prio: Option<(u32, ProcessPriority)>,
     lang: Language,
     entity: Entity<RustMgrApp>,
@@ -1277,71 +1372,85 @@ fn render_group_row(
                         .child(format!("({member_count})")),
                 ),
         )
-        .child(metric_cell(
-            cw.pid,
-            rep_pid.map_or_else(|| "—".to_string(), |id| id.to_string()),
-            None,
-            p.text_muted,
-            true,
-        ))
-        .child(metric_cell(
-            cw.status,
-            String::new(),
-            None,
-            p.text_muted,
-            false,
-        ))
-        .child(metric_cell(
-            cw.cpu,
-            format_percent(total_cpu),
-            cpu_heat,
-            if total_cpu < 0.05 {
-                p.text_muted
-            } else {
-                p.text_primary
-            },
-            false,
-        ))
-        .child(metric_cell(
-            cw.memory,
-            format_memory_compact(total_mem),
-            mem_heat,
-            p.text_primary,
-            false,
-        ))
-        .child(metric_cell(
-            cw.disk,
-            if total_disk == 0 {
-                "0 B/s".to_string()
-            } else {
-                format_rate(total_disk)
-            },
-            disk_heat,
-            if total_disk == 0 {
-                p.text_muted
-            } else {
-                p.text_primary
-            },
-            false,
-        ))
-        .child(metric_cell(
-            cw.gpu,
-            format_percent(total_gpu),
-            gpu_heat,
-            if total_gpu < 0.05 {
-                p.text_muted
-            } else {
-                p.text_primary
-            },
-            false,
-        ))
-        .child(metric_cell(
-            cw.threads,
-            total_threads.to_string(),
-            None,
-            p.text_secondary,
-            false,
-        ))
+        .when(vis.pid, |el| {
+            el.child(metric_cell(
+                cw.pid,
+                rep_pid.map_or_else(|| "—".to_string(), |id| id.to_string()),
+                None,
+                p.text_muted,
+                true,
+            ))
+        })
+        .when(vis.status, |el| {
+            el.child(metric_cell(
+                cw.status,
+                String::new(),
+                None,
+                p.text_muted,
+                false,
+            ))
+        })
+        .when(vis.cpu, |el| {
+            el.child(metric_cell(
+                cw.cpu,
+                format_percent(total_cpu),
+                cpu_heat,
+                if total_cpu < 0.05 {
+                    p.text_muted
+                } else {
+                    p.text_primary
+                },
+                false,
+            ))
+        })
+        .when(vis.memory, |el| {
+            el.child(metric_cell(
+                cw.memory,
+                format_memory_compact(total_mem),
+                mem_heat,
+                p.text_primary,
+                false,
+            ))
+        })
+        .when(vis.disk, |el| {
+            el.child(metric_cell(
+                cw.disk,
+                if total_disk == 0 {
+                    "0 B/s".to_string()
+                } else {
+                    format_rate(total_disk)
+                },
+                disk_heat,
+                if total_disk == 0 {
+                    p.text_muted
+                } else {
+                    p.text_primary
+                },
+                false,
+            ))
+        })
+        .when(vis.gpu, |el| {
+            el.child(metric_cell(
+                cw.gpu,
+                format_percent(total_gpu),
+                gpu_heat,
+                if total_gpu < 0.05 {
+                    p.text_muted
+                } else {
+                    p.text_primary
+                },
+                false,
+            ))
+        })
+        .when(vis.threads, |el| {
+            el.child(metric_cell(
+                cw.threads,
+                total_threads.to_string(),
+                None,
+                p.text_secondary,
+                false,
+            ))
+        })
         .child(div().flex_1().min_w_0().h_full());
 
     row.context_menu(move |menu, window, cx| {
@@ -1367,9 +1476,11 @@ fn render_process_row(
     expanded: bool,
     search_field: Option<SearchMatchField>,
     anim_progress: f32,
+    spawn_flash: f32,
     is_selected: bool,
     system_mem_bytes: u64,
     cw: ProcessColumnWidths,
+    vis: ProcessColumnVisibility,
     cur_prio: Option<ProcessPriority>,
     lang: Language,
     entity: Entity<RustMgrApp>,
@@ -1384,6 +1495,8 @@ fn render_process_row(
 
     let base_bg = if is_selected {
         p.row_selected_bg
+    } else if spawn_flash > 0.01 {
+        p.eco.alpha(0.22 * spawn_flash)
     } else if row_idx.is_multiple_of(2) {
         gpui::transparent_black()
     } else {
@@ -1438,9 +1551,15 @@ fn render_process_row(
                 st.bg(p.row_hover_bg)
             }
         })
-        .on_click(cx.listener(move |this, _, _, cx| {
-            this.select_process_row(Some(key), Some(proc_pid), None, Some(row_idx), cx);
-        }))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                this.select_process_row(Some(key), Some(proc_pid), None, Some(row_idx), cx);
+                if ev.click_count >= 2 {
+                    this.inspect_selected_process(cx);
+                }
+            }),
+        )
         .child(
             h_flex()
                 .items_center()
@@ -1522,65 +1641,79 @@ fn render_process_row(
                     })
                 }),
         )
-        .child(metric_cell(
-            cw.pid,
-            proc.pid.to_string(),
-            None,
-            p.text_secondary,
-            true,
-        ))
-        .child(render_status_cell(cw.status, proc.status, lang, p))
-        .child(metric_cell(
-            cw.cpu,
-            format_percent(proc.cpu_percent),
-            cpu_heat,
-            if proc.cpu_percent < 0.05 {
-                p.text_muted
-            } else {
-                p.text_primary
-            },
-            false,
-        ))
-        .child(metric_cell(
-            cw.memory,
-            format_memory_compact(proc.memory_private_bytes),
-            mem_heat,
-            p.text_primary,
-            false,
-        ))
-        .child(metric_cell(
-            cw.disk,
-            if disk_bps == 0 {
-                "0 B/s".to_string()
-            } else {
-                format_rate(disk_bps)
-            },
-            disk_heat,
-            if disk_bps == 0 {
-                p.text_muted
-            } else {
-                p.text_primary
-            },
-            false,
-        ))
-        .child(metric_cell(
-            cw.gpu,
-            format_percent(gpu_pct),
-            gpu_heat,
-            if gpu_pct < 0.05 {
-                p.text_muted
-            } else {
-                p.text_primary
-            },
-            false,
-        ))
-        .child(metric_cell(
-            cw.threads,
-            proc.thread_count.to_string(),
-            None,
-            p.text_secondary,
-            false,
-        ))
+        .when(vis.pid, |el| {
+            el.child(metric_cell(
+                cw.pid,
+                proc.pid.to_string(),
+                None,
+                p.text_secondary,
+                true,
+            ))
+        })
+        .when(vis.status, |el| {
+            el.child(render_status_cell(cw.status, proc.status, lang, p))
+        })
+        .when(vis.cpu, |el| {
+            el.child(metric_cell(
+                cw.cpu,
+                format_percent(proc.cpu_percent),
+                cpu_heat,
+                if proc.cpu_percent < 0.05 {
+                    p.text_muted
+                } else {
+                    p.text_primary
+                },
+                false,
+            ))
+        })
+        .when(vis.memory, |el| {
+            el.child(metric_cell(
+                cw.memory,
+                format_memory_compact(proc.memory_private_bytes),
+                mem_heat,
+                p.text_primary,
+                false,
+            ))
+        })
+        .when(vis.disk, |el| {
+            el.child(metric_cell(
+                cw.disk,
+                if disk_bps == 0 {
+                    "0 B/s".to_string()
+                } else {
+                    format_rate(disk_bps)
+                },
+                disk_heat,
+                if disk_bps == 0 {
+                    p.text_muted
+                } else {
+                    p.text_primary
+                },
+                false,
+            ))
+        })
+        .when(vis.gpu, |el| {
+            el.child(metric_cell(
+                cw.gpu,
+                format_percent(gpu_pct),
+                gpu_heat,
+                if gpu_pct < 0.05 {
+                    p.text_muted
+                } else {
+                    p.text_primary
+                },
+                false,
+            ))
+        })
+        .when(vis.threads, |el| {
+            el.child(metric_cell(
+                cw.threads,
+                proc.thread_count.to_string(),
+                None,
+                p.text_secondary,
+                false,
+            ))
+        })
         .child(div().flex_1().min_w_0().h_full())
         .context_menu(move |menu, window, cx| {
             populate_process_menu(
@@ -1593,6 +1726,136 @@ fn render_process_row(
                 cx,
             )
         })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_exiting_row(
+    row_idx: usize,
+    proc: ProcessInfo,
+    icon_img: Option<std::sync::Arc<gpui::RenderImage>>,
+    fade: f32,
+    _system_mem_bytes: u64,
+    cw: ProcessColumnWidths,
+    vis: ProcessColumnVisibility,
+    lang: Language,
+    p: &ThemePalette,
+) -> impl IntoElement {
+    let s = tr(lang);
+    let display = proc.display_name().to_string();
+    let disk_bps = proc.disk_total_bytes_per_sec();
+    let fade = fade.clamp(0.0, 1.0);
+
+    h_flex()
+        .id(("proc-exiting-row", row_idx))
+        .relative()
+        .items_center()
+        .h(p.row_height)
+        .w_full()
+        .pr(px(SCROLLBAR_GUTTER))
+        .bg(p.danger.alpha(0.20 * fade))
+        .opacity((0.40 + 0.50 * fade).clamp(0.25, 0.95))
+        .border_b_1()
+        .border_color(p.danger.alpha(0.30 * fade))
+        .child(
+            h_flex()
+                .items_center()
+                .w(px(cw.name))
+                .flex_shrink_0()
+                .pl_3()
+                .pr_2()
+                .gap_2()
+                .overflow_hidden()
+                .child(render_icon_slot(icon_img, p))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .text_size(px(12.5))
+                        .text_color(p.text_secondary)
+                        .child(ellipsis_text(display)),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .px_1p5()
+                        .py(px(1.0))
+                        .rounded(p.radius_badge)
+                        .bg(p.danger.alpha(0.18))
+                        .text_size(px(10.0))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(p.danger)
+                        .child(s.badge_exited),
+                ),
+        )
+        .when(vis.pid, |el| {
+            el.child(metric_cell(
+                cw.pid,
+                proc.pid.to_string(),
+                None,
+                p.text_muted,
+                true,
+            ))
+        })
+        .when(vis.status, |el| {
+            el.child(metric_cell(
+                cw.status,
+                s.badge_exited.to_string(),
+                None,
+                p.danger,
+                false,
+            ))
+        })
+        .when(vis.cpu, |el| {
+            el.child(metric_cell(
+                cw.cpu,
+                format_percent(proc.cpu_percent),
+                None,
+                p.text_muted,
+                false,
+            ))
+        })
+        .when(vis.memory, |el| {
+            el.child(metric_cell(
+                cw.memory,
+                format_memory_compact(proc.memory_private_bytes),
+                None,
+                p.text_muted,
+                false,
+            ))
+        })
+        .when(vis.disk, |el| {
+            el.child(metric_cell(
+                cw.disk,
+                if disk_bps == 0 {
+                    "0 B/s".to_string()
+                } else {
+                    format_rate(disk_bps)
+                },
+                None,
+                p.text_muted,
+                false,
+            ))
+        })
+        .when(vis.gpu, |el| {
+            el.child(metric_cell(
+                cw.gpu,
+                format_percent(0.0),
+                None,
+                p.text_muted,
+                false,
+            ))
+        })
+        .when(vis.threads, |el| {
+            el.child(metric_cell(
+                cw.threads,
+                proc.thread_count.to_string(),
+                None,
+                p.text_muted,
+                false,
+            ))
+        })
+        .child(div().flex_1().min_w_0().h_full())
 }
 
 pub(crate) fn render_icon_slot(
@@ -1732,9 +1995,22 @@ pub fn populate_process_menu(
     let n_mini = name.clone();
     let e_full = entity.clone();
     let n_full = name.clone();
+    let e_restart = entity.clone();
+    let n_restart = name.clone();
+    let e_details = entity.clone();
+    let e_cmdline = entity.clone();
+    let n_cmdline = name.clone();
+    let e_props = entity.clone();
+    let n_props = name.clone();
+    let e_google = entity.clone();
+    let n_google = name.clone();
+    let e_vt = entity.clone();
+    let n_vt = name.clone();
     let can_dump = can_dump_process(pid);
     let path_open = exe_path.clone();
     let path_copy = exe_path.clone();
+    let path_props = exe_path.clone();
+    let path_vt = exe_path;
 
     let mut menu = menu
         .check_side(Side::Right)
@@ -1770,109 +2046,274 @@ pub fn populate_process_menu(
                             this.action_kill_tree(pid, n2.clone(), window, cx);
                         });
                     }),
+            )
+            .item(
+                PopupMenuItem::new(s.ctx_restart_process)
+                    .icon(centered_menu_icon(AppIcon::RefreshCw))
+                    .disabled(!can_dump)
+                    .on_click(move |_, window, cx| {
+                        e_restart.update(cx, |this, cx| {
+                            this.action_restart_process(pid, n_restart.clone(), window, cx);
+                        });
+                    }),
             );
     }
 
-    menu.separator()
-        .item(
-            PopupMenuItem::new(if is_suspended {
-                s.ctx_resume
-            } else {
-                s.ctx_suspend
-            })
-            .icon(centered_menu_icon(if is_suspended {
-                AppIcon::Play
-            } else {
-                AppIcon::Pause
-            }))
+    menu.item(
+        PopupMenuItem::new(s.ctx_go_to_details)
+            .icon(centered_menu_icon(AppIcon::List))
             .on_click(move |_, window, cx| {
-                e3.update(cx, |this, cx| {
-                    this.action_toggle_suspend(pid, n3.clone(), is_suspended, window, cx);
+                e_details.update(cx, |this, cx| {
+                    this.jump_to_details_pid(pid, window, cx);
                 });
             }),
-        )
-        .item(
-            PopupMenuItem::new(s.ctx_eco_mode)
-                .icon(centered_menu_icon(AppIcon::Leaf))
-                .checked(is_eco)
-                .on_click(move |_, window, cx| {
-                    e4.update(cx, |this, cx| {
-                        this.action_toggle_eco(pid, n4.clone(), is_eco, window, cx);
+    )
+    .separator()
+    .item(
+        PopupMenuItem::new(if is_suspended {
+            s.ctx_resume
+        } else {
+            s.ctx_suspend
+        })
+        .icon(centered_menu_icon(if is_suspended {
+            AppIcon::Play
+        } else {
+            AppIcon::Pause
+        }))
+        .on_click(move |_, window, cx| {
+            e3.update(cx, |this, cx| {
+                this.action_toggle_suspend(pid, n3.clone(), is_suspended, window, cx);
+            });
+        }),
+    )
+    .item(
+        PopupMenuItem::new(s.ctx_eco_mode)
+            .icon(centered_menu_icon(AppIcon::Leaf))
+            .checked(is_eco)
+            .on_click(move |_, window, cx| {
+                e4.update(cx, |this, cx| {
+                    this.action_toggle_eco(pid, n4.clone(), is_eco, window, cx);
+                });
+            }),
+    )
+    .submenu_with_icon(
+        Some(centered_menu_icon(AppIcon::Gauge)),
+        s.ctx_set_priority,
+        window,
+        cx,
+        move |mut sub, _, _| {
+            sub = sub.check_side(Side::Right);
+            for prio in ALL_PRIORITIES {
+                let e_p = e5.clone();
+                let n_p = n5.clone();
+                sub = sub.item(
+                    PopupMenuItem::new(priority_label_i18n(prio, lang))
+                        .checked(cur_prio == Some(prio))
+                        .on_click(move |_, window, cx| {
+                            e_p.update(cx, |this, cx| {
+                                this.action_set_priority(pid, n_p.clone(), prio, window, cx);
+                            });
+                        }),
+                );
+            }
+            sub
+        },
+    )
+    .item(
+        PopupMenuItem::new(s.ctx_set_affinity)
+            .icon(centered_menu_icon(AppIcon::Sliders))
+            .on_click(move |_, window, cx| {
+                e6.update(cx, |this, cx| {
+                    this.open_affinity_dialog(pid, n6.clone(), window, cx);
+                });
+            }),
+    )
+    .separator()
+    .item(
+        PopupMenuItem::new(s.ctx_dump_mini)
+            .icon(centered_menu_icon(AppIcon::HardDrive))
+            .disabled(!can_dump)
+            .on_click(move |_, window, cx| {
+                e_mini.update(cx, |this, cx| {
+                    this.action_create_dump(pid, n_mini.clone(), DumpKind::Mini, window, cx);
+                });
+            }),
+    )
+    .item(
+        PopupMenuItem::new(s.ctx_dump_full)
+            .icon(centered_menu_icon(AppIcon::HardDrive))
+            .disabled(!can_dump)
+            .on_click(move |_, window, cx| {
+                e_full.update(cx, |this, cx| {
+                    this.action_create_dump(pid, n_full.clone(), DumpKind::Full, window, cx);
+                });
+            }),
+    )
+    .separator()
+    .item(
+        PopupMenuItem::new(s.ctx_open_location)
+            .icon(centered_menu_icon(IconName::FolderOpen))
+            .disabled(path_open.is_none())
+            .on_click(move |_, window, cx| {
+                e7.update(cx, |this, cx| {
+                    this.action_open_location(path_open.clone(), n7.clone(), window, cx);
+                });
+            }),
+    )
+    .item(
+        PopupMenuItem::new(format!("{} ({pid})", s.ctx_copy_pid))
+            .icon(centered_menu_icon(IconName::Copy))
+            .on_click(move |_, window, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(pid.to_string()));
+                e8.update(cx, |this, cx| {
+                    this.notify_info(
+                        format!("{} {pid}", tr(this.prefs.language).notif_copied_pid),
+                        window,
+                        cx,
+                    );
+                });
+            }),
+    )
+    .item(
+        PopupMenuItem::new(s.ctx_copy_path)
+            .icon(centered_menu_icon(IconName::Copy))
+            .disabled(path_copy.is_none())
+            .on_click(move |_, window, cx| {
+                if let Some(ref ep) = path_copy {
+                    cx.write_to_clipboard(ClipboardItem::new_string(ep.display().to_string()));
+                    e9.update(cx, |this, cx| {
+                        this.notify_info(tr(this.prefs.language).notif_copied_path, window, cx);
+                    });
+                }
+            }),
+    )
+    .item(
+        PopupMenuItem::new(s.ctx_copy_cmdline)
+            .icon(centered_menu_icon(AppIcon::Terminal))
+            .disabled(pid == 0)
+            .on_click(move |_, window, cx| {
+                e_cmdline.update(cx, |this, cx| {
+                    this.action_copy_command_line(pid, n_cmdline.clone(), window, cx);
+                });
+            }),
+    )
+    .item(
+        PopupMenuItem::new(s.ctx_properties)
+            .icon(centered_menu_icon(IconName::Info))
+            .disabled(path_props.is_none())
+            .on_click(move |_, window, cx| {
+                e_props.update(cx, |this, cx| {
+                    this.action_open_properties(path_props.clone(), n_props.clone(), window, cx);
+                });
+            }),
+    )
+    .separator()
+    .submenu_with_icon(
+        Some(centered_menu_icon(AppIcon::Globe)),
+        s.ctx_lookup,
+        window,
+        cx,
+        move |sub, _, _| {
+            let eg = e_google.clone();
+            let ng = n_google.clone();
+            let ev = e_vt.clone();
+            let pv = path_vt.clone();
+            let nv = n_vt.clone();
+            sub.item(
+                PopupMenuItem::new(s.ctx_search_google)
+                    .icon(centered_menu_icon(IconName::Search))
+                    .on_click(move |_, window, cx| {
+                        eg.update(cx, |this, cx| {
+                            this.action_search_online(ng.clone(), window, cx);
+                        });
+                    }),
+            )
+            .item(
+                PopupMenuItem::new(s.ctx_virustotal_sha256)
+                    .icon(centered_menu_icon(AppIcon::ShieldCheck))
+                    .disabled(pv.is_none())
+                    .on_click(move |_, window, cx| {
+                        ev.update(cx, |this, cx| {
+                            this.action_virustotal_sha256(pv.clone(), nv.clone(), window, cx);
+                        });
+                    }),
+            )
+        },
+    )
+}
+
+pub(crate) fn populate_columns_menu(
+    mut menu: PopupMenu,
+    vis: ProcessColumnVisibility,
+    lang: Language,
+    entity: Entity<RustMgrApp>,
+    _window: &mut Window,
+    _cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    let s = tr(lang);
+    let cols = [
+        (ToggleableColumn::Pid, s.col_pid, vis.pid),
+        (ToggleableColumn::Status, s.col_status, vis.status),
+        (ToggleableColumn::Cpu, s.col_cpu, vis.cpu),
+        (ToggleableColumn::Memory, s.col_memory, vis.memory),
+        (ToggleableColumn::Disk, s.col_disk, vis.disk),
+        (ToggleableColumn::Gpu, s.col_gpu, vis.gpu),
+        (ToggleableColumn::Threads, s.col_threads, vis.threads),
+    ];
+    for (col, label, checked) in cols {
+        let ent = entity.clone();
+        menu = menu.item(
+            PopupMenuItem::new(label)
+                .checked(checked)
+                .on_click(move |_, _, cx| {
+                    ent.update(cx, |this, cx| {
+                        this.toggle_column_visibility(col, cx);
                     });
                 }),
-        )
+        );
+    }
+    let ent_reset = entity;
+    menu.separator().item(
+        PopupMenuItem::new(s.menu_show_all_columns)
+            .icon(centered_menu_icon(AppIcon::Columns))
+            .on_click(move |_, _, cx| {
+                ent_reset.update(cx, |this, cx| {
+                    this.reset_column_visibility(cx);
+                });
+            }),
+    )
+}
+
+fn populate_table_tools_menu(
+    menu: PopupMenu,
+    vis: ProcessColumnVisibility,
+    lang: Language,
+    entity: Entity<RustMgrApp>,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    let s = tr(lang);
+    let ent_cols = entity.clone();
+    let ent_csv = entity.clone();
+    let ent_json = entity.clone();
+    let ent_keys = entity;
+    menu.check_side(Side::Right)
+        .label(s.menu_table_section)
         .submenu_with_icon(
-            Some(centered_menu_icon(AppIcon::Gauge)),
-            s.ctx_set_priority,
+            Some(centered_menu_icon(AppIcon::Columns)),
+            s.menu_columns,
             window,
             cx,
-            move |mut sub, _, _| {
-                sub = sub.check_side(Side::Right);
-                for prio in ALL_PRIORITIES {
-                    let e_p = e5.clone();
-                    let n_p = n5.clone();
-                    sub = sub.item(
-                        PopupMenuItem::new(priority_label_i18n(prio, lang))
-                            .checked(cur_prio == Some(prio))
-                            .on_click(move |_, window, cx| {
-                                e_p.update(cx, |this, cx| {
-                                    this.action_set_priority(pid, n_p.clone(), prio, window, cx);
-                                });
-                            }),
-                    );
-                }
-                sub
-            },
+            move |sub, w, cx| populate_columns_menu(sub, vis, lang, ent_cols.clone(), w, cx),
         )
         .item(
-            PopupMenuItem::new(s.ctx_set_affinity)
-                .icon(centered_menu_icon(AppIcon::Sliders))
+            PopupMenuItem::new(s.export_csv)
+                .icon(centered_menu_icon(AppIcon::Download))
                 .on_click(move |_, window, cx| {
-                    e6.update(cx, |this, cx| {
-                        this.open_affinity_dialog(pid, n6.clone(), window, cx);
-                    });
-                }),
-        )
-        .separator()
-        .item(
-            PopupMenuItem::new(s.ctx_dump_mini)
-                .icon(centered_menu_icon(AppIcon::HardDrive))
-                .disabled(!can_dump)
-                .on_click(move |_, window, cx| {
-                    e_mini.update(cx, |this, cx| {
-                        this.action_create_dump(pid, n_mini.clone(), DumpKind::Mini, window, cx);
-                    });
-                }),
-        )
-        .item(
-            PopupMenuItem::new(s.ctx_dump_full)
-                .icon(centered_menu_icon(AppIcon::HardDrive))
-                .disabled(!can_dump)
-                .on_click(move |_, window, cx| {
-                    e_full.update(cx, |this, cx| {
-                        this.action_create_dump(pid, n_full.clone(), DumpKind::Full, window, cx);
-                    });
-                }),
-        )
-        .separator()
-        .item(
-            PopupMenuItem::new(s.ctx_open_location)
-                .icon(centered_menu_icon(IconName::FolderOpen))
-                .disabled(path_open.is_none())
-                .on_click(move |_, window, cx| {
-                    e7.update(cx, |this, cx| {
-                        this.action_open_location(path_open.clone(), n7.clone(), window, cx);
-                    });
-                }),
-        )
-        .item(
-            PopupMenuItem::new(format!("{} ({pid})", s.ctx_copy_pid))
-                .icon(centered_menu_icon(IconName::Copy))
-                .on_click(move |_, window, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(pid.to_string()));
-                    e8.update(cx, |this, cx| {
-                        this.notify_info(
-                            format!("{} {pid}", tr(this.prefs.language).notif_copied_pid),
+                    ent_csv.update(cx, |this, cx| {
+                        this.action_export_table(
+                            ExportScope::Processes,
+                            ExportFormat::Csv,
                             window,
                             cx,
                         );
@@ -1880,16 +2321,27 @@ pub fn populate_process_menu(
                 }),
         )
         .item(
-            PopupMenuItem::new(s.ctx_copy_path)
-                .icon(centered_menu_icon(IconName::Copy))
-                .disabled(path_copy.is_none())
+            PopupMenuItem::new(s.export_json)
+                .icon(centered_menu_icon(AppIcon::Download))
                 .on_click(move |_, window, cx| {
-                    if let Some(ref ep) = path_copy {
-                        cx.write_to_clipboard(ClipboardItem::new_string(ep.display().to_string()));
-                        e9.update(cx, |this, cx| {
-                            this.notify_info(tr(this.prefs.language).notif_copied_path, window, cx);
-                        });
-                    }
+                    ent_json.update(cx, |this, cx| {
+                        this.action_export_table(
+                            ExportScope::Processes,
+                            ExportFormat::Json,
+                            window,
+                            cx,
+                        );
+                    });
+                }),
+        )
+        .separator()
+        .item(
+            PopupMenuItem::new(s.menu_shortcuts_help)
+                .icon(centered_menu_icon(AppIcon::Keyboard))
+                .on_click(move |_, window, cx| {
+                    ent_keys.update(cx, |this, cx| {
+                        this.open_shortcuts_dialog(window, cx);
+                    });
                 }),
         )
 }

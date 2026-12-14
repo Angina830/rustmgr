@@ -160,6 +160,9 @@ pub struct ProcessInfo {
     /// Process owner account name (e.g. `"zakur"` or `"SYSTEM"`), resolved asynchronously.
     #[serde(default)]
     pub username: Option<String>,
+    /// Whether the process runs with an elevated (admin/SYSTEM) token, resolved asynchronously.
+    #[serde(default)]
+    pub is_elevated: Option<bool>,
     pub metadata: Option<Arc<ProcessMetadata>>,
 }
 

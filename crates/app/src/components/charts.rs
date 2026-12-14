@@ -2,7 +2,9 @@
 //! via GPUI `canvas` + `PathBuilder`, featuring continuous C1-smooth horizontal oscilloscope
 //! scrolling (zero tick snap-back) and instant zero-lag interactive hover crosshairs.
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 
 use gpui::{
     App, Bounds, ContentMask, Hsla, IntoElement, MouseMoveEvent, PathBuilder, Pixels, Point,
@@ -339,6 +341,34 @@ fn sample_at_cursor(
     Some((point(px(clamped_x), px(y)), val, ago))
 }
 
+static HOVER_EPOCH: OnceLock<Instant> = OnceLock::new();
+static LAST_HOVER_REFRESH_MS: AtomicU64 = AtomicU64::new(0);
+const HOVER_MIN_REFRESH_INTERVAL_MS: u64 = 16;
+
+fn hover_clock_ms() -> u64 {
+    let epoch = HOVER_EPOCH.get_or_init(Instant::now);
+    epoch.elapsed().as_millis() as u64
+}
+
+fn mark_hover_refresh_now() {
+    LAST_HOVER_REFRESH_MS.store(hover_clock_ms(), Ordering::Relaxed);
+}
+
+#[must_use]
+fn should_refresh_hover_crosshair(
+    was_inside: bool,
+    now_inside: bool,
+    prev_x: f32,
+    next_x: f32,
+    elapsed_ms: u64,
+    min_interval_ms: u64,
+) -> bool {
+    if now_inside != was_inside {
+        return true;
+    }
+    now_inside && (next_x - prev_x).abs() >= 1.0 && elapsed_ms >= min_interval_ms
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_hover_crosshair(
     window: &mut Window,
@@ -358,11 +388,35 @@ fn paint_hover_crosshair(
     }
     let mouse = window.mouse_position();
     let is_inside = bounds.contains(&mouse);
+    let last_mx = f32::from(mouse.x);
 
-    // Register an instant per-frame mouse-move listener so crosshair tracking runs at full
-    // display refresh rate even between 1-second telemetry ticks or while paused!
+    // Track cursor hover at ~60 FPS with a 1px horizontal deadband so high-polling mice
+    // and 165Hz+ monitors don't spam redundant full-chart MSAA redraws.
     window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, _| {
-        if phase.bubble() && (bounds.contains(&ev.position) || is_inside) {
+        if !phase.bubble() {
+            return;
+        }
+        let now_inside = bounds.contains(&ev.position);
+        let next_mx = f32::from(ev.position.x);
+        if now_inside != is_inside {
+            mark_hover_refresh_now();
+            window.refresh();
+            return;
+        }
+        let now_ms = hover_clock_ms();
+        let prev_ms = LAST_HOVER_REFRESH_MS.load(Ordering::Relaxed);
+        let elapsed_ms = now_ms.saturating_sub(prev_ms);
+        if should_refresh_hover_crosshair(
+            is_inside,
+            now_inside,
+            last_mx,
+            next_mx,
+            elapsed_ms,
+            HOVER_MIN_REFRESH_INTERVAL_MS,
+        ) && LAST_HOVER_REFRESH_MS
+            .compare_exchange(prev_ms, now_ms, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+        {
             window.refresh();
         }
     });
@@ -728,5 +782,31 @@ mod tests {
             size: size(px(100.0), px(50.0)),
         };
         assert!(project_series_scrolling(&[], 60, 100.0, 0.0, bounds).is_empty());
+    }
+
+    #[test]
+    fn hover_crosshair_refresh_filters_subpixel_and_burst_moves() {
+        // Entering or leaving chart always refreshes immediately regardless of interval/deadband.
+        assert!(should_refresh_hover_crosshair(
+            false, true, 100.0, 100.0, 0, 16
+        ));
+        assert!(should_refresh_hover_crosshair(
+            true, false, 100.0, 100.0, 0, 16
+        ));
+        // Outside cursor moves never trigger chart repaints.
+        assert!(!should_refresh_hover_crosshair(
+            false, false, 100.0, 150.0, 100, 16
+        ));
+        // Inside vertical-only / sub-pixel horizontal jitter never triggers redundant repaints.
+        assert!(!should_refresh_hover_crosshair(
+            true, true, 100.0, 100.4, 50, 16
+        ));
+        // Inside >= 1px horizontal move is paced to min_interval_ms.
+        assert!(!should_refresh_hover_crosshair(
+            true, true, 100.0, 102.0, 8, 16
+        ));
+        assert!(should_refresh_hover_crosshair(
+            true, true, 100.0, 101.0, 16, 16
+        ));
     }
 }

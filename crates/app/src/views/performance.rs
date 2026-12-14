@@ -7,14 +7,17 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    Animation, AnimationExt as _, Context, Hsla, IntoElement, Window, div, prelude::*, px, relative,
+    Animation, AnimationExt as _, ClipboardItem, Context, Entity, Hsla, IntoElement, Window, div,
+    prelude::*, px, relative,
 };
 use gpui_component::animation::cubic_bezier;
+use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::divider::Divider;
 use gpui_component::progress::Progress;
 use gpui_component::scroll::Scrollbar;
 use gpui_component::tab::{Tab, TabBar};
-use gpui_component::{Sizable as _, h_flex, v_flex};
+use gpui_component::{Icon, IconName, Sizable as _, h_flex, v_flex};
+use sys_core::snapshot::SystemSnapshot;
 use sys_core::telemetry::{DEFAULT_HISTORY_CAPACITY, PhysicalDiskTelemetry};
 
 use crate::app::{CpuChartView, PerfResource, RustMgrApp, ScrollTarget};
@@ -186,18 +189,20 @@ pub fn render_performance_view(
                                         render_cpu_detail(app, detail_w, p, cx).into_any_element()
                                     }
                                     PerfResource::Memory => {
-                                        render_memory_detail(app, detail_w, p).into_any_element()
+                                        render_memory_detail(app, detail_w, p, cx)
+                                            .into_any_element()
                                     }
                                     PerfResource::Disk(name) => {
-                                        render_disk_detail(app, name, detail_w, p)
+                                        render_disk_detail(app, name, detail_w, p, cx)
                                             .into_any_element()
                                     }
                                     PerfResource::Network(luid) => {
-                                        render_network_detail(app, *luid, detail_w, p)
+                                        render_network_detail(app, *luid, detail_w, p, cx)
                                             .into_any_element()
                                     }
                                     PerfResource::Gpu(idx) => {
-                                        render_gpu_detail(app, *idx, detail_w, p).into_any_element()
+                                        render_gpu_detail(app, *idx, detail_w, p, cx)
+                                            .into_any_element()
                                     }
                                 })
                                 .with_animation(
@@ -724,25 +729,37 @@ fn render_cpu_detail(
                 .text_color(p.text_muted)
                 .child(ellipsis_text(cpu.static_info.model_name.clone())),
         );
-    let cpu_tabs = div().flex_shrink_0().child(
-        TabBar::new("cpu-view-mode")
-            .segmented()
-            .small()
-            .selected_index(tab_idx)
-            .child(Tab::new().label(s.perf_overall))
-            .child(Tab::new().label(s.perf_logical_processors))
-            .on_click(move |&idx, _, cx| {
-                let view = if idx == 0 {
-                    CpuChartView::Overall
-                } else {
-                    CpuChartView::PerCore
-                };
-                entity.update(cx, |this, cx| {
-                    this.cpu_chart_view = view;
-                    cx.notify();
-                });
-            }),
-    );
+    let cpu_copy_summary =
+        format_performance_summary(&app.snapshot, &PerfResource::Cpu, app.prefs.language);
+    let cpu_tabs = h_flex()
+        .flex_shrink_0()
+        .items_center()
+        .gap_2()
+        .child(
+            TabBar::new("cpu-view-mode")
+                .segmented()
+                .small()
+                .selected_index(tab_idx)
+                .child(Tab::new().label(s.perf_overall))
+                .child(Tab::new().label(s.perf_logical_processors))
+                .on_click(move |&idx, _, cx| {
+                    let view = if idx == 0 {
+                        CpuChartView::Overall
+                    } else {
+                        CpuChartView::PerCore
+                    };
+                    entity.update(cx, |this, cx| {
+                        this.cpu_chart_view = view;
+                        cx.notify();
+                    });
+                }),
+        )
+        .child(perf_copy_summary_button(
+            "perf-copy-cpu",
+            cpu_copy_summary,
+            app.prefs.language,
+            cx.entity(),
+        ));
     let cpu_header = if detail_w >= 500.0 {
         h_flex()
             .items_center()
@@ -913,7 +930,12 @@ fn render_cpu_detail(
         )
 }
 
-fn render_memory_detail(app: &RustMgrApp, detail_w: f32, p: &ThemePalette) -> impl IntoElement {
+fn render_memory_detail(
+    app: &RustMgrApp,
+    detail_w: f32,
+    p: &ThemePalette,
+    cx: &mut Context<RustMgrApp>,
+) -> impl IntoElement {
     let mem = &app.snapshot.memory;
     let cache = &app.perf_chart_cache;
     let s = tr(app.prefs.language);
@@ -964,19 +986,32 @@ fn render_memory_detail(app: &RustMgrApp, detail_w: f32, p: &ThemePalette) -> im
             format_bytes(mem.in_use_bytes),
             format_bytes(mem.total_physical_bytes)
         ));
-    let mem_header = if detail_w >= 380.0 {
+    let mem_copy_summary =
+        format_performance_summary(&app.snapshot, &PerfResource::Memory, app.prefs.language);
+    let mem_right = h_flex()
+        .flex_shrink_0()
+        .items_center()
+        .gap_2()
+        .child(mem_ratio)
+        .child(perf_copy_summary_button(
+            "perf-copy-mem",
+            mem_copy_summary,
+            app.prefs.language,
+            cx.entity(),
+        ));
+    let mem_header = if detail_w >= 460.0 {
         h_flex()
-            .items_baseline()
+            .items_center()
             .justify_between()
             .gap_3()
             .child(mem_title)
-            .child(mem_ratio)
+            .child(mem_right)
             .into_any_element()
     } else {
         v_flex()
-            .gap_1()
+            .gap_1p5()
             .child(mem_title)
-            .child(mem_ratio)
+            .child(mem_right)
             .into_any_element()
     };
 
@@ -1145,6 +1180,7 @@ fn render_disk_detail(
     disk_name: &str,
     detail_w: f32,
     p: &ThemePalette,
+    cx: &mut Context<RustMgrApp>,
 ) -> impl IntoElement {
     let disk = &app.snapshot.disk;
     let cache = &app.perf_chart_cache;
@@ -1286,10 +1322,16 @@ fn render_disk_detail(
                     .child(ellipsis_text(subtitle)),
             )
         });
+    let disk_copy_summary = format_performance_summary(
+        &app.snapshot,
+        &PerfResource::Disk(disk_name.to_string()),
+        app.prefs.language,
+    );
     let disk_legend = h_flex()
         .flex_shrink_0()
         .flex_wrap()
-        .gap_x_4()
+        .items_center()
+        .gap_x_3()
         .gap_y_1()
         .font_features(tabular_font_features())
         .text_size(px(12.5))
@@ -1302,6 +1344,12 @@ fn render_disk_detail(
             p.chart_disk_secondary,
             format!("{} {}", s.perf_write, format_rate(write_bps)),
             p,
+        ))
+        .child(perf_copy_summary_button(
+            "perf-copy-disk",
+            disk_copy_summary,
+            app.prefs.language,
+            cx.entity(),
         ));
     let disk_header = if perf_detail_header_stacks(detail_w) {
         v_flex()
@@ -1503,6 +1551,7 @@ fn render_network_detail(
     luid: u64,
     detail_w: f32,
     p: &ThemePalette,
+    cx: &mut Context<RustMgrApp>,
 ) -> impl IntoElement {
     let net = &app.snapshot.network;
     let cache = &app.perf_chart_cache;
@@ -1616,10 +1665,16 @@ fn render_network_detail(
                     .child(ellipsis_text(description)),
             )
         });
+    let net_copy_summary = format_performance_summary(
+        &app.snapshot,
+        &PerfResource::Network(luid),
+        app.prefs.language,
+    );
     let net_legend = h_flex()
         .flex_shrink_0()
         .flex_wrap()
-        .gap_x_4()
+        .items_center()
+        .gap_x_3()
         .gap_y_1()
         .font_features(tabular_font_features())
         .text_size(px(12.5))
@@ -1632,6 +1687,12 @@ fn render_network_detail(
             p.chart_network_tx,
             format!("{} {}", s.perf_send, format_network_bps(sent_bps)),
             p,
+        ))
+        .child(perf_copy_summary_button(
+            "perf-copy-net",
+            net_copy_summary,
+            app.prefs.language,
+            cx.entity(),
         ));
     let net_header = if perf_detail_header_stacks(detail_w) {
         v_flex()
@@ -1738,6 +1799,7 @@ fn render_gpu_detail(
     gpu_idx: usize,
     detail_w: f32,
     p: &ThemePalette,
+    cx: &mut Context<RustMgrApp>,
 ) -> impl IntoElement {
     let gpu = &app.snapshot.gpu;
     let cache = &app.perf_chart_cache;
@@ -1815,20 +1877,36 @@ fn render_gpu_detail(
                                 .child(ellipsis_text(model_name)),
                         ),
                 )
-                .when_some(selected, |el, ad| {
-                    el.child(
-                        div()
-                            .flex_shrink_0()
-                            .whitespace_nowrap()
-                            .font_features(tabular_font_features())
-                            .text_size(px(11.5))
-                            .text_color(p.text_muted)
-                            .child(format!(
-                                "LUID {:08X}:{:08X}",
-                                ad.luid_high as u32, ad.luid_low
-                            )),
-                    )
-                }),
+                .child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap_2()
+                        .when_some(selected, |el, ad| {
+                            el.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .font_features(tabular_font_features())
+                                    .text_size(px(11.5))
+                                    .text_color(p.text_muted)
+                                    .child(format!(
+                                        "LUID {:08X}:{:08X}",
+                                        ad.luid_high as u32, ad.luid_low
+                                    )),
+                            )
+                        })
+                        .child(perf_copy_summary_button(
+                            "perf-copy-gpu",
+                            format_performance_summary(
+                                &app.snapshot,
+                                &PerfResource::Gpu(gpu_idx),
+                                app.prefs.language,
+                            ),
+                            app.prefs.language,
+                            cx.entity(),
+                        )),
+                ),
         )
         .child(
             v_flex()
@@ -2074,6 +2152,160 @@ fn vram_meter(
         .child(Progress::new().h(px(6.0)).bg(color).value(pct))
 }
 
+fn perf_copy_summary_button(
+    id: &'static str,
+    summary: String,
+    lang: Language,
+    entity: Entity<RustMgrApp>,
+) -> impl IntoElement {
+    let s = tr(lang);
+    Button::new(id)
+        .ghost()
+        .xsmall()
+        .icon(Icon::new(IconName::Copy))
+        .label(s.perf_copy_summary)
+        .on_click(move |_, window, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(summary.clone()));
+            entity.update(cx, |this, cx| {
+                this.notify_subtle_info(
+                    tr(this.prefs.language).notif_copied_perf_summary,
+                    window,
+                    cx,
+                );
+            });
+        })
+}
+
+/// Formats a concise multi-line hardware/telemetry summary for copying from Performance view.
+#[must_use]
+pub(crate) fn format_performance_summary(
+    snap: &SystemSnapshot,
+    resource: &PerfResource,
+    lang: Language,
+) -> String {
+    let s = tr(lang);
+    match resource {
+        PerfResource::Cpu => {
+            let cpu = &snap.cpu;
+            let spd = if cpu.current_speed_mhz > 0 {
+                format_mhz(cpu.current_speed_mhz)
+            } else {
+                format_mhz(cpu.static_info.base_speed_mhz)
+            };
+            format!(
+                "{}: {} ({:.1}%)\nSpeed: {spd} | Cores: {} / {} | Processes: {} | Threads: {} | Handles: {} | Uptime: {}",
+                s.perf_cpu,
+                cpu.static_info.model_name,
+                cpu.total_percent,
+                cpu.static_info.physical_cores,
+                cpu.static_info.logical_processors,
+                format_count(snap.processes.iter().filter(|p| p.pid != 0).count() as u64),
+                format_count(u64::from(cpu.thread_count)),
+                format_count(u64::from(cpu.handle_count)),
+                format_uptime(cpu.uptime_seconds),
+            )
+        }
+        PerfResource::Memory => {
+            let mem = &snap.memory;
+            format!(
+                "{}: {:.1}% ({} / {})\nAvailable: {} | Committed: {} / {} | Cached: {}",
+                s.perf_memory,
+                mem.usage_percent,
+                format_bytes(mem.in_use_bytes),
+                format_bytes(mem.total_physical_bytes),
+                format_bytes(mem.available_bytes),
+                format_bytes(mem.commit_used_bytes),
+                format_bytes(mem.commit_limit_bytes),
+                format_bytes(mem.cached_bytes),
+            )
+        }
+        PerfResource::Disk(disk_name) => {
+            let selected = if disk_name.is_empty() {
+                snap.disk.disks.first()
+            } else {
+                snap.disk
+                    .disks
+                    .iter()
+                    .find(|d| d.name == *disk_name)
+                    .or_else(|| snap.disk.disks.first())
+            };
+            if let Some(d) = selected {
+                format!(
+                    "{} ({}): {:.1}% active\nModel: {} | Read: {} | Write: {} | Avg response: {:.1} ms",
+                    format_disk_title(&d.name, s.perf_disk),
+                    d.media_type,
+                    d.active_percent,
+                    d.model,
+                    format_rate(d.read_bytes_per_sec),
+                    format_rate(d.write_bytes_per_sec),
+                    d.avg_response_ms,
+                )
+            } else {
+                format!(
+                    "{}: {:.1}% active | Read: {} | Write: {}",
+                    s.perf_disk,
+                    snap.disk.total_active_percent,
+                    format_rate(snap.disk.total_read_bytes_per_sec),
+                    format_rate(snap.disk.total_write_bytes_per_sec),
+                )
+            }
+        }
+        PerfResource::Network(luid) => {
+            let selected = if *luid == 0 {
+                snap.network.interfaces.first()
+            } else {
+                snap.network
+                    .interfaces
+                    .iter()
+                    .find(|a| a.interface_luid == *luid)
+                    .or_else(|| snap.network.interfaces.first())
+            };
+            if let Some(ad) = selected {
+                let name = if ad.alias.is_empty() {
+                    &ad.description
+                } else {
+                    &ad.alias
+                };
+                format!(
+                    "{} ({name}): Receive {} | Send {} | Link: {}",
+                    s.perf_network,
+                    format_network_bps(ad.recv_bytes_per_sec),
+                    format_network_bps(ad.sent_bytes_per_sec),
+                    format_link_speed(ad.link_speed_bps),
+                )
+            } else {
+                format!(
+                    "{}: Receive {} | Send {}",
+                    s.perf_network,
+                    format_network_bps(snap.network.total_recv_bytes_per_sec),
+                    format_network_bps(snap.network.total_sent_bytes_per_sec),
+                )
+            }
+        }
+        PerfResource::Gpu(gpu_idx) => {
+            let selected = snap
+                .gpu
+                .adapters
+                .get(*gpu_idx)
+                .or_else(|| snap.gpu.adapters.first());
+            if let Some(ad) = selected {
+                format!(
+                    "{} {gpu_idx}: {} ({:.1}%)\nDedicated VRAM: {} / {} | Shared: {} / {}",
+                    s.perf_gpu,
+                    ad.name,
+                    ad.overall_percent,
+                    format_bytes(ad.dedicated_vram_used_bytes),
+                    format_bytes(ad.dedicated_vram_total_bytes),
+                    format_bytes(ad.shared_vram_used_bytes),
+                    format_bytes(ad.shared_vram_total_bytes),
+                )
+            } else {
+                format!("{}: {:.1}%", s.perf_gpu, snap.gpu.overall_percent)
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2129,5 +2361,68 @@ mod tests {
         assert_eq!(perf_rail_width(960.0, 228.0), PERF_RAIL_WIDTH_COMPACT);
         assert_eq!(perf_rail_width(960.0, 52.0), PERF_RAIL_WIDTH_WIDE);
         assert_eq!(perf_rail_width(1280.0, 228.0), PERF_RAIL_WIDTH_WIDE);
+    }
+
+    #[test]
+    fn performance_summary_formats_all_five_resources_cleanly() {
+        use sys_core::telemetry::{
+            GpuAdapterTelemetry, NetworkInterfaceTelemetry, PhysicalDiskTelemetry,
+        };
+
+        let mut snap = SystemSnapshot::default();
+        snap.cpu.static_info.model_name = "Ryzen 5 5600".to_string();
+        snap.cpu.static_info.physical_cores = 6;
+        snap.cpu.static_info.logical_processors = 12;
+        snap.cpu.total_percent = 14.5;
+        snap.cpu.current_speed_mhz = 4200;
+        snap.memory.usage_percent = 50.0;
+        snap.memory.total_physical_bytes = 32 * 1024 * 1024 * 1024;
+        snap.memory.in_use_bytes = 16 * 1024 * 1024 * 1024;
+        snap.disk.disks.push(PhysicalDiskTelemetry {
+            name: "0 C:".to_string(),
+            model: "NVMe SSD".to_string(),
+            media_type: "SSD".to_string(),
+            active_percent: 3.5,
+            read_bytes_per_sec: 1024 * 1024,
+            write_bytes_per_sec: 512 * 1024,
+            avg_response_ms: 0.4,
+            queue_length: 0.0,
+        });
+        snap.network.interfaces.push(NetworkInterfaceTelemetry {
+            interface_luid: 42,
+            alias: "Ethernet".to_string(),
+            description: "Realtek PCIe".to_string(),
+            recv_bytes_per_sec: 125_000,
+            sent_bytes_per_sec: 25_000,
+            link_speed_bps: 1_000_000_000,
+            is_up: true,
+            ..NetworkInterfaceTelemetry::default()
+        });
+        snap.gpu.adapters.push(GpuAdapterTelemetry {
+            name: "Radeon RX 6700 XT".to_string(),
+            overall_percent: 7.5,
+            dedicated_vram_used_bytes: 2 * 1024 * 1024 * 1024,
+            dedicated_vram_total_bytes: 12 * 1024 * 1024 * 1024,
+            ..GpuAdapterTelemetry::default()
+        });
+
+        let cpu_s = format_performance_summary(&snap, &PerfResource::Cpu, Language::En);
+        assert!(cpu_s.contains("Ryzen 5 5600") && cpu_s.contains("14.5%"));
+
+        let mem_s = format_performance_summary(&snap, &PerfResource::Memory, Language::En);
+        assert!(mem_s.contains("50.0%"));
+
+        let disk_s = format_performance_summary(
+            &snap,
+            &PerfResource::Disk("0 C:".to_string()),
+            Language::En,
+        );
+        assert!(disk_s.contains("NVMe SSD") && disk_s.contains("3.5%"));
+
+        let net_s = format_performance_summary(&snap, &PerfResource::Network(42), Language::En);
+        assert!(net_s.contains("Ethernet"));
+
+        let gpu_s = format_performance_summary(&snap, &PerfResource::Gpu(0), Language::En);
+        assert!(gpu_s.contains("Radeon RX 6700 XT") && gpu_s.contains("7.5%"));
     }
 }

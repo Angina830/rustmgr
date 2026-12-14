@@ -335,6 +335,7 @@ mod tests {
             has_visible_window: false,
             category: ProcessCategory::Background,
             username: None,
+            is_elevated: None,
             metadata: None,
         }
     }

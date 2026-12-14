@@ -8,10 +8,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    Animation, AnimationExt as _, App, Context, Entity, FocusHandle, Focusable, IntoElement,
-    KeyBinding, MouseButton, MouseMoveEvent, Render, ScrollDelta, ScrollHandle, ScrollWheelEvent,
-    SharedString, Subscription, UniformListScrollHandle, Window, actions, div, point, prelude::*,
-    px,
+    Animation, AnimationExt as _, App, ClipboardItem, Context, Entity, FocusHandle, Focusable,
+    IntoElement, KeyBinding, ModifiersChangedEvent, MouseButton, MouseMoveEvent, Render,
+    ScrollDelta, ScrollHandle, ScrollStrategy, ScrollWheelEvent, SharedString, Subscription,
+    UniformListScrollHandle, Window, WindowBounds, actions, div, point, prelude::*, px,
 };
 use gpui_component::animation::cubic_bezier;
 use gpui_component::button::{Button, ButtonVariants as _};
@@ -36,10 +36,11 @@ use sys_core::poller::{PollerConfig, TelemetryPoller};
 use sys_core::process::metadata::{get_or_request_icon_for_path, set_icon_ready_callback};
 use sys_core::process::{
     ProcessInfo, ProcessKey, ProcessPriority, ProcessSearcher, ProcessSortColumn, SortDirection,
-    get_affinity, get_priority, is_windows_explorer, kill_process, kill_process_tree,
-    open_file_location, process_group_key, restart_explorer, resume_process, run_new_task,
-    set_affinity, set_current_process_windows_topmost, set_efficiency_mode, set_priority,
-    suspend_process,
+    compute_file_sha256, get_affinity, get_priority, google_process_search_url,
+    is_windows_explorer, kill_process, kill_process_tree, open_file_location, open_file_properties,
+    open_url_in_browser, process_group_key, restart_explorer, restart_process, resume_process,
+    run_new_task, set_affinity, set_current_process_windows_topmost, set_efficiency_mode,
+    set_priority, suspend_process, virustotal_file_url,
 };
 use sys_core::service_ipc::{
     self, ServiceClient, ServiceInfo as HelperServiceInfo, ServiceState as HelperServiceState,
@@ -52,17 +53,28 @@ use sys_core::snapshot::SystemSnapshot;
 use sys_core::startup::{
     StartupEntry, StartupSource, enumerate_startup_entries, set_startup_enabled,
 };
-use sys_core::win32::privilege::{ElevationOutcome, relaunch_current_exe_elevated};
+use sys_core::win32::privilege::{
+    ElevationOutcome, hide_current_process_main_window, is_current_process_main_window_iconic,
+    relaunch_current_exe_elevated, restore_current_process_main_window,
+};
+use sys_core::win32::tray::{TrayController, TrayEvent, TrayMenuLabels};
 
 use crate::assets::{AppIcon, TabularStyled as _, tabular_font_features};
+use crate::export::{
+    ExportFormat, export_processes_csv, export_processes_json, export_services_csv,
+    export_services_json, suggested_export_filename,
+};
 use crate::format::{format_bytes, format_count, format_percent_int, format_uptime};
-use crate::i18n::{Language, priority_label_i18n, tr};
+use crate::i18n::{Language, priority_label_i18n, status_label_i18n, tr};
 use crate::icons::IconCache;
 use crate::process_model::{
-    PinnedTarget, ProcessProjectionInput, ProcessViewMode, ProjectedProcessList, UiSortColumn,
-    find_target_row_index, project_process_rows,
+    PinnedTarget, ProcessDisplayRow, ProcessProjectionInput, ProcessQuickFilter, ProcessViewMode,
+    ProjectedProcessList, UiSortColumn, find_target_row_index, project_process_rows,
 };
-use crate::theme::{AppPreferences, ColorMode, ProcessColumnWidths, ThemePalette, ThemeStyle};
+use crate::theme::{
+    AppPreferences, ColorMode, ProcessColumnVisibility, ProcessColumnWidths, SavedWindowGeometry,
+    ThemePalette, ThemeStyle,
+};
 use crate::views;
 
 actions!(
@@ -73,6 +85,19 @@ actions!(
         RefreshNow,
         TogglePause,
         KillSelectedProcess,
+        KillProcessTreeSelected,
+        CopySelection,
+        ExportCurrentTable,
+        ShowShortcutsHelp,
+        NavUp,
+        NavDown,
+        NavPageUp,
+        NavPageDown,
+        NavHome,
+        NavEnd,
+        NavCollapse,
+        NavExpand,
+        NavActivate,
         TabProcesses,
         TabPerformance,
         TabAppHistory,
@@ -101,6 +126,20 @@ pub fn bind_app_keys(cx: &mut App) {
         KeyBinding::new("f5", RefreshNow, ctx),
         KeyBinding::new("ctrl-p", TogglePause, ctx),
         KeyBinding::new("delete", KillSelectedProcess, ctx),
+        KeyBinding::new("shift-delete", KillProcessTreeSelected, ctx),
+        KeyBinding::new("ctrl-c", CopySelection, ctx),
+        KeyBinding::new("ctrl-e", ExportCurrentTable, ctx),
+        KeyBinding::new("f1", ShowShortcutsHelp, ctx),
+        KeyBinding::new("shift-/", ShowShortcutsHelp, ctx),
+        KeyBinding::new("up", NavUp, ctx),
+        KeyBinding::new("down", NavDown, ctx),
+        KeyBinding::new("pageup", NavPageUp, ctx),
+        KeyBinding::new("pagedown", NavPageDown, ctx),
+        KeyBinding::new("home", NavHome, ctx),
+        KeyBinding::new("end", NavEnd, ctx),
+        KeyBinding::new("left", NavCollapse, ctx),
+        KeyBinding::new("right", NavExpand, ctx),
+        KeyBinding::new("enter", NavActivate, ctx),
         KeyBinding::new("ctrl-1", TabProcesses, ctx),
         KeyBinding::new("ctrl-2", TabPerformance, ctx),
         KeyBinding::new("ctrl-3", TabAppHistory, ctx),
@@ -195,6 +234,12 @@ impl ActiveTab {
         }
     }
 
+    /// Parses a tab slug (`"processes"`, `"performance"`, etc.) into [`ActiveTab`].
+    #[must_use]
+    pub fn from_slug(slug: &str) -> Option<Self> {
+        Self::parse_slug(slug)
+    }
+
     fn parse_slug(slug: &str) -> Option<Self> {
         match slug.to_ascii_lowercase().as_str() {
             "processes" => Some(Self::Processes),
@@ -273,6 +318,7 @@ impl ActiveTab {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LaunchOptions {
     pub initial_tab: ActiveTab,
+    pub explicit_tab: bool,
     pub native_taskmgr: bool,
     pub no_shift_bypass: bool,
     pub allow_multiple: bool,
@@ -309,8 +355,10 @@ impl LaunchOptions {
             None
         };
 
+        let parsed_tab = ActiveTab::from_cli_args(&cleaned_args);
         Self {
-            initial_tab: ActiveTab::from_cli_args(&cleaned_args).unwrap_or(ActiveTab::Processes),
+            initial_tab: parsed_tab.unwrap_or(ActiveTab::Processes),
+            explicit_tab: parsed_tab.is_some(),
             native_taskmgr: has_flag(NATIVE_TASKMGR_ARG),
             no_shift_bypass: has_flag(NO_SHIFT_BYPASS_ARG),
             allow_multiple: env_allow_multiple || has_flag(ALLOW_MULTIPLE_ARG),
@@ -778,6 +826,152 @@ const PERF_CHART_FRAME_INTERVAL: Duration = Duration::from_millis(50);
 const PERF_PER_CORE_FRAME_INTERVAL: Duration = Duration::from_millis(100);
 /// Frame pacing for Eco 1 FPS charts mode (discrete 1000ms redraws, zero smooth animation loop).
 const PERF_ECO_FRAME_INTERVAL: Duration = Duration::from_millis(1000);
+/// Coalesced low-overhead frame pacing (8 FPS) exclusively while spawn/exit flash highlights fade.
+const FLASH_ANIM_INTERVAL: Duration = Duration::from_millis(125);
+const SPAWN_FLASH_DURATION: Duration = Duration::from_millis(1800);
+const EXIT_FLASH_DURATION: Duration = Duration::from_millis(1400);
+const MAX_EXITING_FLASHES: usize = 24;
+
+/// Which tabular dataset an Export operation targets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportScope {
+    Processes,
+    Details,
+    Services,
+}
+
+impl ExportScope {
+    #[must_use]
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::Processes => "processes",
+            Self::Details => "details",
+            Self::Services => "services",
+        }
+    }
+}
+
+/// Optional process columns toggled via right-click table header or overflow menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToggleableColumn {
+    Pid,
+    Status,
+    Cpu,
+    Memory,
+    Disk,
+    Gpu,
+    Threads,
+}
+
+/// Returns whether holding `Ctrl` should temporarily freeze process table updates.
+#[must_use]
+pub(crate) fn should_ctrl_freeze(
+    modifiers_ctrl: bool,
+    modifiers_alt: bool,
+    window_active: bool,
+    text_input_focused: bool,
+    dialog_open: bool,
+    tab: ActiveTab,
+) -> bool {
+    modifiers_ctrl
+        && !modifiers_alt
+        && window_active
+        && !text_input_focused
+        && !dialog_open
+        && matches!(
+            tab,
+            ActiveTab::Processes | ActiveTab::Details | ActiveTab::Users
+        )
+}
+
+/// Steps from `current` by `delta` rows, skipping non-selectable items (e.g. Category headers).
+/// Uses `isize::MIN` for `Home` and `isize::MAX` for `End`.
+#[must_use]
+pub(crate) fn step_selectable_index(
+    total: usize,
+    current: Option<usize>,
+    delta: isize,
+    is_selectable: impl Fn(usize) -> bool,
+) -> Option<usize> {
+    if total == 0 {
+        return None;
+    }
+    if delta == isize::MIN {
+        return (0..total).find(|&i| is_selectable(i));
+    }
+    if delta == isize::MAX {
+        return (0..total).rev().find(|&i| is_selectable(i));
+    }
+    let Some(cur) = current.filter(|&i| i < total) else {
+        return if delta >= 0 {
+            (0..total).find(|&i| is_selectable(i))
+        } else {
+            (0..total).rev().find(|&i| is_selectable(i))
+        };
+    };
+    if delta == 0 {
+        return if is_selectable(cur) {
+            Some(cur)
+        } else {
+            (cur..total)
+                .find(|&i| is_selectable(i))
+                .or_else(|| (0..cur).rev().find(|&i| is_selectable(i)))
+        };
+    }
+
+    let target = if delta > 0 {
+        cur.saturating_add(delta as usize).min(total - 1)
+    } else {
+        cur.saturating_sub(delta.unsigned_abs())
+    };
+    if delta > 0 {
+        (target..total)
+            .find(|&i| is_selectable(i))
+            .or_else(|| (cur + 1..=target).rev().find(|&i| is_selectable(i)))
+            .or(Some(cur))
+    } else {
+        (0..=target)
+            .rev()
+            .find(|&i| is_selectable(i))
+            .or_else(|| (target..cur).find(|&i| is_selectable(i)))
+            .or(Some(cur))
+    }
+}
+
+fn tray_menu_labels(lang: Language, is_always_on_top: bool) -> TrayMenuLabels {
+    let s = tr(lang);
+    TrayMenuLabels {
+        open: s.tray_open.to_string(),
+        always_on_top: s.tray_always_on_top.to_string(),
+        native_taskmgr: s.tray_native_taskmgr.to_string(),
+        quit: s.tray_quit.to_string(),
+        is_always_on_top,
+    }
+}
+
+#[must_use]
+pub(crate) fn format_tray_tooltip(snap: &SystemSnapshot, lang: Language) -> String {
+    let s = tr(lang);
+    format!(
+        "rustmgr — {} {} · {} {} · GPU {}",
+        s.cpu_short,
+        format_percent_int(snap.cpu.total_percent),
+        s.ram_short,
+        format_percent_int(snap.memory.usage_percent),
+        format_percent_int(snap.gpu.overall_percent),
+    )
+}
+
+#[must_use]
+fn perf_chart_should_animate(
+    window_active: bool,
+    tab: ActiveTab,
+    less_details: bool,
+    is_paused: bool,
+    sequence: u64,
+) -> bool {
+    window_active && tab == ActiveTab::Performance && !less_details && !is_paused && sequence > 1
+}
 
 #[must_use]
 fn perf_chart_frame_interval(
@@ -962,7 +1156,9 @@ pub struct RustMgrApp {
     chart_scroll_head: f64,
     chart_last_frame_at: Instant,
     last_eco_chart_sync: Instant,
+    last_window_active: bool,
     perf_chart_frame_scheduled: bool,
+    flash_anim_frame_scheduled: bool,
     pub(crate) perf_chart_cache: PerfChartCache,
     pub(crate) prefs: AppPreferences,
     pub(crate) palette: ThemePalette,
@@ -973,6 +1169,7 @@ pub struct RustMgrApp {
     pub(crate) sort_column: UiSortColumn,
     pub(crate) sort_direction: SortDirection,
     group_by_type_override: Option<bool>,
+    pub(crate) quick_filter: ProcessQuickFilter,
     pub(crate) search_input: Entity<InputState>,
     pub(crate) search_query: SharedString,
     pub(crate) searcher: ProcessSearcher,
@@ -982,6 +1179,9 @@ pub struct RustMgrApp {
     pub(crate) expanded_groups: FxHashSet<String>,
     group_anims: FxHashMap<String, ScalarAnim>,
     pub(crate) collapsed_tree_nodes: FxHashSet<ProcessKey>,
+    known_process_keys: FxHashSet<ProcessKey>,
+    spawn_flashes: FxHashMap<ProcessKey, Instant>,
+    exiting_flashes: Vec<(ProcessInfo, Instant)>,
     pub(crate) projected: ProjectedProcessList,
     pub(crate) projected_dirty: bool,
     pub(crate) selected_process: Option<ProcessKey>,
@@ -1003,6 +1203,10 @@ pub struct RustMgrApp {
     pub(crate) inspector_list_scroll_handle: UniformListScrollHandle,
     pub(crate) icon_cache: IconCache,
     pub(crate) is_paused: bool,
+    pub(crate) ctrl_freeze_active: bool,
+    pending_snapshot_during_ctrl: Option<Arc<SystemSnapshot>>,
+    tray: Option<TrayController>,
+    tray_bridge_gen: u64,
 
     // Extra sidebar tabs & Settings state
     pub(crate) settings_category: SettingsCategory,
@@ -1123,20 +1327,12 @@ impl RustMgrApp {
         cx.spawn(async move |this, cx| {
             while wake_rx.recv_async().await.is_ok() {
                 let updated = this.update(cx, |app, cx| {
-                    let now = Instant::now();
-                    let measured_ms = now.duration_since(app.last_tick_at).as_secs_f32() * 1000.0;
-                    let target_ms = app.prefs.poll_interval_ms as f32;
-                    if measured_ms >= target_ms * 0.5 && measured_ms <= target_ms * 1.8 {
-                        app.tick_interval_ms = (app.tick_interval_ms * 0.7 + measured_ms * 0.3)
-                            .clamp(target_ms * 0.75, target_ms * 1.35);
-                    } else {
-                        app.tick_interval_ms = target_ms;
+                    let snap = app.poller.snapshot();
+                    if app.ctrl_freeze_active {
+                        app.pending_snapshot_during_ctrl = Some(snap);
+                        return;
                     }
-                    app.snapshot = app.poller.snapshot();
-                    app.last_tick_at = now;
-                    app.prune_stale_state();
-                    app.trigger_port_search_if_needed(cx);
-                    app.projected_dirty = true;
+                    app.apply_incoming_snapshot(snap, cx);
                     cx.notify();
                 });
                 if updated.is_err() {
@@ -1179,6 +1375,7 @@ impl RustMgrApp {
             cx.spawn(async move |this, cx| {
                 while let Ok(cmd) = ipc_async_rx.recv_async().await {
                     let res = cx.update_window(window_handle, |_, window, cx| {
+                        let _ = restore_current_process_main_window();
                         window.activate_window();
                         cx.activate(true);
                         if let IpcCommand::Activate { args } = &cmd {
@@ -1238,6 +1435,21 @@ impl RustMgrApp {
         };
 
         let initial_seq = initial_snapshot.sequence as f64;
+        let initial_view_mode = if prefs.remember_window_geometry {
+            prefs
+                .last_view_mode
+                .as_deref()
+                .and_then(ProcessViewMode::from_slug)
+                .unwrap_or(ProcessViewMode::Grouped)
+        } else {
+            ProcessViewMode::Grouped
+        };
+        let known_process_keys: FxHashSet<ProcessKey> = initial_snapshot
+            .processes
+            .iter()
+            .filter(|p| p.pid != 0)
+            .map(ProcessInfo::key)
+            .collect();
         let now_init = Instant::now();
         let mut app = Self {
             focus_handle: cx.focus_handle(),
@@ -1257,17 +1469,20 @@ impl RustMgrApp {
             chart_scroll_head: (initial_seq - 1.0).max(0.0),
             chart_last_frame_at: now_init,
             last_eco_chart_sync: now_init,
+            last_window_active: true,
             perf_chart_frame_scheduled: false,
+            flash_anim_frame_scheduled: false,
             perf_chart_cache: PerfChartCache::default(),
             prefs,
             palette,
             active_tab: initial_tab,
             perf_resource: PerfResource::Cpu,
             cpu_chart_view: CpuChartView::Overall,
-            view_mode: ProcessViewMode::Grouped,
+            view_mode: initial_view_mode,
             sort_column: UiSortColumn::Core(ProcessSortColumn::Cpu),
             sort_direction: SortDirection::Descending,
             group_by_type_override: None,
+            quick_filter: ProcessQuickFilter::All,
             search_input,
             search_query: SharedString::default(),
             searcher: ProcessSearcher::new(),
@@ -1277,6 +1492,9 @@ impl RustMgrApp {
             expanded_groups: FxHashSet::default(),
             group_anims: FxHashMap::default(),
             collapsed_tree_nodes: FxHashSet::default(),
+            known_process_keys,
+            spawn_flashes: FxHashMap::default(),
+            exiting_flashes: Vec::new(),
             projected: ProjectedProcessList::default(),
             projected_dirty: true,
             selected_process: None,
@@ -1298,6 +1516,10 @@ impl RustMgrApp {
             inspector_list_scroll_handle: UniformListScrollHandle::new(),
             icon_cache: IconCache::new(),
             is_paused: false,
+            ctrl_freeze_active: false,
+            pending_snapshot_during_ctrl: None,
+            tray: None,
+            tray_bridge_gen: 0,
             settings_category: SettingsCategory::All,
             extra_search_input,
             extra_search_query: SharedString::default(),
@@ -1353,6 +1575,39 @@ impl RustMgrApp {
             None => app.refresh_system_integration_status(cx),
         }
 
+        let activation_sub = cx.observe_window_activation(window, |this, window, cx| {
+            let active = window.is_window_active();
+            if !active {
+                this.clear_ctrl_freeze(cx);
+                if this.prefs.minimize_to_tray && this.tray.is_some() {
+                    if is_current_process_main_window_iconic() {
+                        let _ = hide_current_process_main_window();
+                    } else {
+                        let win_handle = window.window_handle();
+                        cx.spawn(async move |entity, cx| {
+                            cx.background_executor()
+                                .timer(Duration::from_millis(60))
+                                .await;
+                            let _ = cx.update_window(win_handle, |_, window, cx| {
+                                if !window.is_window_active()
+                                    && is_current_process_main_window_iconic()
+                                {
+                                    let _ = entity.update(cx, |app, _cx| {
+                                        if app.prefs.minimize_to_tray && app.tray.is_some() {
+                                            let _ = hide_current_process_main_window();
+                                        }
+                                    });
+                                }
+                            });
+                        })
+                        .detach();
+                    }
+                }
+            }
+        });
+        app._subscriptions.push(activation_sub);
+        app.sync_tray_controller(window, cx);
+
         app
     }
 
@@ -1380,10 +1635,233 @@ impl RustMgrApp {
         }
     }
 
+    pub(crate) fn apply_incoming_snapshot(
+        &mut self,
+        snap: Arc<SystemSnapshot>,
+        cx: &mut Context<Self>,
+    ) {
+        let now = Instant::now();
+        let measured_ms = now.duration_since(self.last_tick_at).as_secs_f32() * 1000.0;
+        let target_ms = self.prefs.poll_interval_ms as f32;
+        if measured_ms >= target_ms * 0.5 && measured_ms <= target_ms * 1.8 {
+            self.tick_interval_ms = (self.tick_interval_ms * 0.7 + measured_ms * 0.3)
+                .clamp(target_ms * 0.75, target_ms * 1.35);
+        } else {
+            self.tick_interval_ms = target_ms;
+        }
+
+        if self.prefs.highlight_process_lifecycle {
+            let mut next_keys: FxHashSet<ProcessKey> =
+                FxHashSet::with_capacity_and_hasher(snap.processes.len(), Default::default());
+            if self.known_process_keys.is_empty() {
+                for p in &snap.processes {
+                    if p.pid != 0 {
+                        next_keys.insert(p.key());
+                    }
+                }
+            } else {
+                for p in &snap.processes {
+                    if p.pid == 0 {
+                        continue;
+                    }
+                    let key = p.key();
+                    next_keys.insert(key);
+                    if !self.known_process_keys.contains(&key) {
+                        self.spawn_flashes.insert(key, now);
+                    }
+                }
+                for old_p in &self.snapshot.processes {
+                    if old_p.pid != 0 && !next_keys.contains(&old_p.key()) {
+                        self.exiting_flashes.push((old_p.clone(), now));
+                    }
+                }
+                if self.exiting_flashes.len() > MAX_EXITING_FLASHES {
+                    let excess = self.exiting_flashes.len() - MAX_EXITING_FLASHES;
+                    self.exiting_flashes.drain(0..excess);
+                }
+            }
+            self.known_process_keys = next_keys;
+        } else {
+            self.known_process_keys.clear();
+            self.spawn_flashes.clear();
+            self.exiting_flashes.clear();
+        }
+
+        self.spawn_flashes
+            .retain(|_, started| now.saturating_duration_since(*started) < SPAWN_FLASH_DURATION);
+        self.exiting_flashes
+            .retain(|(_, started)| now.saturating_duration_since(*started) < EXIT_FLASH_DURATION);
+
+        self.snapshot = snap;
+        self.last_tick_at = now;
+        self.prune_stale_state();
+        self.trigger_port_search_if_needed(cx);
+        self.projected_dirty = true;
+        self.update_tray_tooltip();
+    }
+
+    #[must_use]
+    pub(crate) fn spawn_flash_fraction(&self, key: ProcessKey) -> f32 {
+        if !self.prefs.highlight_process_lifecycle {
+            return 0.0;
+        }
+        let Some(&started) = self.spawn_flashes.get(&key) else {
+            return 0.0;
+        };
+        let elapsed = started.elapsed();
+        if elapsed >= SPAWN_FLASH_DURATION {
+            return 0.0;
+        }
+        (1.0 - elapsed.as_secs_f32() / SPAWN_FLASH_DURATION.as_secs_f32()).clamp(0.0, 1.0)
+    }
+
+    #[must_use]
+    fn active_exiting_rows(&mut self) -> Vec<(ProcessInfo, f32)> {
+        if !self.prefs.highlight_process_lifecycle || self.exiting_flashes.is_empty() {
+            self.exiting_flashes.clear();
+            return Vec::new();
+        }
+        let now = Instant::now();
+        self.exiting_flashes
+            .retain(|(_, started)| now.saturating_duration_since(*started) < EXIT_FLASH_DURATION);
+        self.exiting_flashes
+            .iter()
+            .filter_map(|(proc, started)| {
+                let elapsed = now.saturating_duration_since(*started);
+                if elapsed >= EXIT_FLASH_DURATION {
+                    None
+                } else {
+                    let fade = (1.0 - elapsed.as_secs_f32() / EXIT_FLASH_DURATION.as_secs_f32())
+                        .clamp(0.0, 1.0);
+                    Some((proc.clone(), fade))
+                }
+            })
+            .collect()
+    }
+
+    #[must_use]
+    fn has_active_flashes(&mut self) -> bool {
+        if !self.prefs.highlight_process_lifecycle {
+            self.spawn_flashes.clear();
+            self.exiting_flashes.clear();
+            return false;
+        }
+        let now = Instant::now();
+        self.spawn_flashes
+            .retain(|_, started| now.saturating_duration_since(*started) < SPAWN_FLASH_DURATION);
+        self.exiting_flashes
+            .retain(|(_, started)| now.saturating_duration_since(*started) < EXIT_FLASH_DURATION);
+        !self.spawn_flashes.is_empty() || !self.exiting_flashes.is_empty()
+    }
+
+    #[must_use]
+    pub(crate) fn effective_paused(&self) -> bool {
+        self.is_paused || self.ctrl_freeze_active
+    }
+
+    pub(crate) fn clear_ctrl_freeze(&mut self, cx: &mut Context<Self>) {
+        if !self.ctrl_freeze_active && self.pending_snapshot_during_ctrl.is_none() {
+            return;
+        }
+        self.ctrl_freeze_active = false;
+        if let Some(pending) = self.pending_snapshot_during_ctrl.take() {
+            self.apply_incoming_snapshot(pending, cx);
+        }
+        cx.notify();
+    }
+
+    fn update_tray_tooltip(&self) {
+        if let Some(tray) = &self.tray {
+            tray.update_tooltip(&format_tray_tooltip(&self.snapshot, self.prefs.language));
+        }
+    }
+
+    fn sync_tray_menu(&self) {
+        if let Some(tray) = &self.tray {
+            tray.update_menu(tray_menu_labels(
+                self.prefs.language,
+                self.prefs.always_on_top,
+            ));
+        }
+    }
+
+    fn sync_tray_controller(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if !self.prefs.show_tray_icon {
+            self.tray = None;
+            self.tray_bridge_gen = self.tray_bridge_gen.wrapping_add(1);
+            return;
+        }
+        if self.tray.is_some() {
+            self.sync_tray_menu();
+            self.update_tray_tooltip();
+            return;
+        }
+        let Ok((ctrl, tray_rx)) = TrayController::new(
+            format_tray_tooltip(&self.snapshot, self.prefs.language),
+            tray_menu_labels(self.prefs.language, self.prefs.always_on_top),
+        ) else {
+            return;
+        };
+        self.tray = Some(ctrl);
+        self.tray_bridge_gen = self.tray_bridge_gen.wrapping_add(1);
+        let bridge_gen = self.tray_bridge_gen;
+        let (async_tx, async_rx) = flume::unbounded::<TrayEvent>();
+        std::thread::Builder::new()
+            .name("rustmgr-tray-bridge".to_string())
+            .spawn(move || {
+                while let Ok(ev) = tray_rx.recv() {
+                    if async_tx.send(ev).is_err() {
+                        break;
+                    }
+                }
+            })
+            .ok();
+
+        let window_handle = window.window_handle();
+        cx.spawn(async move |this, cx| {
+            while let Ok(ev) = async_rx.recv_async().await {
+                let keep = cx.update_window(window_handle, |_, window, cx| {
+                    this.update(cx, |app, cx| {
+                        if app.tray_bridge_gen != bridge_gen {
+                            return false;
+                        }
+                        match ev {
+                            TrayEvent::Restore => {
+                                let _ = restore_current_process_main_window();
+                                window.activate_window();
+                                cx.activate(true);
+                            }
+                            TrayEvent::ToggleAlwaysOnTop => {
+                                app.toggle_always_on_top(window, cx);
+                            }
+                            TrayEvent::OpenNativeTaskMgr => {
+                                app.action_launch_native_taskmgr(window, cx);
+                            }
+                            TrayEvent::Quit => {
+                                app.save_session_state(window);
+                                app.tray = None;
+                                app.tray_bridge_gen = app.tray_bridge_gen.wrapping_add(1);
+                                cx.quit();
+                                return false;
+                            }
+                        }
+                        true
+                    })
+                    .unwrap_or(false)
+                });
+                if !matches!(keep, Ok(true)) {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
     /// Advances the phase-locked continuous oscilloscope head (`chart_scroll_head`) by `dt`
     /// with gentle proportional drift correction so charts glide at constant C1 velocity with
     /// zero tick snap-back and zero freeze even across early/late OS scheduling jitter.
-    pub(crate) fn advance_chart_scroll(&mut self) {
+    pub(crate) fn advance_chart_scroll(&mut self, window_active: bool) {
+        self.last_window_active = window_active;
         let now = Instant::now();
         let dt_secs = now
             .duration_since(self.chart_last_frame_at)
@@ -1392,7 +1870,7 @@ impl RustMgrApp {
         self.chart_last_frame_at = now;
 
         let seq = self.snapshot.sequence as f64;
-        if seq <= 1.0 || self.prefs.eco_charts_1fps {
+        if seq <= 1.0 || self.prefs.eco_charts_1fps || !window_active {
             self.chart_scroll_head = seq;
             return;
         }
@@ -1421,7 +1899,11 @@ impl RustMgrApp {
     /// Returns the continuous scroll lag in sample units (`0.0..=2.0`) for `charts.rs`.
     #[must_use]
     pub(crate) fn chart_scroll_lag(&self) -> f32 {
-        if self.is_paused || self.prefs.eco_charts_1fps || self.snapshot.sequence <= 1 {
+        if self.is_paused
+            || self.prefs.eco_charts_1fps
+            || !self.last_window_active
+            || self.snapshot.sequence <= 1
+        {
             return 0.0;
         }
         let seq = self.snapshot.sequence as f64;
@@ -1452,7 +1934,7 @@ impl RustMgrApp {
 
     /// Recomputes cached process rows only when underlying data, sorting, search, or animations changed.
     pub(crate) fn ensure_projected(&mut self) {
-        if !self.projected_dirty && self.group_anims.is_empty() {
+        if !self.projected_dirty && self.group_anims.is_empty() && self.exiting_flashes.is_empty() {
             return;
         }
 
@@ -1467,6 +1949,8 @@ impl RustMgrApp {
             active
         });
 
+        let exiting_rows = self.active_exiting_rows();
+        let group_by_type = self.effective_group_by_type();
         let pinned_ref = if self.prefs.keep_selected_in_place {
             self.pinned_anchor.as_ref().map(|(t, idx)| (t, *idx))
         } else {
@@ -1489,10 +1973,12 @@ impl RustMgrApp {
                 sort_direction: self.sort_direction,
                 search_query: self.search_query.as_ref(),
                 port_match_pids,
+                quick_filter: self.quick_filter,
+                exiting_rows: &exiting_rows,
                 expanded_groups: &self.expanded_groups,
                 group_anim_progress: &group_progress,
                 collapsed_tree_nodes: &self.collapsed_tree_nodes,
-                group_by_type: self.effective_group_by_type(),
+                group_by_type,
                 exclude_idle_process: true,
                 pinned_anchor: pinned_ref,
             },
@@ -1778,6 +2264,12 @@ impl RustMgrApp {
         }
         if self.active_tab != tab {
             self.cancel_all_smooth_scrolls();
+            if !matches!(
+                tab,
+                ActiveTab::Processes | ActiveTab::Details | ActiveTab::Users
+            ) {
+                self.clear_ctrl_freeze(cx);
+            }
             if !self.extra_search_query.is_empty() {
                 self.extra_search_query = SharedString::default();
                 self.extra_search_clear_pending = true;
@@ -1842,6 +2334,8 @@ impl RustMgrApp {
         self.extra_search_input
             .update(cx, |inp, cx| inp.set_placeholder(placeholder, window, cx));
         window.set_window_title(&window_title_for_elevation(self.is_elevated, lang));
+        self.sync_tray_menu();
+        self.update_tray_tooltip();
         window.refresh();
         cx.notify();
     }
@@ -2860,12 +3354,141 @@ impl RustMgrApp {
             Ok(()) => {
                 self.prefs.always_on_top = topmost;
                 self.prefs.save();
+                self.sync_tray_menu();
                 cx.notify();
             }
             Err(err) => {
                 self.notify_error(err.to_string(), window, cx);
             }
         }
+    }
+
+    pub(crate) fn set_quick_filter(&mut self, filter: ProcessQuickFilter, cx: &mut Context<Self>) {
+        if self.quick_filter == filter {
+            return;
+        }
+        self.quick_filter = filter;
+        self.pinned_anchor = None;
+        self.projected_dirty = true;
+        self.reset_process_scroll_to_top();
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_column_visibility(
+        &mut self,
+        col: ToggleableColumn,
+        cx: &mut Context<Self>,
+    ) {
+        match col {
+            ToggleableColumn::Pid => {
+                self.prefs.visible_columns.pid = !self.prefs.visible_columns.pid
+            }
+            ToggleableColumn::Status => {
+                self.prefs.visible_columns.status = !self.prefs.visible_columns.status
+            }
+            ToggleableColumn::Cpu => {
+                self.prefs.visible_columns.cpu = !self.prefs.visible_columns.cpu
+            }
+            ToggleableColumn::Memory => {
+                self.prefs.visible_columns.memory = !self.prefs.visible_columns.memory
+            }
+            ToggleableColumn::Disk => {
+                self.prefs.visible_columns.disk = !self.prefs.visible_columns.disk
+            }
+            ToggleableColumn::Gpu => {
+                self.prefs.visible_columns.gpu = !self.prefs.visible_columns.gpu
+            }
+            ToggleableColumn::Threads => {
+                self.prefs.visible_columns.threads = !self.prefs.visible_columns.threads
+            }
+        }
+        self.prefs.save();
+        cx.notify();
+    }
+
+    pub(crate) fn reset_column_visibility(&mut self, cx: &mut Context<Self>) {
+        self.prefs.visible_columns = ProcessColumnVisibility::default();
+        self.prefs.save();
+        cx.notify();
+    }
+
+    pub(crate) fn set_show_tray_icon(
+        &mut self,
+        enabled: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.prefs.show_tray_icon == enabled {
+            return;
+        }
+        self.prefs.show_tray_icon = enabled;
+        self.prefs.save();
+        self.sync_tray_controller(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn set_minimize_to_tray(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.prefs.minimize_to_tray == enabled {
+            return;
+        }
+        self.prefs.minimize_to_tray = enabled;
+        self.prefs.save();
+        cx.notify();
+    }
+
+    pub(crate) fn set_highlight_process_lifecycle(
+        &mut self,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.prefs.highlight_process_lifecycle == enabled {
+            return;
+        }
+        self.prefs.highlight_process_lifecycle = enabled;
+        if !enabled {
+            self.spawn_flashes.clear();
+            self.exiting_flashes.clear();
+            self.projected_dirty = true;
+        }
+        self.prefs.save();
+        cx.notify();
+    }
+
+    pub(crate) fn set_remember_window_geometry(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.prefs.remember_window_geometry == enabled {
+            return;
+        }
+        self.prefs.remember_window_geometry = enabled;
+        self.prefs.save();
+        cx.notify();
+    }
+
+    pub(crate) fn save_session_state(&mut self, window: &Window) {
+        if !self.prefs.remember_window_geometry {
+            return;
+        }
+        if !is_current_process_main_window_iconic() {
+            let wb = window.window_bounds();
+            let (b, maximized) = match wb {
+                WindowBounds::Windowed(b) => (b, false),
+                WindowBounds::Maximized(b) => (b, true),
+                WindowBounds::Fullscreen(b) => (b, window.is_maximized()),
+            };
+            let w = f32::from(b.size.width);
+            let h = f32::from(b.size.height);
+            if w >= 400.0 && h >= 250.0 {
+                self.prefs.window_geometry = Some(SavedWindowGeometry {
+                    x: f32::from(b.origin.x),
+                    y: f32::from(b.origin.y),
+                    width: w,
+                    height: h,
+                    maximized,
+                });
+            }
+        }
+        self.prefs.last_tab_slug = Some(self.active_tab.cli_slug().to_string());
+        self.prefs.last_view_mode = Some(self.view_mode.slug().to_string());
+        self.prefs.save();
     }
 
     pub(crate) fn toggle_always_on_top(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -4675,6 +5298,733 @@ impl RustMgrApp {
         self.action_restart_as_admin(window, cx);
     }
 
+    pub(crate) fn inspect_selected_process(&mut self, cx: &mut Context<Self>) {
+        if self.selected_process.is_none() {
+            return;
+        }
+        if !self.prefs.show_process_inspector {
+            self.prefs.show_process_inspector = true;
+            self.prefs.save();
+        }
+        self.inspector_anim.animate_to(1.0, MOTION_DURATION_MS);
+        self.sync_inspector_for_selection(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn action_restart_process(
+        &mut self,
+        pid: u32,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if is_windows_explorer(&name) {
+            self.action_restart_explorer(pid, window, cx);
+            return;
+        }
+        let s = tr(self.prefs.language);
+        let ok_prefix = s.notif_restarted;
+        let label = format!("{} ({name})", s.ctx_restart_process);
+        self.run_process_action(
+            label,
+            move || {
+                restart_process(pid, None)
+                    .map(|new_pid| match new_pid {
+                        Some(np) => format!("{ok_prefix}: {name} (PID {pid} → {np})"),
+                        None => format!("{ok_prefix}: {name}"),
+                    })
+                    .map_err(|e| e.to_string())
+            },
+            window,
+            cx,
+        );
+    }
+
+    pub(crate) fn action_open_properties(
+        &mut self,
+        exe_path: Option<PathBuf>,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(path) = exe_path else {
+            self.notify_error(
+                format!("{}: {name}", tr(self.prefs.language).notif_path_unavailable),
+                window,
+                cx,
+            );
+            return;
+        };
+        if let Err(err) = open_file_properties(&path) {
+            self.notify_error(format!("{name}: {err}"), window, cx);
+        }
+    }
+
+    pub(crate) fn action_copy_command_line(
+        &mut self,
+        pid: u32,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.inspector.target_key.is_some_and(|k| k.pid == pid)
+            && let LoadState::Loaded(peb) = &self.inspector.peb
+        {
+            match peb
+                .command_line
+                .as_deref()
+                .map(str::trim)
+                .filter(|c| !c.is_empty())
+            {
+                None => {
+                    self.notify_error(
+                        format!(
+                            "{name}: {}",
+                            tr(self.prefs.language).notif_cmdline_unavailable
+                        ),
+                        window,
+                        cx,
+                    );
+                }
+                Some(cmd) => {
+                    cx.write_to_clipboard(ClipboardItem::new_string(cmd.to_string()));
+                    self.notify_subtle_info(
+                        format!("{}: {name}", tr(self.prefs.language).notif_copied_cmdline),
+                        window,
+                        cx,
+                    );
+                }
+            }
+            return;
+        }
+
+        let window_handle = window.window_handle();
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move { inspect_peb(pid) })
+                .await;
+            let _ = cx.update_window(window_handle, |_, window, cx| {
+                let _ = this.update(cx, |app, cx| match outcome {
+                    Ok(peb) => match peb
+                        .command_line
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|c| !c.is_empty())
+                    {
+                        Some(cmd) => {
+                            cx.write_to_clipboard(ClipboardItem::new_string(cmd.to_string()));
+                            app.notify_subtle_info(
+                                format!("{}: {name}", tr(app.prefs.language).notif_copied_cmdline),
+                                window,
+                                cx,
+                            );
+                        }
+                        None => {
+                            app.notify_error(
+                                format!(
+                                    "{name}: {}",
+                                    tr(app.prefs.language).notif_cmdline_unavailable
+                                ),
+                                window,
+                                cx,
+                            );
+                        }
+                    },
+                    Err(e) => {
+                        app.notify_error(format!("{name}: {e}"), window, cx);
+                    }
+                });
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn action_search_online(
+        &mut self,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let url = google_process_search_url(&name);
+        if let Err(err) = open_url_in_browser(&url) {
+            self.notify_error(format!("{name}: {err}"), window, cx);
+        }
+    }
+
+    pub(crate) fn action_virustotal_sha256(
+        &mut self,
+        exe_path: Option<PathBuf>,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(path) = exe_path else {
+            self.notify_error(
+                format!("{}: {name}", tr(self.prefs.language).notif_path_unavailable),
+                window,
+                cx,
+            );
+            return;
+        };
+        let window_handle = window.window_handle();
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    let hash = compute_file_sha256(&path)?;
+                    let url = virustotal_file_url(&hash);
+                    open_url_in_browser(&url)?;
+                    Ok::<String, sys_core::SysError>(hash)
+                })
+                .await;
+            let _ = cx.update_window(window_handle, |_, window, cx| {
+                let _ = this.update(cx, |app, cx| match outcome {
+                    Ok(_) => {
+                        app.notify_subtle_info(
+                            format!("{}: {name}", tr(app.prefs.language).notif_vt_opened),
+                            window,
+                            cx,
+                        );
+                    }
+                    Err(e) => {
+                        app.notify_error(format!("{name}: {e}"), window, cx);
+                    }
+                });
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn action_export_table(
+        &mut self,
+        scope: ExportScope,
+        format: ExportFormat,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let s = tr(self.prefs.language);
+        let default_dir = std::env::var_os("USERPROFILE")
+            .map(PathBuf::from)
+            .map(|home| {
+                let desktop = home.join("Desktop");
+                if desktop.is_dir() { desktop } else { home }
+            })
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(|| PathBuf::from("."));
+        let suggested = suggested_export_filename(scope.slug(), format);
+
+        enum ExportPayload {
+            Processes(Vec<ProcessInfo>, FxHashMap<u32, f32>),
+            Services(Vec<ServiceInfo>),
+        }
+
+        let (row_count, payload) = match scope {
+            ExportScope::Processes => {
+                self.ensure_projected();
+                let mut indices = Vec::new();
+                for row in &self.projected.rows {
+                    if let ProcessDisplayRow::Process { index, .. } = row {
+                        indices.push(*index);
+                    }
+                }
+                let list: Vec<ProcessInfo> = indices
+                    .into_iter()
+                    .filter_map(|idx| self.snapshot.processes.get(idx).cloned())
+                    .collect();
+                (
+                    list.len(),
+                    ExportPayload::Processes(
+                        list,
+                        self.snapshot.gpu.per_process_gpu_percent.clone(),
+                    ),
+                )
+            }
+            ExportScope::Details => {
+                let indices = views::extra_tabs::sorted_filtered_details_indices(
+                    &self.snapshot.processes,
+                    self.extra_search_query.as_ref(),
+                    self.details_sort,
+                );
+                let list: Vec<ProcessInfo> = indices
+                    .into_iter()
+                    .filter_map(|idx| self.snapshot.processes.get(idx).cloned())
+                    .collect();
+                (
+                    list.len(),
+                    ExportPayload::Processes(
+                        list,
+                        self.snapshot.gpu.per_process_gpu_percent.clone(),
+                    ),
+                )
+            }
+            ExportScope::Services => {
+                let list = views::extra_tabs::sorted_filtered_services(
+                    self.services_list.as_deref(),
+                    self.services_filter,
+                    self.extra_search_query.as_ref(),
+                );
+                (list.len(), ExportPayload::Services(list))
+            }
+        };
+
+        let rx = cx.prompt_for_new_path(&default_dir, Some(&suggested));
+        let window_handle = window.window_handle();
+        let ok_prefix = s.notif_exported_prefix;
+        let rows_word = s.notif_exported_rows_word;
+        let fail_prefix = s.notif_export_failed;
+
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(dest_path))) = rx.await else {
+                return;
+            };
+            let write_res = cx
+                .background_executor()
+                .spawn(async move {
+                    let content = match (payload, format) {
+                        (ExportPayload::Processes(list, gpu), ExportFormat::Csv) => {
+                            export_processes_csv(&list, &gpu)
+                        }
+                        (ExportPayload::Processes(list, gpu), ExportFormat::Json) => {
+                            export_processes_json(&list, &gpu)
+                                .map_err(|e| std::io::Error::other(e.to_string()))?
+                        }
+                        (ExportPayload::Services(list), ExportFormat::Csv) => {
+                            export_services_csv(&list)
+                        }
+                        (ExportPayload::Services(list), ExportFormat::Json) => {
+                            export_services_json(&list)
+                                .map_err(|e| std::io::Error::other(e.to_string()))?
+                        }
+                    };
+                    std::fs::write(&dest_path, content.as_bytes())?;
+                    Ok::<PathBuf, std::io::Error>(dest_path)
+                })
+                .await;
+
+            let _ = cx.update_window(window_handle, |_, window, cx| {
+                let _ = this.update(cx, |app, cx| match write_res {
+                    Ok(path) => {
+                        let name = path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| path.display().to_string());
+                        app.notify_info(
+                            format!("{ok_prefix} {row_count} {rows_word} → {name}"),
+                            window,
+                            cx,
+                        );
+                    }
+                    Err(e) => {
+                        app.notify_error(format!("{fail_prefix}: {e}"), window, cx);
+                    }
+                });
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn open_shortcuts_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if window.has_active_dialog(cx) {
+            return;
+        }
+        views::settings::show_shortcuts_dialog(
+            self.palette.clone(),
+            self.prefs.language,
+            window,
+            cx,
+        );
+        window.refresh();
+    }
+
+    fn page_step_rows(window: &Window) -> usize {
+        ((f32::from(window.viewport_size().height) - 210.0) / 34.0)
+            .floor()
+            .max(5.0) as usize
+    }
+
+    fn step_active_list_selection(
+        &mut self,
+        delta: isize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if window.has_active_dialog(cx) || window.has_focused_input(cx) {
+            return;
+        }
+        let strategy = if delta <= 0 {
+            ScrollStrategy::Top
+        } else {
+            ScrollStrategy::Bottom
+        };
+        match self.active_tab {
+            ActiveTab::Processes if !self.prefs.less_details => {
+                self.ensure_projected();
+                let current_idx = self.selected_group_key.as_deref().and_then(|gk| {
+                    self.projected.rows.iter().position(|r| {
+                        matches!(r, ProcessDisplayRow::GroupHeader { group_key, .. } if group_key == gk)
+                    })
+                }).or_else(|| {
+                    self.selected_process.and_then(|pk| {
+                        self.projected.rows.iter().position(|r| match r {
+                            ProcessDisplayRow::Process { index, .. } => self
+                                .snapshot
+                                .processes
+                                .get(*index)
+                                .is_some_and(|p| p.key() == pk),
+                            _ => false,
+                        })
+                    })
+                });
+                let next =
+                    step_selectable_index(self.projected.rows.len(), current_idx, delta, |i| {
+                        matches!(
+                            self.projected.rows.get(i),
+                            Some(
+                                ProcessDisplayRow::GroupHeader { .. }
+                                    | ProcessDisplayRow::Process { .. }
+                            )
+                        )
+                    });
+                if let Some(idx) = next {
+                    match &self.projected.rows[idx] {
+                        ProcessDisplayRow::GroupHeader {
+                            representative_index,
+                            group_key,
+                            ..
+                        } => {
+                            if let Some(p) = self.snapshot.processes.get(*representative_index) {
+                                let pk = p.key();
+                                let pid = p.pid;
+                                let gk = group_key.clone();
+                                self.select_process_row(
+                                    Some(pk),
+                                    Some(pid),
+                                    Some(gk),
+                                    Some(idx),
+                                    cx,
+                                );
+                            }
+                        }
+                        ProcessDisplayRow::Process { index, .. } => {
+                            if let Some(p) = self.snapshot.processes.get(*index) {
+                                let pk = p.key();
+                                let pid = p.pid;
+                                self.select_process_row(Some(pk), Some(pid), None, Some(idx), cx);
+                            }
+                        }
+                        _ => {}
+                    }
+                    self.scroll_handle.scroll_to_item(idx, strategy);
+                }
+            }
+            ActiveTab::Details => {
+                let indices = views::extra_tabs::sorted_filtered_details_indices(
+                    &self.snapshot.processes,
+                    self.extra_search_query.as_ref(),
+                    self.details_sort,
+                );
+                let current_idx = self.selected_process.and_then(|pk| {
+                    indices.iter().position(|&proc_i| {
+                        self.snapshot
+                            .processes
+                            .get(proc_i)
+                            .is_some_and(|p| p.key() == pk)
+                    })
+                });
+                if let Some(next_pos) =
+                    step_selectable_index(indices.len(), current_idx, delta, |_| true)
+                    && let Some(proc) = self.snapshot.processes.get(indices[next_pos])
+                {
+                    let pk = proc.key();
+                    let pid = proc.pid;
+                    self.select_process_row(Some(pk), Some(pid), None, None, cx);
+                    self.details_scroll_handle
+                        .scroll_to_item(next_pos, strategy);
+                }
+            }
+            ActiveTab::Services => {
+                let services = views::extra_tabs::sorted_filtered_services(
+                    self.services_list.as_deref(),
+                    self.services_filter,
+                    self.extra_search_query.as_ref(),
+                );
+                let current_idx = self
+                    .selected_service_name
+                    .as_deref()
+                    .and_then(|nm| services.iter().position(|sv| sv.name == nm));
+                if let Some(next_pos) =
+                    step_selectable_index(services.len(), current_idx, delta, |_| true)
+                {
+                    self.selected_service_name = Some(services[next_pos].name.clone());
+                    self.services_scroll_handle
+                        .scroll_to_item(next_pos, strategy);
+                    cx.notify();
+                }
+            }
+            ActiveTab::Startup => {
+                let entries = views::extra_tabs::filtered_startup_entries(
+                    self.startup_entries.as_deref(),
+                    self.extra_search_query.as_ref(),
+                );
+                let current_idx = self.selected_startup_key.as_ref().and_then(|(src, nm)| {
+                    entries
+                        .iter()
+                        .position(|e| e.source == *src && e.name == *nm)
+                });
+                if let Some(next_pos) =
+                    step_selectable_index(entries.len(), current_idx, delta, |_| true)
+                {
+                    let entry = &entries[next_pos];
+                    self.selected_startup_key = Some((entry.source, entry.name.clone()));
+                    self.startup_scroll_handle
+                        .scroll_to_item(next_pos, strategy);
+                    cx.notify();
+                }
+            }
+            ActiveTab::Users => {
+                let s = tr(self.prefs.language);
+                let (_, rows) = views::extra_tabs::visible_user_rows(
+                    &self.snapshot.processes,
+                    &self.snapshot.gpu.per_process_gpu_percent,
+                    self.extra_search_query.as_ref(),
+                    &self.expanded_users,
+                    s.users_unknown,
+                );
+                let current_idx = self.selected_process.and_then(|pk| {
+                    rows.iter().position(|r| match r {
+                        views::extra_tabs::UserDisplayRow::Process(proc_i) => self
+                            .snapshot
+                            .processes
+                            .get(*proc_i)
+                            .is_some_and(|p| p.key() == pk),
+                        _ => false,
+                    })
+                });
+                if let Some(next_pos) = step_selectable_index(rows.len(), current_idx, delta, |i| {
+                    matches!(
+                        rows.get(i),
+                        Some(views::extra_tabs::UserDisplayRow::Process(_))
+                    )
+                }) && let views::extra_tabs::UserDisplayRow::Process(proc_i) = rows[next_pos]
+                    && let Some(proc) = self.snapshot.processes.get(proc_i)
+                {
+                    let pk = proc.key();
+                    let pid = proc.pid;
+                    self.select_process_row(Some(pk), Some(pid), None, None, cx);
+                    self.users_scroll_handle.scroll_to_item(next_pos, strategy);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn on_nav_up(&mut self, _: &NavUp, window: &mut Window, cx: &mut Context<Self>) {
+        self.step_active_list_selection(-1, window, cx);
+    }
+
+    fn on_nav_down(&mut self, _: &NavDown, window: &mut Window, cx: &mut Context<Self>) {
+        self.step_active_list_selection(1, window, cx);
+    }
+
+    fn on_nav_page_up(&mut self, _: &NavPageUp, window: &mut Window, cx: &mut Context<Self>) {
+        let step = Self::page_step_rows(window) as isize;
+        self.step_active_list_selection(-step, window, cx);
+    }
+
+    fn on_nav_page_down(&mut self, _: &NavPageDown, window: &mut Window, cx: &mut Context<Self>) {
+        let step = Self::page_step_rows(window) as isize;
+        self.step_active_list_selection(step, window, cx);
+    }
+
+    fn on_nav_home(&mut self, _: &NavHome, window: &mut Window, cx: &mut Context<Self>) {
+        self.step_active_list_selection(isize::MIN, window, cx);
+    }
+
+    fn on_nav_end(&mut self, _: &NavEnd, window: &mut Window, cx: &mut Context<Self>) {
+        self.step_active_list_selection(isize::MAX, window, cx);
+    }
+
+    fn set_selected_node_expanded(&mut self, want_expanded: bool, cx: &mut Context<Self>) {
+        if self.active_tab != ActiveTab::Processes || self.prefs.less_details {
+            return;
+        }
+        if let Some(gk) = self.selected_group_key.clone() {
+            let currently_expanded = self.expanded_groups.contains(&gk);
+            if currently_expanded != want_expanded {
+                self.toggle_group_expanded(gk, cx);
+            }
+            return;
+        }
+        if self.view_mode == ProcessViewMode::Tree
+            && let Some(pk) = self.selected_process
+        {
+            self.ensure_projected();
+            let has_children = self.projected.rows.iter().any(|r| {
+                matches!(r, ProcessDisplayRow::Process { index, has_children: true, .. }
+                    if self.snapshot.processes.get(*index).is_some_and(|p| p.key() == pk))
+            });
+            if has_children {
+                let is_collapsed = self.collapsed_tree_nodes.contains(&pk);
+                if is_collapsed == want_expanded {
+                    self.toggle_tree_node(pk, cx);
+                }
+            }
+        }
+    }
+
+    fn on_nav_collapse(&mut self, _: &NavCollapse, window: &mut Window, cx: &mut Context<Self>) {
+        if window.has_active_dialog(cx) || window.has_focused_input(cx) {
+            return;
+        }
+        self.set_selected_node_expanded(false, cx);
+    }
+
+    fn on_nav_expand(&mut self, _: &NavExpand, window: &mut Window, cx: &mut Context<Self>) {
+        if window.has_active_dialog(cx) || window.has_focused_input(cx) {
+            return;
+        }
+        self.set_selected_node_expanded(true, cx);
+    }
+
+    fn on_nav_activate(&mut self, _: &NavActivate, window: &mut Window, cx: &mut Context<Self>) {
+        if window.has_active_dialog(cx) || window.has_focused_input(cx) {
+            return;
+        }
+        if self.active_tab == ActiveTab::Processes && !self.prefs.less_details {
+            if let Some(gk) = self.selected_group_key.clone() {
+                self.toggle_group_expanded(gk, cx);
+            } else {
+                self.inspect_selected_process(cx);
+            }
+        } else if matches!(self.active_tab, ActiveTab::Details | ActiveTab::Users)
+            && self.selected_process.is_some()
+        {
+            self.active_tab = ActiveTab::Processes;
+            self.inspect_selected_process(cx);
+        }
+    }
+
+    fn on_copy_selection(
+        &mut self,
+        _: &CopySelection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if window.has_active_dialog(cx) || window.has_focused_input(cx) {
+            return;
+        }
+        let s = tr(self.prefs.language);
+        let summary = match self.active_tab {
+            ActiveTab::Services => {
+                let Some(name) = self.selected_service_name.as_deref() else {
+                    return;
+                };
+                let Some(sv) = self
+                    .services_list
+                    .as_deref()
+                    .unwrap_or(&[])
+                    .iter()
+                    .find(|sv| sv.name == name)
+                else {
+                    return;
+                };
+                let pid_str = sv
+                    .pid
+                    .map(|pid| format!("PID {pid}"))
+                    .unwrap_or_else(|| "—".to_string());
+                format!(
+                    "{} | {} | {:?} | {pid_str}",
+                    sv.name, sv.display_name, sv.state
+                )
+            }
+            ActiveTab::Startup => {
+                let Some((src, name)) = self.selected_startup_key.as_ref() else {
+                    return;
+                };
+                let Some(entry) = self
+                    .startup_entries
+                    .as_deref()
+                    .unwrap_or(&[])
+                    .iter()
+                    .find(|e| e.source == *src && e.name == *name)
+                else {
+                    return;
+                };
+                format!("{} | {} | {}", entry.name, entry.publisher, entry.command)
+            }
+            _ => {
+                let Some(proc) = self.selected_process_info() else {
+                    return;
+                };
+                let path = proc
+                    .metadata
+                    .as_deref()
+                    .and_then(|m| m.exe_path.as_ref())
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| proc.name.clone());
+                format!(
+                    "{} (PID {}) | {} | CPU {:.1}% | MEM {} | {path}",
+                    proc.display_name(),
+                    proc.pid,
+                    status_label_i18n(proc.status, self.prefs.language),
+                    proc.cpu_percent,
+                    format_bytes(proc.memory_private_bytes),
+                )
+            }
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(summary));
+        self.notify_subtle_info(s.notif_copied_process_row, window, cx);
+    }
+
+    fn on_kill_tree_selected(
+        &mut self,
+        _: &KillProcessTreeSelected,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !matches!(
+            self.active_tab,
+            ActiveTab::Processes | ActiveTab::Details | ActiveTab::Users
+        ) || window.has_active_dialog(cx)
+            || window.has_focused_input(cx)
+        {
+            return;
+        }
+        if let Some(proc) = self.selected_process_info().cloned() {
+            self.action_kill_tree(proc.pid, proc.name, window, cx);
+        }
+    }
+
+    fn on_export_current_table(
+        &mut self,
+        _: &ExportCurrentTable,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if window.has_active_dialog(cx) {
+            return;
+        }
+        let scope = match self.active_tab {
+            ActiveTab::Details => ExportScope::Details,
+            ActiveTab::Services => ExportScope::Services,
+            _ => ExportScope::Processes,
+        };
+        self.action_export_table(scope, ExportFormat::Csv, window, cx);
+    }
+
+    fn on_show_shortcuts_help(
+        &mut self,
+        _: &ShowShortcutsHelp,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if window.has_active_dialog(cx) || window.has_focused_input(cx) {
+            return;
+        }
+        self.open_shortcuts_dialog(window, cx);
+    }
+
     /// Renders a clean, well-proportioned 34px operational footer with Less/More details toggle,
     /// live telemetry pills, clickable speed selector, and labeled Pause/Refresh controls.
     fn render_footer(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -4811,22 +6161,30 @@ impl RustMgrApp {
                                 this.cycle_poll_interval(window, cx);
                             })),
                     )
-                    .child(
+                    .child({
+                        let effective_paused = self.effective_paused();
+                        let pause_label = if self.is_paused {
+                            s.resume
+                        } else if self.ctrl_freeze_active {
+                            s.footer_paused_ctrl
+                        } else {
+                            s.pause
+                        };
                         Button::new("footer-pause")
                             .xsmall()
                             .map(|b| {
-                                if self.is_paused {
+                                if effective_paused {
                                     b.warning()
                                 } else {
                                     b.ghost()
                                 }
                             })
-                            .icon(Icon::new(if self.is_paused {
+                            .icon(Icon::new(if effective_paused && self.is_paused {
                                 AppIcon::Play
                             } else {
                                 AppIcon::Pause
                             }))
-                            .label(if self.is_paused { s.resume } else { s.pause })
+                            .label(pause_label)
                             .tooltip(if self.is_paused {
                                 s.resume_tip
                             } else {
@@ -4834,8 +6192,8 @@ impl RustMgrApp {
                             })
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.toggle_pause(cx);
-                            })),
-                    )
+                            }))
+                    })
                     .child(
                         Button::new("footer-refresh")
                             .ghost()
@@ -4880,11 +6238,17 @@ impl Render for RustMgrApp {
                     state.last_y = cur_y;
                 } else {
                     let max_y = f32::from(base.max_offset().height).max(0.0);
-                    let y = state.anim.value().clamp(-max_y, 0.0);
+                    let raw_y = state.anim.value();
+                    let done = !state.anim.is_active() || (raw_y - state.anim.to).abs() < 0.25;
+                    let y = if done {
+                        state.anim.to.clamp(-max_y, 0.0)
+                    } else {
+                        raw_y.clamp(-max_y, 0.0)
+                    };
                     base.set_offset(point(cur.x, px(y)));
                     state.last_written_y = y;
                     state.last_y = y;
-                    if !state.anim.is_active() {
+                    if done {
                         state.active = false;
                     }
                 }
@@ -4894,9 +6258,18 @@ impl Render for RustMgrApp {
         }
 
         // Step 2: Advance phase-locked continuous oscilloscope head and sync cached chart series
-        // once per telemetry sequence when viewing Performance (or at <= 1 FPS in Eco chart mode).
+        // once per telemetry sequence when viewing Performance (or at <= 1 FPS when unfocused / Eco).
+        let window_active = window.is_window_active();
+        self.last_window_active = window_active;
+        if !window_active && self.ctrl_freeze_active {
+            self.ctrl_freeze_active = false;
+            if let Some(pending) = self.pending_snapshot_during_ctrl.take() {
+                self.snapshot = pending;
+                self.projected_dirty = true;
+            }
+        }
         if self.active_tab == ActiveTab::Performance && !self.prefs.less_details {
-            self.advance_chart_scroll();
+            self.advance_chart_scroll(window_active);
             if self.prefs.eco_charts_1fps {
                 if self.perf_chart_cache.sequence == 0
                     || self.last_eco_chart_sync.elapsed() >= Duration::from_millis(950)
@@ -4921,8 +6294,9 @@ impl Render for RustMgrApp {
             }
         }
 
-        // Step 5: Drive short interactive UI transitions at native refresh rate, while pacing
-        // continuous Performance oscilloscope scrolling at 20/10 FPS — or 1 FPS in Eco chart mode.
+        // Step 5: Drive short interactive UI transitions and smooth mouse-wheel scrolling at native
+        // VSync cadence while active (0% idle GPU once complete), while pacing continuous
+        // Performance oscilloscope scrolling at 20/10/1 FPS.
         let any_smooth_scroll = self.smooth_scrolls.iter().any(|s| s.active);
         let need_anim_frame = self.sidebar_width_anim.is_active()
             || self.inspector_anim.is_active()
@@ -4932,10 +6306,13 @@ impl Render for RustMgrApp {
             window.request_animation_frame();
         }
 
-        let need_perf_scroll = self.active_tab == ActiveTab::Performance
-            && !self.prefs.less_details
-            && !self.is_paused
-            && self.snapshot.sequence > 1;
+        let need_perf_scroll = perf_chart_should_animate(
+            window_active,
+            self.active_tab,
+            self.prefs.less_details,
+            self.is_paused,
+            self.snapshot.sequence,
+        );
         if need_perf_scroll && !self.perf_chart_frame_scheduled {
             self.perf_chart_frame_scheduled = true;
             let interval = perf_chart_frame_interval(
@@ -4947,11 +6324,40 @@ impl Render for RustMgrApp {
                 cx.background_executor().timer(interval).await;
                 let _ = this.update(cx, |app, cx| {
                     app.perf_chart_frame_scheduled = false;
-                    if app.active_tab == ActiveTab::Performance
+                    if perf_chart_should_animate(
+                        app.last_window_active,
+                        app.active_tab,
+                        app.prefs.less_details,
+                        app.is_paused,
+                        app.snapshot.sequence,
+                    ) {
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+
+        let need_flash_frame = window_active
+            && self.active_tab == ActiveTab::Processes
+            && !self.prefs.less_details
+            && self.has_active_flashes();
+        if need_flash_frame && !self.flash_anim_frame_scheduled {
+            self.flash_anim_frame_scheduled = true;
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(FLASH_ANIM_INTERVAL).await;
+                let _ = this.update(cx, |app, cx| {
+                    app.flash_anim_frame_scheduled = false;
+                    if app.last_window_active
+                        && app.active_tab == ActiveTab::Processes
                         && !app.prefs.less_details
-                        && !app.is_paused
-                        && app.snapshot.sequence > 1
+                        && app.has_active_flashes()
                     {
+                        app.projected_dirty = true;
+                        cx.notify();
+                    } else if !app.exiting_flashes.is_empty() {
+                        app.exiting_flashes.clear();
+                        app.projected_dirty = true;
                         cx.notify();
                     }
                 });
@@ -5017,6 +6423,26 @@ impl Render for RustMgrApp {
                     .overflow_hidden()
                     .key_context("RustMgr")
                     .track_focus(&self.focus_handle)
+                    .on_modifiers_changed(cx.listener(
+                        |this, ev: &ModifiersChangedEvent, window, cx| {
+                            let freeze = should_ctrl_freeze(
+                                ev.modifiers.control,
+                                ev.modifiers.alt,
+                                window.is_window_active(),
+                                window.has_focused_input(cx),
+                                window.has_active_dialog(cx),
+                                this.active_tab,
+                            );
+                            if freeze != this.ctrl_freeze_active {
+                                if freeze {
+                                    this.ctrl_freeze_active = true;
+                                    cx.notify();
+                                } else {
+                                    this.clear_ctrl_freeze(cx);
+                                }
+                            }
+                        },
+                    ))
                     .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
                         if let Some((col, start_x, start_w)) = this.resizing_column {
                             let new_w = start_w + (f32::from(ev.position.x) - start_x);
@@ -5059,6 +6485,19 @@ impl Render for RustMgrApp {
                     .on_action(cx.listener(Self::on_refresh_now))
                     .on_action(cx.listener(Self::on_toggle_pause))
                     .on_action(cx.listener(Self::on_kill_selected))
+                    .on_action(cx.listener(Self::on_kill_tree_selected))
+                    .on_action(cx.listener(Self::on_copy_selection))
+                    .on_action(cx.listener(Self::on_export_current_table))
+                    .on_action(cx.listener(Self::on_show_shortcuts_help))
+                    .on_action(cx.listener(Self::on_nav_up))
+                    .on_action(cx.listener(Self::on_nav_down))
+                    .on_action(cx.listener(Self::on_nav_page_up))
+                    .on_action(cx.listener(Self::on_nav_page_down))
+                    .on_action(cx.listener(Self::on_nav_home))
+                    .on_action(cx.listener(Self::on_nav_end))
+                    .on_action(cx.listener(Self::on_nav_collapse))
+                    .on_action(cx.listener(Self::on_nav_expand))
+                    .on_action(cx.listener(Self::on_nav_activate))
                     .on_action(cx.listener(Self::on_tab_processes))
                     .on_action(cx.listener(Self::on_tab_performance))
                     .on_action(cx.listener(Self::on_tab_app_history))
@@ -5416,6 +6855,49 @@ mod tests {
         assert!(!footer_shows_uptime(979.0));
         assert!(footer_shows_uptime(980.0));
         assert!(footer_shows_uptime(1260.0));
+
+        assert!(perf_chart_should_animate(
+            true,
+            ActiveTab::Performance,
+            false,
+            false,
+            5
+        ));
+        assert!(!perf_chart_should_animate(
+            false,
+            ActiveTab::Performance,
+            false,
+            false,
+            5
+        ));
+        assert!(!perf_chart_should_animate(
+            true,
+            ActiveTab::Processes,
+            false,
+            false,
+            5
+        ));
+        assert!(!perf_chart_should_animate(
+            true,
+            ActiveTab::Performance,
+            true,
+            false,
+            5
+        ));
+        assert!(!perf_chart_should_animate(
+            true,
+            ActiveTab::Performance,
+            false,
+            true,
+            5
+        ));
+        assert!(!perf_chart_should_animate(
+            true,
+            ActiveTab::Performance,
+            false,
+            false,
+            1
+        ));
     }
 
     #[test]
@@ -5720,5 +7202,113 @@ mod tests {
             window_title_for_elevation(true, Language::Ru),
             "rustmgr (Администратор)"
         );
+    }
+
+    #[test]
+    fn step_selectable_index_skips_headers_and_clamps_bounds() {
+        // Row 0 = header, rows 1..=2 = selectable, row 3 = header, row 4 = selectable, row 5 = exiting.
+        let is_sel = |i: usize| matches!(i, 1 | 2 | 4);
+        assert_eq!(step_selectable_index(6, None, 1, is_sel), Some(1));
+        assert_eq!(step_selectable_index(6, None, -1, is_sel), Some(4));
+        assert_eq!(step_selectable_index(6, Some(2), 1, is_sel), Some(4));
+        assert_eq!(step_selectable_index(6, Some(4), -1, is_sel), Some(2));
+        assert_eq!(step_selectable_index(6, Some(4), 10, is_sel), Some(4));
+        assert_eq!(step_selectable_index(6, Some(1), -10, is_sel), Some(1));
+        assert_eq!(
+            step_selectable_index(6, Some(2), isize::MIN, is_sel),
+            Some(1)
+        );
+        assert_eq!(
+            step_selectable_index(6, Some(1), isize::MAX, is_sel),
+            Some(4)
+        );
+        assert_eq!(step_selectable_index(0, None, 1, |_| true), None);
+    }
+
+    #[test]
+    fn should_ctrl_freeze_requires_active_process_tab_without_inputs_or_dialogs() {
+        assert!(should_ctrl_freeze(
+            true,
+            false,
+            true,
+            false,
+            false,
+            ActiveTab::Processes
+        ));
+        assert!(should_ctrl_freeze(
+            true,
+            false,
+            true,
+            false,
+            false,
+            ActiveTab::Details
+        ));
+        assert!(!should_ctrl_freeze(
+            false,
+            false,
+            true,
+            false,
+            false,
+            ActiveTab::Processes
+        ));
+        assert!(!should_ctrl_freeze(
+            true,
+            true,
+            true,
+            false,
+            false,
+            ActiveTab::Processes
+        ));
+        assert!(!should_ctrl_freeze(
+            true,
+            false,
+            false,
+            false,
+            false,
+            ActiveTab::Processes
+        ));
+        assert!(!should_ctrl_freeze(
+            true,
+            false,
+            true,
+            true,
+            false,
+            ActiveTab::Processes
+        ));
+        assert!(!should_ctrl_freeze(
+            true,
+            false,
+            true,
+            false,
+            true,
+            ActiveTab::Processes
+        ));
+        assert!(!should_ctrl_freeze(
+            true,
+            false,
+            true,
+            false,
+            false,
+            ActiveTab::Performance
+        ));
+    }
+
+    #[test]
+    fn format_tray_tooltip_contains_cpu_ram_and_gpu_percentages() {
+        let mut snap = SystemSnapshot::default();
+        snap.cpu.total_percent = 12.4;
+        snap.memory.usage_percent = 54.6;
+        snap.gpu.overall_percent = 3.2;
+
+        let tip_en = format_tray_tooltip(&snap, Language::En);
+        assert!(tip_en.contains("rustmgr"));
+        assert!(tip_en.contains("CPU 12%"));
+        assert!(tip_en.contains("RAM 55%"));
+        assert!(tip_en.contains("GPU 3%"));
+
+        let tip_ru = format_tray_tooltip(&snap, Language::Ru);
+        assert!(tip_ru.contains("ЦП 12%"));
+        assert!(tip_ru.contains("ОЗУ 55%"));
+        assert!(tip_ru.contains("GPU 3%"));
     }
 }

@@ -11,12 +11,15 @@ use gpui::{
 };
 use gpui_component::animation::cubic_bezier;
 use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::dialog::DialogButtonProps;
 use gpui_component::divider::Divider;
-use gpui_component::scroll::Scrollbar;
+use gpui_component::scroll::{ScrollableElement as _, Scrollbar};
 use gpui_component::switch::Switch;
 use gpui_component::tab::{Tab, TabBar};
 use gpui_component::tooltip::Tooltip;
-use gpui_component::{Disableable as _, Icon, IconName, Sizable as _, h_flex, v_flex};
+use gpui_component::{
+    Disableable as _, Icon, IconName, Sizable as _, WindowExt as _, h_flex, v_flex,
+};
 use sys_core::ifeo::{IfeoStatus, parse_debugger_exe};
 use sys_core::service_ipc::ServiceState as HelperServiceState;
 
@@ -76,12 +79,17 @@ pub fn render_settings_view(
     let entity_group = cx.entity();
     let entity_inspector = cx.entity();
     let entity_less = cx.entity();
+    let entity_lifecycle = cx.entity();
     let entity_reset_cols = cx.entity();
+    let entity_reset_vis = cx.entity();
     let entity_speed = cx.entity();
     let entity_pause = cx.entity();
     let entity_eco_charts = cx.entity();
     let entity_topmost = cx.entity();
     let entity_sidebar = cx.entity();
+    let entity_tray = cx.entity();
+    let entity_min_tray = cx.entity();
+    let entity_remember = cx.entity();
     let entity_uac = cx.entity();
     let entity_integration = cx.entity();
 
@@ -411,19 +419,60 @@ pub fn render_settings_view(
                                     ))
                                     .child(Divider::horizontal().color(p.divider))
                                     .child(setting_row(
+                                        s.settings_highlight_lifecycle,
+                                        s.settings_highlight_lifecycle_desc,
+                                        p,
+                                        Switch::new("settings-highlight-lifecycle")
+                                            .checked(app.prefs.highlight_process_lifecycle)
+                                            .on_click(move |&checked, _, cx| {
+                                                entity_lifecycle.update(cx, |this, cx| {
+                                                    this.set_highlight_process_lifecycle(
+                                                        checked, cx,
+                                                    );
+                                                });
+                                            }),
+                                    ))
+                                    .child(Divider::horizontal().color(p.divider))
+                                    .child(setting_row(
                                         s.settings_reset_columns,
                                         s.settings_reset_columns_desc,
                                         p,
-                                        Button::new("settings-reset-cols-btn")
-                                            .ghost()
-                                            .small()
-                                            .icon(Icon::new(AppIcon::RefreshCw))
-                                            .label(s.settings_reset_btn)
-                                            .on_click(move |_, window, cx| {
-                                                entity_reset_cols.update(cx, |this, cx| {
-                                                    this.reset_all_column_widths(window, cx);
-                                                });
-                                            }),
+                                        h_flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .when(!app.prefs.visible_columns.all_visible(), |el| {
+                                                el.child(
+                                                    Button::new("settings-show-all-cols-btn")
+                                                        .ghost()
+                                                        .small()
+                                                        .icon(Icon::new(AppIcon::Columns))
+                                                        .label(s.settings_show_all_columns_btn)
+                                                        .on_click(move |_, _, cx| {
+                                                            entity_reset_vis.update(
+                                                                cx,
+                                                                |this, cx| {
+                                                                    this.reset_column_visibility(
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            );
+                                                        }),
+                                                )
+                                            })
+                                            .child(
+                                                Button::new("settings-reset-cols-btn")
+                                                    .ghost()
+                                                    .small()
+                                                    .icon(Icon::new(AppIcon::RefreshCw))
+                                                    .label(s.settings_reset_btn)
+                                                    .on_click(move |_, window, cx| {
+                                                        entity_reset_cols.update(cx, |this, cx| {
+                                                            this.reset_all_column_widths(
+                                                                window, cx,
+                                                            );
+                                                        });
+                                                    }),
+                                            ),
                                     )),
                                 )
                             })
@@ -523,6 +572,46 @@ pub fn render_settings_view(
                                     ))
                                     .child(Divider::horizontal().color(p.divider))
                                     .child(setting_row(
+                                        s.settings_tray_icon,
+                                        s.settings_tray_icon_desc,
+                                        p,
+                                        Switch::new("settings-tray-icon-switch")
+                                            .checked(app.prefs.show_tray_icon)
+                                            .on_click(move |&checked, window, cx| {
+                                                entity_tray.update(cx, |this, cx| {
+                                                    this.set_show_tray_icon(checked, window, cx);
+                                                });
+                                            }),
+                                    ))
+                                    .child(Divider::horizontal().color(p.divider))
+                                    .child(setting_row(
+                                        s.settings_minimize_to_tray,
+                                        s.settings_minimize_to_tray_desc,
+                                        p,
+                                        Switch::new("settings-min-tray-switch")
+                                            .disabled(!app.prefs.show_tray_icon)
+                                            .checked(app.prefs.minimize_to_tray)
+                                            .on_click(move |&checked, _, cx| {
+                                                entity_min_tray.update(cx, |this, cx| {
+                                                    this.set_minimize_to_tray(checked, cx);
+                                                });
+                                            }),
+                                    ))
+                                    .child(Divider::horizontal().color(p.divider))
+                                    .child(setting_row(
+                                        s.settings_remember_geometry,
+                                        s.settings_remember_geometry_desc,
+                                        p,
+                                        Switch::new("settings-remember-geo-switch")
+                                            .checked(app.prefs.remember_window_geometry)
+                                            .on_click(move |&checked, _, cx| {
+                                                entity_remember.update(cx, |this, cx| {
+                                                    this.set_remember_window_geometry(checked, cx);
+                                                });
+                                            }),
+                                    ))
+                                    .child(Divider::horizontal().color(p.divider))
+                                    .child(setting_row(
                                         s.settings_uac_title,
                                         if app.is_elevated {
                                             s.settings_uac_elevated_desc
@@ -607,40 +696,11 @@ pub fn render_settings_view(
                                             .grid_cols(shortcuts_grid_cols(column_w))
                                             .gap_x_6()
                                             .gap_y_2()
-                                            .child(shortcut_row(s.sc_search, "Ctrl + F", p))
-                                            .child(shortcut_row(s.sc_run_task, "Ctrl + N", p))
-                                            .child(shortcut_row(
-                                                s.sc_file_lock,
-                                                "Ctrl + Shift + L",
-                                                p,
-                                            ))
-                                            .child(shortcut_row(
-                                                s.sc_uac_elevate,
-                                                "Ctrl + Shift + U",
-                                                p,
-                                            ))
-                                            .child(shortcut_row(
-                                                s.sc_native_taskmgr,
-                                                "Ctrl + Shift + M",
-                                                p,
-                                            ))
-                                            .child(shortcut_row(s.sc_always_on_top, "Ctrl + T", p))
-                                            .child(shortcut_row(s.sc_switch_tabs, "Ctrl + 1..7", p))
-                                            .child(shortcut_row(s.sc_open_settings, "Ctrl + ,", p))
-                                            .child(shortcut_row(s.sc_toggle_sidebar, "Ctrl + B", p))
-                                            .child(shortcut_row(s.sc_pause, "Ctrl + P", p))
-                                            .child(shortcut_row(s.sc_refresh, "F5", p))
-                                            .child(shortcut_row(s.sc_kill, "Delete", p))
-                                            .child(shortcut_row(
-                                                s.sc_cycle_theme,
-                                                "Ctrl + Shift + T",
-                                                p,
-                                            ))
-                                            .child(shortcut_row(
-                                                s.sc_toggle_mode,
-                                                "Ctrl + Shift + D",
-                                                p,
-                                            )),
+                                            .children(
+                                                shortcut_entries(s).into_iter().map(
+                                                    |(label, keys)| shortcut_row(label, keys, p),
+                                                ),
+                                            ),
                                     ),
                                 )
                             })
@@ -1565,6 +1625,88 @@ fn setting_row(
                 ),
         )
         .child(div().flex_shrink_0().child(control))
+}
+
+/// Complete list of localized shortcut descriptions + keycap strings shared between Settings
+/// and the `F1` / `?` Quick Shortcuts modal.
+#[must_use]
+pub(crate) fn shortcut_entries(s: &Strings) -> Vec<(&'static str, &'static str)> {
+    vec![
+        (s.sc_search, "Ctrl + F"),
+        (s.sc_nav_arrows, "↑ / ↓ / PgUp / PgDn"),
+        (s.sc_nav_tree_expand, "← / →"),
+        (s.sc_nav_enter, "Enter"),
+        (s.sc_hold_ctrl, s.sc_key_hold_ctrl),
+        (s.sc_copy_row, "Ctrl + C"),
+        (s.sc_kill, "Delete"),
+        (s.sc_kill_tree, "Shift + Delete"),
+        (s.sc_export, "Ctrl + E"),
+        (s.sc_run_task, "Ctrl + N"),
+        (s.sc_file_lock, "Ctrl + Shift + L"),
+        (s.sc_uac_elevate, "Ctrl + Shift + U"),
+        (s.sc_native_taskmgr, "Ctrl + Shift + M"),
+        (s.sc_always_on_top, "Ctrl + T"),
+        (s.sc_switch_tabs, "Ctrl + 1..7"),
+        (s.sc_open_settings, "Ctrl + ,"),
+        (s.sc_toggle_sidebar, "Ctrl + B"),
+        (s.sc_pause, "Ctrl + P"),
+        (s.sc_refresh, "F5"),
+        (s.sc_cycle_theme, "Ctrl + Shift + T"),
+        (s.sc_toggle_mode, "Ctrl + Shift + D"),
+        (s.sc_shortcuts_help, "F1 / ?"),
+    ]
+}
+
+/// Opens a centered keyboard shortcuts cheatsheet dialog (captured by value; zero `RustMgrApp` read).
+pub(crate) fn show_shortcuts_dialog(
+    palette: ThemePalette,
+    lang: Language,
+    window: &mut Window,
+    cx: &mut gpui::App,
+) {
+    let s = tr(lang);
+    let title = s.shortcuts_dialog_title;
+    let subtitle = s.settings_group_shortcuts_desc;
+    let cancel_lbl = s.dlg_cancel;
+    let entries = shortcut_entries(s);
+
+    window.open_dialog(cx, move |dialog, _, _| {
+        let p = &palette;
+        dialog
+            .title(title)
+            .width(px(620.0))
+            .button_props(DialogButtonProps::default().cancel_text(cancel_lbl))
+            .footer(|_, cancel, window, cx| vec![cancel(window, cx)])
+            .child(
+                v_flex()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(p.text_muted)
+                            .child(subtitle),
+                    )
+                    .child(
+                        div()
+                            .id("shortcuts-dialog-list")
+                            .max_h(px(400.0))
+                            .overflow_y_scrollbar()
+                            .child(
+                                div()
+                                    .pr_3()
+                                    .grid()
+                                    .grid_cols(2)
+                                    .gap_x_5()
+                                    .gap_y_1p5()
+                                    .children(
+                                        entries
+                                            .iter()
+                                            .map(|&(label, keys)| shortcut_row(label, keys, p)),
+                                    ),
+                            ),
+                    ),
+            )
+    });
 }
 
 fn shortcut_row(action: &'static str, keys: &'static str, p: &ThemePalette) -> impl IntoElement {

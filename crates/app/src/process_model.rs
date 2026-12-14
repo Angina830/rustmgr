@@ -7,8 +7,9 @@ use std::cmp::Ordering;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use sys_core::process::{
-    ProcessCategory, ProcessInfo, ProcessKey, ProcessSearcher, ProcessSortColumn, SearchMatchField,
-    SortDirection, build_flat_view, build_grouped_view, build_tree_view, process_group_key,
+    ProcessCategory, ProcessInfo, ProcessKey, ProcessSearcher, ProcessSortColumn, ProcessStatus,
+    SearchMatchField, SortDirection, build_flat_view, build_grouped_view, build_tree_view,
+    process_group_key,
 };
 
 use crate::i18n::{Language, tr};
@@ -39,12 +40,83 @@ impl ProcessViewMode {
     pub const ALL: [Self; 3] = [Self::Grouped, Self::Flat, Self::Tree];
 
     #[must_use]
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::Grouped => "grouped",
+            Self::Flat => "flat",
+            Self::Tree => "tree",
+        }
+    }
+
+    #[must_use]
+    pub fn from_slug(slug: &str) -> Option<Self> {
+        match slug {
+            "grouped" => Some(Self::Grouped),
+            "flat" => Some(Self::Flat),
+            "tree" => Some(Self::Tree),
+            _ => None,
+        }
+    }
+
+    #[must_use]
     pub const fn label_i18n(self, lang: Language) -> &'static str {
         let s = tr(lang);
         match self {
             Self::Grouped => s.view_grouped,
             Self::Flat => s.view_flat,
             Self::Tree => s.view_tree,
+        }
+    }
+}
+
+/// Compact one-click process filter shown as a funnel dropdown beside the search box.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ProcessQuickFilter {
+    #[default]
+    All,
+    ActiveCpu,
+    Suspended,
+    EcoMode,
+    Elevated,
+}
+
+impl ProcessQuickFilter {
+    pub const ALL: [Self; 5] = [
+        Self::All,
+        Self::ActiveCpu,
+        Self::Suspended,
+        Self::EcoMode,
+        Self::Elevated,
+    ];
+
+    /// Minimum CPU percentage for the `Active CPU` quick filter.
+    pub const ACTIVE_CPU_MIN_PERCENT: f32 = 0.5;
+
+    #[must_use]
+    pub fn matches(self, proc: &ProcessInfo) -> bool {
+        match self {
+            Self::All => true,
+            Self::ActiveCpu => proc.cpu_percent >= Self::ACTIVE_CPU_MIN_PERCENT,
+            Self::Suspended => proc.status == ProcessStatus::Suspended,
+            Self::EcoMode => proc.status == ProcessStatus::EfficiencyMode,
+            Self::Elevated => proc.is_elevated == Some(true),
+        }
+    }
+
+    #[must_use]
+    pub const fn is_active(self) -> bool {
+        !matches!(self, Self::All)
+    }
+
+    #[must_use]
+    pub const fn label_i18n(self, lang: Language) -> &'static str {
+        let s = tr(lang);
+        match self {
+            Self::All => s.filter_all,
+            Self::ActiveCpu => s.filter_active_cpu,
+            Self::Suspended => s.filter_suspended,
+            Self::EcoMode => s.filter_eco_mode,
+            Self::Elevated => s.filter_elevated,
         }
     }
 }
@@ -91,6 +163,12 @@ pub enum ProcessDisplayRow {
         /// Parent group key when rendered as an expanded child in Grouped view.
         parent_group: Option<String>,
     },
+    /// Ghost row briefly highlighting a recently terminated process while it fades out.
+    Exiting {
+        proc: Box<ProcessInfo>,
+        /// Remaining visibility fraction (`1.0` just exited -> `0.0` faded out).
+        fade: f32,
+    },
 }
 
 /// Summary of the projected process rows for status badges and counters.
@@ -111,6 +189,10 @@ pub struct ProcessProjectionInput<'a> {
     pub search_query: &'a str,
     /// Optional set of PIDs matching a `:PORT` / `port:PORT` search query (resolved off-UI).
     pub port_match_pids: Option<&'a FxHashSet<u32>>,
+    /// Compact quick filter applied across all process views.
+    pub quick_filter: ProcessQuickFilter,
+    /// Recently terminated process snapshots fading out `(snapshot, fade 0.0..=1.0)`.
+    pub exiting_rows: &'a [(ProcessInfo, f32)],
     pub expanded_groups: &'a FxHashSet<String>,
     /// Active expand/collapse animation progress (`0.0..=1.0`) per group key.
     pub group_anim_progress: &'a FxHashMap<String, f32>,
@@ -293,6 +375,8 @@ pub fn project_process_rows(
         sort_direction,
         search_query,
         port_match_pids,
+        quick_filter,
+        exiting_rows,
         expanded_groups,
         group_anim_progress,
         collapsed_tree_nodes,
@@ -301,10 +385,17 @@ pub fn project_process_rows(
         pinned_anchor,
     } = input;
 
-    let visible_total = if exclude_idle_process {
+    let unexcluded_total = if exclude_idle_process {
         processes.iter().filter(|p| p.pid != 0).count()
     } else {
         processes.len()
+    };
+    let row_matches_filter =
+        |p: &ProcessInfo| (!exclude_idle_process || p.pid != 0) && quick_filter.matches(p);
+    let filtered_total = if quick_filter.is_active() {
+        processes.iter().filter(|p| row_matches_filter(p)).count()
+    } else {
+        unexcluded_total
     };
     let trimmed = search_query.trim();
 
@@ -313,7 +404,7 @@ pub fn project_process_rows(
         let matches = searcher.search_with_ports(processes, trimmed, port_match_pids);
         let rows: Vec<ProcessDisplayRow> = matches
             .into_iter()
-            .filter(|m| !exclude_idle_process || processes.get(m.index).is_some_and(|p| p.pid != 0))
+            .filter(|m| processes.get(m.index).is_some_and(row_matches_filter))
             .map(|m| ProcessDisplayRow::Process {
                 index: m.index,
                 depth: 0,
@@ -328,7 +419,7 @@ pub fn project_process_rows(
         return ProjectedProcessList {
             rows,
             matched_process_count,
-            total_process_count: visible_total,
+            total_process_count: unexcluded_total,
         };
     }
 
@@ -349,8 +440,8 @@ pub fn project_process_rows(
                     idx
                 }
             };
-            if exclude_idle_process {
-                indices.retain(|&idx| processes[idx].pid != 0);
+            if exclude_idle_process || quick_filter.is_active() {
+                indices.retain(|&idx| row_matches_filter(&processes[idx]));
             }
 
             if group_by_type {
@@ -363,7 +454,7 @@ pub fn project_process_rows(
                     ProcessCategory::Background,
                     ProcessCategory::Windows,
                 ];
-                let mut out = Vec::with_capacity(visible_total + 3);
+                let mut out = Vec::with_capacity(filtered_total + 3);
                 for (slot, cat) in cats.into_iter().enumerate() {
                     let list = &buckets[slot];
                     if list.is_empty() {
@@ -410,10 +501,35 @@ pub fn project_process_rows(
             let mut groups: Vec<_> = build_grouped_view(processes, core_col, sort_direction)
                 .into_iter()
                 .filter_map(|mut group| {
-                    if exclude_idle_process {
-                        group.member_indices.retain(|&idx| processes[idx].pid != 0);
+                    let before_len = group.member_indices.len();
+                    if exclude_idle_process || quick_filter.is_active() {
+                        group
+                            .member_indices
+                            .retain(|&idx| row_matches_filter(&processes[idx]));
                         if group.member_indices.is_empty() {
                             return None;
+                        }
+                        if quick_filter.is_active() && group.member_indices.len() != before_len {
+                            group.total_cpu_percent = group
+                                .member_indices
+                                .iter()
+                                .map(|&idx| processes[idx].cpu_percent)
+                                .sum();
+                            group.total_memory_private_bytes = group
+                                .member_indices
+                                .iter()
+                                .map(|&idx| processes[idx].memory_private_bytes)
+                                .sum();
+                            group.total_disk_bytes_per_sec = group
+                                .member_indices
+                                .iter()
+                                .map(|&idx| processes[idx].disk_total_bytes_per_sec())
+                                .sum();
+                            group.total_threads = group
+                                .member_indices
+                                .iter()
+                                .map(|&idx| processes[idx].thread_count)
+                                .sum();
                         }
                     }
                     if sort_column == UiSortColumn::Gpu {
@@ -548,12 +664,49 @@ pub fn project_process_rows(
                     build_tree_rows_by_gpu(processes, per_process_gpu, sort_direction)
                 }
             };
+
+            // Preserve ancestor chain when a quick filter matches child processes in Tree view.
+            let tree_keep: Option<Vec<bool>> = if quick_filter.is_active() {
+                let mut keep: Vec<bool> = tree
+                    .iter()
+                    .map(|&(index, _, _)| row_matches_filter(&processes[index]))
+                    .collect();
+                let mut parent_pos: Vec<Option<usize>> = vec![None; tree.len()];
+                let mut depth_stack: Vec<(usize, usize)> = Vec::new();
+                for (pos, &(_, depth, _)) in tree.iter().enumerate() {
+                    while let Some(&(_, d)) = depth_stack.last() {
+                        if d >= depth {
+                            depth_stack.pop();
+                        } else {
+                            break;
+                        }
+                    }
+                    if depth > 0 {
+                        parent_pos[pos] = depth_stack.last().map(|&(p, _)| p);
+                    }
+                    depth_stack.push((pos, depth));
+                }
+                for pos in (0..tree.len()).rev() {
+                    if keep[pos]
+                        && let Some(p) = parent_pos[pos]
+                    {
+                        keep[p] = true;
+                    }
+                }
+                Some(keep)
+            } else {
+                None
+            };
+
             let mut out = Vec::with_capacity(tree.len());
             let mut hidden_below_depth: Option<usize> = None;
 
-            for (index, depth, child_count) in tree {
+            for (pos, (index, depth, child_count)) in tree.into_iter().enumerate() {
                 let proc = &processes[index];
                 if exclude_idle_process && proc.pid == 0 {
+                    continue;
+                }
+                if tree_keep.as_ref().is_some_and(|keep| !keep[pos]) {
                     continue;
                 }
                 if let Some(cut_depth) = hidden_below_depth {
@@ -593,10 +746,19 @@ pub fn project_process_rows(
         }
     }
 
+    for (exited_proc, fade) in exiting_rows {
+        if *fade > 0.0 && row_matches_filter(exited_proc) {
+            rows.push(ProcessDisplayRow::Exiting {
+                proc: Box::new(exited_proc.clone()),
+                fade: fade.clamp(0.0, 1.0),
+            });
+        }
+    }
+
     ProjectedProcessList {
         rows,
-        matched_process_count: visible_total,
-        total_process_count: visible_total,
+        matched_process_count: filtered_total,
+        total_process_count: unexcluded_total,
     }
 }
 
@@ -876,7 +1038,6 @@ const fn category_slot(category: ProcessCategory) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sys_core::process::ProcessStatus;
 
     fn mock_proc(
         pid: u32,
@@ -911,6 +1072,7 @@ mod tests {
             has_visible_window: category == ProcessCategory::App,
             category,
             username: None,
+            is_elevated: None,
             metadata: None,
         }
     }
@@ -948,6 +1110,8 @@ mod tests {
                 sort_direction: SortDirection::Descending,
                 search_query: "",
                 port_match_pids: None,
+                quick_filter: ProcessQuickFilter::All,
+                exiting_rows: &[],
                 expanded_groups: &expanded,
                 group_anim_progress: &anims,
                 collapsed_tree_nodes: &collapsed,
@@ -988,6 +1152,8 @@ mod tests {
                 sort_direction: SortDirection::Descending,
                 search_query: "",
                 port_match_pids: None,
+                quick_filter: ProcessQuickFilter::All,
+                exiting_rows: &[],
                 expanded_groups: &expanded,
                 group_anim_progress: &anims,
                 collapsed_tree_nodes: &collapsed,
@@ -1028,6 +1194,8 @@ mod tests {
                 sort_direction: SortDirection::Descending,
                 search_query: "",
                 port_match_pids: None,
+                quick_filter: ProcessQuickFilter::All,
+                exiting_rows: &[],
                 expanded_groups: &expanded,
                 group_anim_progress: &anims,
                 collapsed_tree_nodes: &collapsed,
@@ -1068,6 +1236,8 @@ mod tests {
                 sort_direction: SortDirection::Descending,
                 search_query: "",
                 port_match_pids: None,
+                quick_filter: ProcessQuickFilter::All,
+                exiting_rows: &[],
                 expanded_groups: &expanded,
                 group_anim_progress: &anims,
                 collapsed_tree_nodes: &collapsed,
@@ -1111,6 +1281,8 @@ mod tests {
                 sort_direction: SortDirection::Descending,
                 search_query: "",
                 port_match_pids: None,
+                quick_filter: ProcessQuickFilter::All,
+                exiting_rows: &[],
                 expanded_groups: &expanded,
                 group_anim_progress: &anims,
                 collapsed_tree_nodes: &collapsed,
@@ -1146,6 +1318,8 @@ mod tests {
                 sort_direction: SortDirection::Descending,
                 search_query: "",
                 port_match_pids: None,
+                quick_filter: ProcessQuickFilter::All,
+                exiting_rows: &[],
                 expanded_groups: &FxHashSet::default(),
                 group_anim_progress: &anims,
                 collapsed_tree_nodes: &collapsed,
@@ -1199,6 +1373,8 @@ mod tests {
                 sort_direction: SortDirection::Ascending,
                 search_query: "",
                 port_match_pids: None,
+                quick_filter: ProcessQuickFilter::All,
+                exiting_rows: &[],
                 expanded_groups: &expanded,
                 group_anim_progress: &anims,
                 collapsed_tree_nodes: &collapsed,
@@ -1234,6 +1410,8 @@ mod tests {
                 sort_direction: SortDirection::Descending,
                 search_query: ":3000",
                 port_match_pids: Some(&port_pids),
+                quick_filter: ProcessQuickFilter::All,
+                exiting_rows: &[],
                 expanded_groups: &expanded,
                 group_anim_progress: &anims,
                 collapsed_tree_nodes: &collapsed,
@@ -1295,6 +1473,8 @@ mod tests {
                 sort_direction: SortDirection::Descending,
                 search_query: "",
                 port_match_pids: None,
+                quick_filter: ProcessQuickFilter::All,
+                exiting_rows: &[],
                 expanded_groups: &wrong_expanded,
                 group_anim_progress: &anims,
                 collapsed_tree_nodes: &collapsed,
@@ -1321,6 +1501,8 @@ mod tests {
                 sort_direction: SortDirection::Descending,
                 search_query: "",
                 port_match_pids: None,
+                quick_filter: ProcessQuickFilter::All,
+                exiting_rows: &[],
                 expanded_groups: &expanded,
                 group_anim_progress: &anims,
                 collapsed_tree_nodes: &collapsed,
@@ -1339,6 +1521,129 @@ mod tests {
                 depth: 1,
                 ..
             }
+        ));
+    }
+
+    #[test]
+    fn quick_filters_and_exiting_rows_project_across_views() {
+        let mut active = mock_proc(10, 1, 1, "active.exe", ProcessCategory::App, 4.2);
+        active.is_elevated = Some(true);
+
+        let mut suspended = mock_proc(20, 10, 2, "suspended.exe", ProcessCategory::App, 0.0);
+        suspended.status = ProcessStatus::Suspended;
+
+        let mut eco = mock_proc(30, 1, 3, "eco.exe", ProcessCategory::Background, 0.2);
+        eco.status = ProcessStatus::EfficiencyMode;
+
+        let mut exited = mock_proc(40, 1, 4, "gone.exe", ProcessCategory::App, 2.0);
+        exited.is_elevated = Some(true);
+
+        let procs = vec![active, suspended, eco];
+        let gpu = FxHashMap::default();
+        let mut searcher = ProcessSearcher::new();
+        let expanded = FxHashSet::default();
+        let anims = FxHashMap::default();
+        let collapsed = FxHashSet::default();
+        let exiting = vec![(exited, 0.65)];
+
+        let run_flat = |filter: ProcessQuickFilter, searcher: &mut ProcessSearcher| {
+            project_process_rows(
+                ProcessProjectionInput {
+                    processes: &procs,
+                    per_process_gpu: &gpu,
+                    view_mode: ProcessViewMode::Flat,
+                    sort_column: UiSortColumn::Core(ProcessSortColumn::Pid),
+                    sort_direction: SortDirection::Ascending,
+                    search_query: "",
+                    port_match_pids: None,
+                    quick_filter: filter,
+                    exiting_rows: &exiting,
+                    expanded_groups: &expanded,
+                    group_anim_progress: &anims,
+                    collapsed_tree_nodes: &collapsed,
+                    group_by_type: false,
+                    exclude_idle_process: true,
+                    pinned_anchor: None,
+                },
+                searcher,
+            )
+        };
+
+        // `All` shows 3 live + 1 Exiting ghost row.
+        let all = run_flat(ProcessQuickFilter::All, &mut searcher);
+        assert_eq!(all.matched_process_count, 3);
+        assert_eq!(all.total_process_count, 3);
+        assert_eq!(all.rows.len(), 4);
+        assert!(matches!(
+            all.rows[3],
+            ProcessDisplayRow::Exiting { fade, .. } if (fade - 0.65).abs() < 0.01
+        ));
+
+        // `ActiveCpu`: matches `active.exe` + `gone.exe` (both >= 0.5%).
+        let active_cpu = run_flat(ProcessQuickFilter::ActiveCpu, &mut searcher);
+        assert_eq!(active_cpu.matched_process_count, 1);
+        assert_eq!(active_cpu.total_process_count, 3);
+        assert_eq!(active_cpu.rows.len(), 2);
+
+        // `Suspended`: only `suspended.exe`; `gone.exe` does not match Suspended.
+        let susp = run_flat(ProcessQuickFilter::Suspended, &mut searcher);
+        assert_eq!(susp.matched_process_count, 1);
+        assert_eq!(susp.rows.len(), 1);
+        assert!(matches!(
+            susp.rows[0],
+            ProcessDisplayRow::Process { index: 1, .. }
+        ));
+
+        // `EcoMode`: only `eco.exe`.
+        let eco_proj = run_flat(ProcessQuickFilter::EcoMode, &mut searcher);
+        assert_eq!(eco_proj.matched_process_count, 1);
+        assert_eq!(eco_proj.rows.len(), 1);
+        assert!(matches!(
+            eco_proj.rows[0],
+            ProcessDisplayRow::Process { index: 2, .. }
+        ));
+
+        // `Elevated`: matches `active.exe` + elevated `gone.exe`.
+        let elev_proj = run_flat(ProcessQuickFilter::Elevated, &mut searcher);
+        assert_eq!(elev_proj.matched_process_count, 1);
+        assert_eq!(elev_proj.rows.len(), 2);
+
+        // Tree view preserves ancestor (`active.exe`, pid 10) when child (`suspended.exe`, pid 20) matches!
+        let tree_susp = project_process_rows(
+            ProcessProjectionInput {
+                processes: &procs,
+                per_process_gpu: &gpu,
+                view_mode: ProcessViewMode::Tree,
+                sort_column: UiSortColumn::Core(ProcessSortColumn::Pid),
+                sort_direction: SortDirection::Ascending,
+                search_query: "",
+                port_match_pids: None,
+                quick_filter: ProcessQuickFilter::Suspended,
+                exiting_rows: &[],
+                expanded_groups: &expanded,
+                group_anim_progress: &anims,
+                collapsed_tree_nodes: &collapsed,
+                group_by_type: false,
+                exclude_idle_process: true,
+                pinned_anchor: None,
+            },
+            &mut searcher,
+        );
+        assert_eq!(tree_susp.rows.len(), 2);
+        assert!(matches!(
+            (&tree_susp.rows[0], &tree_susp.rows[1]),
+            (
+                ProcessDisplayRow::Process {
+                    index: 0,
+                    depth: 0,
+                    ..
+                },
+                ProcessDisplayRow::Process {
+                    index: 1,
+                    depth: 1,
+                    ..
+                }
+            )
         ));
     }
 }

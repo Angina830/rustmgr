@@ -1,4 +1,4 @@
-﻿//! Multi-theme visual system: **Strict UI (Antigravity)** and refreshed
+//! Multi-theme visual system: **Strict UI (Antigravity)** and refreshed
 //! **Windows Task Manager+**, each crafted in both Dark and Light modes,
 //! synchronized directly into `gpui_component::Theme` and persisted to JSON.
 
@@ -147,10 +147,161 @@ impl ProcessColumnWidths {
         self.threads = self.threads.clamp(52.0, 140.0);
     }
 
-    /// Total width of all fixed numeric columns (excluding `name`).
+    /// Total width of currently visible fixed numeric columns (excluding `name`).
     #[must_use]
-    pub fn fixed_columns_sum(&self) -> f32 {
-        self.pid + self.status + self.cpu + self.memory + self.disk + self.gpu + self.threads
+    pub fn visible_fixed_sum(&self, vis: ProcessColumnVisibility) -> f32 {
+        (if vis.pid { self.pid } else { 0.0 })
+            + (if vis.status { self.status } else { 0.0 })
+            + (if vis.cpu { self.cpu } else { 0.0 })
+            + (if vis.memory { self.memory } else { 0.0 })
+            + (if vis.disk { self.disk } else { 0.0 })
+            + (if vis.gpu { self.gpu } else { 0.0 })
+            + (if vis.threads { self.threads } else { 0.0 })
+    }
+}
+
+/// Persisted visibility toggles for optional Processes table columns (`Name` is always shown).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProcessColumnVisibility {
+    #[serde(default = "default_true")]
+    pub pid: bool,
+    #[serde(default = "default_true")]
+    pub status: bool,
+    #[serde(default = "default_true")]
+    pub cpu: bool,
+    #[serde(default = "default_true")]
+    pub memory: bool,
+    #[serde(default = "default_true")]
+    pub disk: bool,
+    #[serde(default = "default_true")]
+    pub gpu: bool,
+    #[serde(default = "default_true")]
+    pub threads: bool,
+}
+
+impl Default for ProcessColumnVisibility {
+    fn default() -> Self {
+        Self {
+            pid: true,
+            status: true,
+            cpu: true,
+            memory: true,
+            disk: true,
+            gpu: true,
+            threads: true,
+        }
+    }
+}
+
+impl ProcessColumnVisibility {
+    #[must_use]
+    pub const fn all_visible(self) -> bool {
+        self.pid && self.status && self.cpu && self.memory && self.disk && self.gpu && self.threads
+    }
+}
+
+/// Persisted window position, size, and maximized state (in logical pixels).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SavedWindowGeometry {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub maximized: bool,
+}
+
+impl Default for SavedWindowGeometry {
+    fn default() -> Self {
+        Self {
+            x: 80.0,
+            y: 60.0,
+            width: 1260.0,
+            height: 800.0,
+            maximized: false,
+        }
+    }
+}
+
+impl Eq for SavedWindowGeometry {}
+
+/// Clamps saved window bounds against active display rectangles `(x, y, width, height)`
+/// so a disconnected secondary monitor never strands the window off-screen.
+#[must_use]
+pub fn clamp_window_geometry(
+    saved: SavedWindowGeometry,
+    displays: &[(f32, f32, f32, f32)],
+) -> SavedWindowGeometry {
+    const MIN_W: f32 = 860.0;
+    const MIN_H: f32 = 460.0;
+    const DEFAULT_W: f32 = 1260.0;
+    const DEFAULT_H: f32 = 800.0;
+
+    let finite = saved.x.is_finite()
+        && saved.y.is_finite()
+        && saved.width.is_finite()
+        && saved.height.is_finite();
+
+    if displays.is_empty() {
+        return SavedWindowGeometry {
+            x: if finite { saved.x } else { 80.0 },
+            y: if finite { saved.y } else { 60.0 },
+            width: if finite {
+                saved.width.max(MIN_W)
+            } else {
+                DEFAULT_W
+            },
+            height: if finite {
+                saved.height.max(MIN_H)
+            } else {
+                DEFAULT_H
+            },
+            maximized: saved.maximized,
+        };
+    }
+
+    let width = if finite {
+        saved.width.max(MIN_W)
+    } else {
+        DEFAULT_W
+    };
+    let height = if finite {
+        saved.height.max(MIN_H)
+    } else {
+        DEFAULT_H
+    };
+
+    if finite {
+        // Accept any display where at least 120x60px is visible and the top titlebar is reachable.
+        for &(dx, dy, dw, dh) in displays {
+            let w = width.min(dw.max(MIN_W));
+            let h = height.min(dh.max(MIN_H));
+            let overlap_x = (saved.x + w).min(dx + dw) - saved.x.max(dx);
+            let overlap_y = (saved.y + h).min(dy + dh) - saved.y.max(dy);
+            let titlebar_visible = saved.y >= dy - 8.0 && saved.y <= dy + dh - 40.0;
+            if overlap_x >= 120.0 && overlap_y >= 60.0 && titlebar_visible {
+                return SavedWindowGeometry {
+                    x: saved.x.clamp(dx - (w - 120.0), dx + dw - 120.0),
+                    y: saved.y.clamp(dy, (dy + dh - 60.0).max(dy)),
+                    width: w,
+                    height: h,
+                    maximized: saved.maximized,
+                };
+            }
+        }
+    }
+
+    // Fallback: center cleanly on the primary display.
+    let (dx, dy, dw, dh) = displays[0];
+    let w = width.min(dw.max(MIN_W));
+    let h = height.min(dh.max(MIN_H));
+    SavedWindowGeometry {
+        x: dx + ((dw - w) * 0.5).max(0.0),
+        y: dy + ((dh - h) * 0.5).max(0.0),
+        width: w,
+        height: h,
+        maximized: saved.maximized,
     }
 }
 
@@ -188,9 +339,33 @@ pub struct AppPreferences {
     /// Pace Performance graphs to 1 FPS (1000ms) with snapped updates to save CPU/GPU power.
     #[serde(default)]
     pub eco_charts_1fps: bool,
+    /// Display a persistent system tray icon with live CPU/RAM/GPU tooltip.
+    #[serde(default = "default_true")]
+    pub show_tray_icon: bool,
+    /// Hide window to the system tray instead of taskbar when minimized.
+    #[serde(default)]
+    pub minimize_to_tray: bool,
+    /// Briefly highlight newly spawned and exited process rows (Process Hacker style).
+    #[serde(default = "default_true")]
+    pub highlight_process_lifecycle: bool,
+    /// Remember window geometry, maximized state, active tab, and process view mode across launches.
+    #[serde(default = "default_true")]
+    pub remember_window_geometry: bool,
+    /// Last saved window geometry.
+    #[serde(default)]
+    pub window_geometry: Option<SavedWindowGeometry>,
+    /// Last active workspace tab slug (`"processes"`, `"performance"`, ...).
+    #[serde(default)]
+    pub last_tab_slug: Option<String>,
+    /// Last active process view mode (`"grouped"`, `"flat"`, `"tree"`).
+    #[serde(default)]
+    pub last_view_mode: Option<String>,
     /// User-customized resizable process table column widths.
     #[serde(default)]
     pub column_widths: ProcessColumnWidths,
+    /// Optional column visibility toggles for the Processes table.
+    #[serde(default)]
+    pub visible_columns: ProcessColumnVisibility,
 }
 
 impl Default for AppPreferences {
@@ -206,7 +381,15 @@ impl Default for AppPreferences {
             always_on_top: false,
             less_details: false,
             eco_charts_1fps: false,
+            show_tray_icon: true,
+            minimize_to_tray: false,
+            highlight_process_lifecycle: true,
+            remember_window_geometry: true,
+            window_geometry: None,
+            last_tab_slug: None,
+            last_view_mode: None,
             column_widths: ProcessColumnWidths::default(),
+            visible_columns: ProcessColumnVisibility::default(),
         }
     }
 }
@@ -816,15 +999,33 @@ mod tests {
             always_on_top: true,
             less_details: true,
             eco_charts_1fps: true,
+            show_tray_icon: false,
+            minimize_to_tray: true,
+            highlight_process_lifecycle: false,
+            remember_window_geometry: false,
+            window_geometry: Some(SavedWindowGeometry {
+                x: 100.0,
+                y: 80.0,
+                width: 1180.0,
+                height: 760.0,
+                maximized: true,
+            }),
+            last_tab_slug: Some("performance".to_string()),
+            last_view_mode: Some("tree".to_string()),
             column_widths: ProcessColumnWidths {
                 name: 340.0,
                 ..ProcessColumnWidths::default()
+            },
+            visible_columns: ProcessColumnVisibility {
+                threads: false,
+                ..ProcessColumnVisibility::default()
             },
         };
         custom.save_to(&path).expect("save preferences");
         assert_eq!(AppPreferences::load_from(&path), custom);
 
-        // Legacy JSON referencing removed `"LiquidGlass"` migrates cleanly to `Antigravity`.
+        // Legacy JSON referencing removed `"LiquidGlass"` migrates cleanly to `Antigravity`
+        // with all new QoL fields receiving safe defaults.
         let legacy = r#"{"theme":{"style":"LiquidGlass","mode":"Dark"},"poll_interval_ms":2000}"#;
         fs::write(&path, legacy).expect("write legacy json");
         let loaded = AppPreferences::load_from(&path);
@@ -833,6 +1034,11 @@ mod tests {
         assert!(loaded.keep_selected_in_place);
         assert!(loaded.group_by_type);
         assert!(loaded.show_process_inspector);
+        assert!(loaded.show_tray_icon);
+        assert!(!loaded.minimize_to_tray);
+        assert!(loaded.highlight_process_lifecycle);
+        assert!(loaded.remember_window_geometry);
+        assert_eq!(loaded.visible_columns, ProcessColumnVisibility::default());
         assert!(!loaded.eco_charts_1fps);
 
         let with_bom = format!("\u{FEFF}{}", serde_json::to_string(&custom).unwrap());
@@ -843,6 +1049,58 @@ mod tests {
         assert_eq!(AppPreferences::load_from(&path), AppPreferences::default());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn window_geometry_clamping_and_visible_column_widths_behave_safely() {
+        let displays = [(0.0, 0.0, 1920.0, 1080.0)];
+
+        // Valid bounds stay intact (subject to minimum sizes).
+        let ok = clamp_window_geometry(
+            SavedWindowGeometry {
+                x: 150.0,
+                y: 90.0,
+                width: 1100.0,
+                height: 700.0,
+                maximized: false,
+            },
+            &displays,
+        );
+        assert_eq!(ok.x, 150.0);
+        assert_eq!(ok.width, 1100.0);
+
+        // Off-screen monitor coordinates snap cleanly back onto the primary display.
+        let offscreen = clamp_window_geometry(
+            SavedWindowGeometry {
+                x: 3200.0,
+                y: -500.0,
+                width: 500.0,
+                height: 300.0,
+                maximized: true,
+            },
+            &displays,
+        );
+        assert!(offscreen.x >= 0.0 && offscreen.x < 1920.0);
+        assert!(offscreen.y >= 0.0 && offscreen.y < 1080.0);
+        assert_eq!(offscreen.width, 860.0);
+        assert_eq!(offscreen.height, 460.0);
+        assert!(offscreen.maximized);
+
+        let w = ProcessColumnWidths::default();
+        let all_vis = ProcessColumnVisibility::default();
+        let full_sum = w.pid + w.status + w.cpu + w.memory + w.disk + w.gpu + w.threads;
+        assert_eq!(w.visible_fixed_sum(all_vis), full_sum);
+        assert!(all_vis.all_visible());
+        let no_threads = ProcessColumnVisibility {
+            threads: false,
+            gpu: false,
+            ..all_vis
+        };
+        assert!(!no_threads.all_visible());
+        assert_eq!(
+            w.visible_fixed_sum(no_threads),
+            full_sum - w.threads - w.gpu
+        );
     }
 
     #[test]

@@ -11,6 +11,11 @@ use gpui_component::IconNamed;
 const FONT_INTER: &[u8] = include_bytes!("../assets/fonts/Inter.ttf");
 /// Embedded variable `JetBrains Mono` typeface for technical identifiers (PID, paths).
 const FONT_JETBRAINS_MONO: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono.ttf");
+/// Embedded crisp 64x64 application brand mark PNG for UI chrome (title bar, dialogs).
+const APP_ICON_PNG: &[u8] = include_bytes!("../assets/icons/rustmgr_64.png");
+
+/// Asset path for the embedded application icon PNG served by [`AppAssets`].
+pub const APP_ICON_PNG_PATH: &str = "rustmgr/app-icon.png";
 
 /// Primary UI font family name registered via [`register_embedded_fonts`].
 pub const UI_FONT_FAMILY: &str = "Inter";
@@ -63,14 +68,18 @@ pub enum AppIcon {
     Activity,
     AppWindow,
     Clock,
+    Columns,
     Cpu,
+    Download,
     FileLock,
+    Filter,
     FolderTree,
     Gauge,
     Globe,
     Gpu,
     HardDrive,
     KeyRound,
+    Keyboard,
     Layers,
     Leaf,
     List,
@@ -96,18 +105,22 @@ pub enum AppIcon {
 }
 
 impl AppIcon {
-    pub const ALL: [Self; 33] = [
+    pub const ALL: [Self; 37] = [
         Self::Activity,
         Self::AppWindow,
         Self::Clock,
+        Self::Columns,
         Self::Cpu,
+        Self::Download,
         Self::FileLock,
+        Self::Filter,
         Self::FolderTree,
         Self::Gauge,
         Self::Globe,
         Self::Gpu,
         Self::HardDrive,
         Self::KeyRound,
+        Self::Keyboard,
         Self::Layers,
         Self::Leaf,
         Self::List,
@@ -139,14 +152,18 @@ impl IconNamed for AppIcon {
             Self::Activity => "rustmgr/activity.svg",
             Self::AppWindow => "rustmgr/app-window.svg",
             Self::Clock => "rustmgr/clock.svg",
+            Self::Columns => "rustmgr/columns.svg",
             Self::Cpu => "rustmgr/cpu.svg",
+            Self::Download => "rustmgr/download.svg",
             Self::FileLock => "rustmgr/file-lock.svg",
+            Self::Filter => "rustmgr/filter.svg",
             Self::FolderTree => "rustmgr/folder-tree.svg",
             Self::Gauge => "rustmgr/gauge.svg",
             Self::Globe => "rustmgr/globe.svg",
             Self::Gpu => "rustmgr/gpu.svg",
             Self::HardDrive => "rustmgr/hard-drive.svg",
             Self::KeyRound => "rustmgr/key-round.svg",
+            Self::Keyboard => "rustmgr/keyboard.svg",
             Self::Layers => "rustmgr/layers.svg",
             Self::Leaf => "rustmgr/leaf.svg",
             Self::List => "rustmgr/list.svg",
@@ -185,11 +202,20 @@ fn custom_svg(path: &str) -> Option<&'static [u8]> {
         "rustmgr/clock.svg" => Some(
             br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>"#,
         ),
+        "rustmgr/columns.svg" => Some(
+            br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M9 3v18"/><path d="M15 3v18"/></svg>"#,
+        ),
         "rustmgr/cpu.svg" => Some(
             br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="16" height="16" x="4" y="4" rx="2"/><rect width="6" height="6" x="9" y="9" rx="1"/><path d="M15 2v2"/><path d="M15 20v2"/><path d="M2 15h2"/><path d="M2 9h2"/><path d="M20 15h2"/><path d="M20 9h2"/><path d="M9 2v2"/><path d="M9 20v2"/></svg>"#,
         ),
+        "rustmgr/download.svg" => Some(
+            br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/></svg>"#,
+        ),
         "rustmgr/file-lock.svg" => Some(
             br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><rect width="8" height="5" x="8" y="13" rx="1"/><path d="M10 13v-2a2 2 0 1 1 4 0v2"/></svg>"#,
+        ),
+        "rustmgr/filter.svg" => Some(
+            br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3"/></svg>"#,
         ),
         "rustmgr/folder-tree.svg" => Some(
             br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 10a1 1 0 0 0 1-1V6a1 1 0 0 0-1-1h-2.5a1 1 0 0 1-.8-.4l-.9-1.2A1 1 0 0 0 15 3h-2a1 1 0 0 0-1 1v5a1 1 0 0 0 1 1Z"/><path d="M20 21a1 1 0 0 0 1-1v-3a1 1 0 0 0-1-1h-2.9a1 1 0 0 1-.88-.55l-.42-.85a1 1 0 0 0-.92-.6H13a1 1 0 0 0-1 1v5a1 1 0 0 0 1 1Z"/><path d="M3 5a2 2 0 0 0 2 2h3"/><path d="M3 3v13a2 2 0 0 0 2 2h3"/></svg>"#,
@@ -208,6 +234,9 @@ fn custom_svg(path: &str) -> Option<&'static [u8]> {
         ),
         "rustmgr/key-round.svg" => Some(
             br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2.586 17.414A2 2 0 0 0 2 18.828V21a1 1 0 0 0 1 1h3a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h1a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h.172a2 2 0 0 0 1.414-.586l.814-.814a6.5 6.5 0 1 0-4-4z"/><circle cx="16.5" cy="7.5" r=".5" fill="currentColor"/></svg>"#,
+        ),
+        "rustmgr/keyboard.svg" => Some(
+            br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 8h.01"/><path d="M12 12h.01"/><path d="M14 8h.01"/><path d="M16 12h.01"/><path d="M18 8h.01"/><path d="M6 8h.01"/><path d="M7 16h10"/><path d="M8 12h.01"/><rect width="20" height="16" x="2" y="4" rx="2"/></svg>"#,
         ),
         "rustmgr/layers.svg" => Some(
             br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83Z"/><path d="m22 17.65-9.17 4.16a2 2 0 0 1-1.66 0L2 17.65"/><path d="m22 12.65-9.17 4.16a2 2 0 0 1-1.66 0L2 12.65"/></svg>"#,
@@ -285,6 +314,9 @@ pub struct AppAssets;
 
 impl AssetSource for AppAssets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        if path == APP_ICON_PNG_PATH {
+            return Ok(Some(Cow::Borrowed(APP_ICON_PNG)));
+        }
         if let Some(bytes) = custom_svg(path) {
             return Ok(Some(Cow::Borrowed(bytes)));
         }
@@ -294,6 +326,9 @@ impl AssetSource for AppAssets {
     fn list(&self, path: &str) -> Result<Vec<SharedString>> {
         let mut items = gpui_component_assets::Assets.list(path)?;
         if path.is_empty() || "rustmgr/".starts_with(path) || path.starts_with("rustmgr/") {
+            if APP_ICON_PNG_PATH.starts_with(path) {
+                items.push(SharedString::from(APP_ICON_PNG_PATH));
+            }
             for icon in AppIcon::ALL {
                 let p = icon.path();
                 if p.starts_with(path) {
@@ -320,6 +355,17 @@ mod tests {
             let text = std::str::from_utf8(&bytes).expect("utf-8 svg");
             assert!(text.starts_with("<svg ") && text.ends_with("</svg>"));
         }
+    }
+
+    #[test]
+    fn embedded_app_icon_png_loads_valid_png() {
+        let assets = AppAssets;
+        let bytes = assets
+            .load(APP_ICON_PNG_PATH)
+            .expect("app icon asset load succeeds")
+            .expect("app icon bytes present");
+        assert!(bytes.len() > 100);
+        assert_eq!(&bytes[0..8], b"\x89PNG\r\n\x1a\n");
     }
 
     #[test]
