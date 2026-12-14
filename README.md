@@ -1,4 +1,4 @@
-﻿# rustmgr
+# rustmgr
 
 [![CI](https://github.com/Angina830/rustmgr/actions/workflows/ci.yml/badge.svg)](https://github.com/Angina830/rustmgr/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/Angina830/rustmgr?include_prereleases&label=release)](https://github.com/Angina830/rustmgr/releases)
@@ -126,10 +126,10 @@ Reproduce locally with `cargo run --release -p sys-core --example bench` (or `sc
 
 ## Installation
 
-Pre-built Windows x64 `v1.0.0` release artifacts are published via [GitHub Releases](https://github.com/Angina830/rustmgr/releases/tag/v1.0.0):
+Pre-built Windows x64 `v1.1.0` release artifacts are published via [GitHub Releases](https://github.com/Angina830/rustmgr/releases/tag/v1.1.0):
 
-- **NSIS Windows Installer (recommended)**: [Download `rustmgr-v1.0.0-windows-x64-setup.exe`](https://github.com/Angina830/rustmgr/releases/download/v1.0.0/rustmgr-v1.0.0-windows-x64-setup.exe) (source in [packaging/nsis/rustmgr.nsi](packaging/nsis/rustmgr.nsi)) — 64-bit Program Files install, optional Start Menu / Desktop shortcuts, opt-in `rustmgr-svc` helper service, and `/S` silent mode. The uninstaller automatically runs `rustmgr.exe --disable-ifeo` and `--uninstall-service` before deleting files so Windows Task Manager is always restored cleanly.
-- **Portable ZIP**: [Download `rustmgr-v1.0.0-windows-x64.zip`](https://github.com/Angina830/rustmgr/releases/download/v1.0.0/rustmgr-v1.0.0-windows-x64.zip) — Extract anywhere and run `rustmgr.exe` (keep `rustmgr-svc.exe` in the same folder if you plan to enable the optional helper service).
+- **NSIS Windows Installer (recommended)**: [Download `rustmgr-v1.1.0-windows-x64-setup.exe`](https://github.com/Angina830/rustmgr/releases/download/v1.1.0/rustmgr-v1.1.0-windows-x64-setup.exe) (source in [packaging/nsis/rustmgr.nsi](packaging/nsis/rustmgr.nsi)) — 64-bit Program Files install, optional Start Menu / Desktop shortcuts, opt-in `rustmgr-svc` helper service, and `/S` silent mode. The uninstaller automatically runs `rustmgr.exe --disable-ifeo` and `--uninstall-service` before deleting files so Windows Task Manager is always restored cleanly.
+- **Portable ZIP**: [Download `rustmgr-v1.1.0-windows-x64.zip`](https://github.com/Angina830/rustmgr/releases/download/v1.1.0/rustmgr-v1.1.0-windows-x64.zip) — Extract anywhere and run `rustmgr.exe` (keep `rustmgr-svc.exe` in the same folder if you plan to enable the optional helper service).
 - **Scoop** ([Angina830/scoop-bucket](https://github.com/Angina830/scoop-bucket) / [packaging/scoop/rustmgr.json](packaging/scoop/rustmgr.json)):
   ```powershell
   scoop bucket add angina830 https://github.com/Angina830/scoop-bucket
@@ -141,7 +141,7 @@ Pre-built Windows x64 `v1.0.0` release artifacts are published via [GitHub Relea
   winget install --manifest .\packaging\winget
   ```
   *(Ready for `microsoft/winget-pkgs` submission as `Angina830.rustmgr`.)*
-- **Verify downloads**: Check [SHA256SUMS.txt](https://github.com/Angina830/rustmgr/releases/download/v1.0.0/SHA256SUMS.txt) or verify GitHub build provenance with `gh attestation verify rustmgr-v1.0.0-windows-x64-setup.exe --owner Angina830`.
+- **Verify downloads**: Check [SHA256SUMS.txt](https://github.com/Angina830/rustmgr/releases/download/v1.1.0/SHA256SUMS.txt) or verify GitHub build provenance with `gh attestation verify rustmgr-v1.1.0-windows-x64-setup.exe --owner Angina830`.
 
 ## Build and run
 
@@ -172,13 +172,13 @@ packaging/
 ## Code Signing Policy
 
 - **Reproducible CI builds & provenance**: Official release artifacts (`rustmgr-v<ver>-windows-x64.zip` and `rustmgr-v<ver>-windows-x64-setup.exe`) are built exclusively from public GitHub Actions ([.github/workflows/release.yml](.github/workflows/release.yml)) on `windows-latest`, published alongside `SHA256SUMS.txt` and **GitHub Artifact Attestations** (`actions/attest-build-provenance@v2`, verifiable via `gh attestation verify <file> --owner Angina830`).
-- **SignPath Foundation Authenticode signing**: [.github/workflows/release.yml](.github/workflows/release.yml) integrates automated Authenticode signing via `signpath/github-action-submit-signing-request@v1` (`project-slug: rustmgr`, `signing-policy-slug: release-signing`), gated until **SignPath Foundation** open-source code signing enrollment is approved (*Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/)*). Prior to enrollment approval, releases are verified via `SHA256SUMS.txt` and GitHub build provenance attestations.
+- **SignPath Foundation Authenticode signing**: [.github/workflows/release.yml](.github/workflows/release.yml) integrates automated Authenticode signing via `signpath/github-action-submit-signing-request@v1` (`project-slug: rustmgr`, `signing-policy-slug: release-signing`), currently inactive because the SignPath Foundation application was declined for now due to low project popularity (it can be re-submitted later) (*Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/)*). Until then, releases are verified via `SHA256SUMS.txt` and GitHub build provenance attestations.
 - **Roles & governance**: Commits and tagged releases from `main` are reviewed and approved by the project maintainer (`@Angina830`).
 - **Privacy**: `rustmgr` collects zero telemetry and makes zero network connections.
 
 ## Notes & FAQ
 
-- **Why does Windows SmartScreen warn on first launch?** Until **SignPath Foundation** open-source Authenticode signing is approved and enabled, release binaries are unsigned. You can verify exact CI build provenance via `SHA256SUMS.txt` and `gh attestation verify <file> --owner Angina830`, or build from source yourself.
+- **Why does Windows SmartScreen warn on first launch?** Release binaries are currently unsigned (the SignPath Foundation application was declined for now due to low project popularity). You can verify exact CI build provenance via `SHA256SUMS.txt` and `gh attestation verify <file> --owner Angina830`, or build from source yourself.
 - **How do I restore the native Windows Task Manager if IFEO is enabled?** Press `Ctrl+Shift+M` inside `rustmgr`, hold `Shift` while launching, run `rustmgr.exe --native-taskmgr` / `rustmgr.exe --disable-ifeo`, or simply uninstall. Any startup crash or GPU driver failure also auto-unhooks IFEO and launches native `taskmgr.exe`.
 - **Permissions**: Actions on protected or other-user processes need administrator rights (use the titlebar **UAC** button or install the optional `rustmgr-svc` helper service in **Settings -> System**); `rustmgr` reports access errors instead of failing silently.
 - **Antivirus heuristics**: Tools that enumerate and inspect other processes can trigger heuristics. The entire source is open to inspect and build yourself.
@@ -221,10 +221,10 @@ MIT, see [LICENSE-MIT](LICENSE-MIT).
 
 ### Установка и политика подписи кода
 
-- **Установщик NSIS (рекомендуется):** [Скачать `rustmgr-v1.0.0-windows-x64-setup.exe`](https://github.com/Angina830/rustmgr/releases/download/v1.0.0/rustmgr-v1.0.0-windows-x64-setup.exe) ([packaging/nsis/rustmgr.nsi](packaging/nsis/rustmgr.nsi)) — установка в 64-битный `Program Files`, опциональная установка `rustmgr-svc`, тихий режим `/S`. Деинсталлятор автоматически вызывает `rustmgr.exe --disable-ifeo` и `--uninstall-service` до удаления файлов.
-- **Портативный ZIP:** [Скачать `rustmgr-v1.0.0-windows-x64.zip`](https://github.com/Angina830/rustmgr/releases/download/v1.0.0/rustmgr-v1.0.0-windows-x64.zip) — распакуйте в любую папку и запустите `rustmgr.exe` (оставьте `rustmgr-svc.exe` рядом для опционального сервиса).
+- **Установщик NSIS (рекомендуется):** [Скачать `rustmgr-v1.1.0-windows-x64-setup.exe`](https://github.com/Angina830/rustmgr/releases/download/v1.1.0/rustmgr-v1.1.0-windows-x64-setup.exe) ([packaging/nsis/rustmgr.nsi](packaging/nsis/rustmgr.nsi)) — установка в 64-битный `Program Files`, опциональная установка `rustmgr-svc`, тихий режим `/S`. Деинсталлятор автоматически вызывает `rustmgr.exe --disable-ifeo` и `--uninstall-service` до удаления файлов.
+- **Портативный ZIP:** [Скачать `rustmgr-v1.1.0-windows-x64.zip`](https://github.com/Angina830/rustmgr/releases/download/v1.1.0/rustmgr-v1.1.0-windows-x64.zip) — распакуйте в любую папку и запустите `rustmgr.exe` (оставьте `rustmgr-svc.exe` рядом для опционального сервиса).
 - **Scoop** ([Angina830/scoop-bucket](https://github.com/Angina830/scoop-bucket)) с безопасным `pre_uninstall`-хуком (`scoop bucket add angina830 https://github.com/Angina830/scoop-bucket; scoop install angina830/rustmgr`) и **WinGet** v1.6.0 ([packaging/winget/](packaging/winget/)).
-- **Политика подписи кода и проверка сборок:** официальные релизы собираются публично через GitHub Actions ([.github/workflows/release.yml](.github/workflows/release.yml)) с [SHA256SUMS.txt](https://github.com/Angina830/rustmgr/releases/download/v1.0.0/SHA256SUMS.txt) и **GitHub Artifact Attestations** (`gh attestation verify <file> --owner Angina830`). В релизный workflow интегрирована автоматическая Authenticode-подпись через **SignPath Foundation** (*Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/)*), которая активируется после одобрения заявки; до этого подлинность проверяется по `SHA256SUMS.txt` и build-provenance аттестациям. `rustmgr` не собирает телеметрию и не совершает сетевых запросов.
+- **Политика подписи кода и проверка сборок:** официальные релизы собираются публично через GitHub Actions ([.github/workflows/release.yml](.github/workflows/release.yml)) с [SHA256SUMS.txt](https://github.com/Angina830/rustmgr/releases/download/v1.1.0/SHA256SUMS.txt) и **GitHub Artifact Attestations** (`gh attestation verify <file> --owner Angina830`). В релизный workflow интегрирована автоматическая Authenticode-подпись через **SignPath Foundation** (*Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/)*), сейчас неактивна: заявку SignPath Foundation пока отклонили из-за низкой популярности проекта; поэтому подлинность проверяется по `SHA256SUMS.txt` и build-provenance аттестациям. `rustmgr` не собирает телеметрию и не совершает сетевых запросов.
 
 ### Краткие итоги бенчмарков (подробнее в [таблицах выше](#benchmark))
 
@@ -248,7 +248,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 ### Примечания и частые вопросы
 
-- **Почему Windows SmartScreen предупреждает при первом запуске?** До одобрения бесплатной подписи **SignPath Foundation** релизные бинари не имеют Authenticode-подписи. Подлинность сборки всегда можно проверить через [SHA256SUMS.txt](https://github.com/Angina830/rustmgr/releases/download/v1.0.0/SHA256SUMS.txt) и `gh attestation verify <file> --owner Angina830`, либо собрать из исходников.
+- **Почему Windows SmartScreen предупреждает при первом запуске?** Релизные бинари пока не имеют Authenticode-подписи (заявку SignPath Foundation отклонили из-за низкой популярности проекта). Подлинность сборки всегда можно проверить через [SHA256SUMS.txt](https://github.com/Angina830/rustmgr/releases/download/v1.1.0/SHA256SUMS.txt) и `gh attestation verify <file> --owner Angina830`, либо собрать из исходников.
 - **Как вернуть стандартный Диспетчер задач, если включён IFEO?** Нажмите `Ctrl+Shift+M` внутри `rustmgr`, удерживайте `Shift` при запуске, выполните `rustmgr.exe --native-taskmgr` / `--disable-ifeo` или удалите программу через установщик (деинсталлятор снимает IFEO автоматически). Любой краш или сбой GPU при старте также сам откатывает IFEO и запускает штатный `taskmgr.exe`.
 - Действия над защищёнными и чужими процессами требуют прав администратора (воспользуйтесь кнопкой **UAC** в шапке или установите опциональный сервис `rustmgr-svc` в **Настройки → Система**).
 - Утилиты, перебирающие и управляющие процессами, могут вызывать эвристику антивирусов; весь исходный код открыт для аудита и самостоятельной сборки.
