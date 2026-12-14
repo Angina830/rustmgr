@@ -22,6 +22,16 @@ use super::network::render_network_detail;
 
 /// Minimum window viewport width (logical px) required for Split View (`Processes` + `Performance`).
 pub const SPLIT_VIEW_MIN_VIEWPORT_W: f32 = 1100.0;
+/// Minimum Split View right-hand Performance pane width (logical px).
+pub const SPLIT_PANE_MIN_W: f32 = 300.0;
+/// Maximum Split View right-hand Performance pane width (logical px).
+pub const SPLIT_PANE_MAX_W: f32 = 760.0;
+/// Minimum remaining left-hand Processes table width (logical px) when Split View is open.
+pub const SPLIT_LEFT_MIN_W: f32 = 380.0;
+/// Width of the vertical drag-resize sash between Processes and Performance Split View (logical px).
+pub const SPLIT_SASH_W: f32 = 6.0;
+/// Default additional viewport width (logical px) added when auto-expanding a window for Split View.
+pub const SPLIT_DEFAULT_EXPAND_W: f32 = 420.0;
 
 /// Returns whether the window viewport is wide enough to display Split View comfortably.
 #[must_use]
@@ -30,12 +40,65 @@ pub fn split_view_fits(viewport_w: f32) -> bool {
 }
 
 /// Computes `(left_processes_width, right_performance_width)` for Split View from available
-/// workspace width (viewport minus sidebar).
+/// workspace width (viewport minus sidebar and sash), honoring an optional custom right-pane width.
 #[must_use]
-pub fn split_pane_widths(avail_width: f32) -> (f32, f32) {
-    let right_w = (avail_width * 0.42).clamp(360.0, 540.0).floor();
+pub fn split_pane_widths_with_custom(avail_width: f32, custom_right_w: Option<f32>) -> (f32, f32) {
+    let max_right = (avail_width - SPLIT_LEFT_MIN_W).clamp(SPLIT_PANE_MIN_W, SPLIT_PANE_MAX_W);
+    let right_w = match custom_right_w {
+        Some(w) => w.clamp(SPLIT_PANE_MIN_W, max_right).floor(),
+        None => (avail_width * 0.42)
+            .clamp(360.0, max_right.min(540.0))
+            .floor(),
+    };
     let left_w = (avail_width - right_w).max(320.0);
     (left_w, right_w)
+}
+
+/// Computes `(left_processes_width, right_performance_width)` for Split View from available
+/// workspace width (viewport minus sidebar).
+#[allow(dead_code)]
+#[must_use]
+pub fn split_pane_widths(avail_width: f32) -> (f32, f32) {
+    split_pane_widths_with_custom(avail_width, None)
+}
+
+/// Computes the target viewport width when auto-expanding a window for Split View,
+/// clamped to display bounds and available right-edge screen room, or `None` if no
+/// expansion is needed or the display cannot fit [`SPLIT_VIEW_MIN_VIEWPORT_W`].
+#[must_use]
+pub fn split_view_expand_target_width(
+    current_viewport_w: f32,
+    custom_right_w: Option<f32>,
+    display_width: Option<f32>,
+    available_right_edge_w: Option<f32>,
+) -> Option<f32> {
+    let desired_add = custom_right_w
+        .map(|w| w.clamp(SPLIT_PANE_MIN_W, SPLIT_PANE_MAX_W))
+        .unwrap_or(SPLIT_DEFAULT_EXPAND_W);
+    let desired_w = (current_viewport_w + desired_add).max(SPLIT_VIEW_MIN_VIEWPORT_W);
+    if let Some(disp_w) = display_width {
+        if disp_w < SPLIT_VIEW_MIN_VIEWPORT_W {
+            return None;
+        }
+        let max_on_display = (disp_w - 32.0).max(SPLIT_VIEW_MIN_VIEWPORT_W);
+        let right_cap = available_right_edge_w
+            .map(|r| (r - 16.0).max(SPLIT_VIEW_MIN_VIEWPORT_W))
+            .unwrap_or(max_on_display);
+        let cap = max_on_display.min(right_cap).max(SPLIT_VIEW_MIN_VIEWPORT_W);
+        let target = desired_w.min(cap).round();
+        if current_viewport_w + 1.0 < target {
+            Some(target)
+        } else {
+            None
+        }
+    } else {
+        let target = desired_w.round();
+        if current_viewport_w + 1.0 < target {
+            Some(target)
+        } else {
+            None
+        }
+    }
 }
 
 struct SplitPill {
@@ -328,9 +391,11 @@ pub fn render_performance_split_pane(
                                 Some(s.split_view_close_tip),
                                 p,
                             )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.set_split_view(false, cx);
-                            })),
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.set_split_view(false, window, cx);
+                                },
+                            )),
                         ),
                 ),
         )

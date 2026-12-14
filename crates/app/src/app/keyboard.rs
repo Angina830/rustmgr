@@ -285,7 +285,7 @@ impl RustMgrApp {
     pub(super) fn on_toggle_split_view(
         &mut self,
         _: &ToggleSplitView,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.prefs.less_details {
@@ -295,7 +295,7 @@ impl RustMgrApp {
         if self.active_tab != ActiveTab::Processes {
             self.set_active_tab(ActiveTab::Processes, cx);
         }
-        self.toggle_split_view(cx);
+        self.toggle_split_view(window, cx);
     }
 
     pub(super) fn on_cycle_theme(

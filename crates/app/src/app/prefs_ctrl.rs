@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gpui::{Context, SharedString, Window, WindowBounds};
+use gpui::{Context, SharedString, Window, WindowBounds, px};
 use rustc_hash::FxHashMap;
 use sys_core::inspector::parse_port_query;
 use sys_core::process::metadata::get_or_request_icon_for_path;
@@ -430,18 +430,59 @@ impl RustMgrApp {
             || self.is_split_performance_visible(viewport_w)
     }
 
-    pub(crate) fn toggle_split_view(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_split_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let next = !self.prefs.split_view;
-        self.set_split_view(next, cx);
+        self.set_split_view(next, window, cx);
     }
 
-    pub(crate) fn set_split_view(&mut self, enabled: bool, cx: &mut Context<Self>) {
+    /// Starts an interactive Split View pane width drag operation.
+    pub(crate) fn begin_split_pane_resize(
+        &mut self,
+        start_x: f32,
+        start_width: f32,
+        cx: &mut Context<Self>,
+    ) {
+        self.resizing_split_pane = Some((start_x, start_width));
+        cx.notify();
+    }
+
+    /// Resets the Split View right pane width back to automatic responsive sizing.
+    pub(crate) fn reset_split_pane_width(&mut self, cx: &mut Context<Self>) {
+        self.prefs.split_pane_width = None;
+        self.prefs.save();
+        cx.notify();
+    }
+
+    pub(crate) fn set_split_view(
+        &mut self,
+        enabled: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.prefs.split_view == enabled {
             return;
         }
         self.prefs.split_view = enabled;
         self.prefs.save();
         if enabled {
+            if !window.is_maximized() && !window.is_fullscreen() {
+                let current_w = f32::from(window.viewport_size().width);
+                let current_h = window.viewport_size().height;
+                let display_bounds = window.display(cx).map(|d| d.bounds());
+                let display_w = display_bounds.map(|b| f32::from(b.size.width));
+                let avail_right =
+                    display_bounds.map(|b| f32::from(b.right() - window.bounds().origin.x));
+                if let Some(target_w) = crate::views::performance::split_view_expand_target_width(
+                    current_w,
+                    self.prefs.split_pane_width.map(f32::from),
+                    display_w,
+                    avail_right,
+                ) {
+                    self.split_view_restore_width.get_or_insert(current_w);
+                    window.resize(gpui::size(px(target_w), current_h));
+                    self.last_viewport_width = target_w;
+                }
+            }
             // If an inspector drawer is currently covering the right slot on Processes, clear the
             // transient selection so the newly enabled Split View appears immediately; selecting a
             // process later still opens the Inspector temporarily over the Performance pane.
@@ -457,6 +498,15 @@ impl RustMgrApp {
                 self.inspector_anim = ScalarAnim::stationary(0.0);
             }
             self.perf_chart_cache.sync_from(&self.snapshot);
+        } else {
+            self.resizing_split_pane = None;
+            if let Some(orig_w) = self.split_view_restore_width.take()
+                && !window.is_maximized()
+                && !window.is_fullscreen()
+            {
+                window.resize(gpui::size(px(orig_w), window.viewport_size().height));
+                self.last_viewport_width = orig_w;
+            }
         }
         cx.notify();
     }

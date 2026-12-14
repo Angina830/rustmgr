@@ -33,6 +33,8 @@
   - [x] Unified `TypeScale` & `Space` design tokens ([docs/DESIGN_PRINCIPLES.md](docs/DESIGN_PRINCIPLES.md), `crates/app/src/theme/tokens.rs`) applied across all views and components (zero half-pixel sizes or off-scale steps)
   - [x] Proportional `ProcessColumnWidths` scaling to viewport width + EN/RU header-safe minimums across `Processes` and secondary tabs (`Details`, `App History`, `Services`)
   - [x] Optional Split View (`Processes` left + compact `Performance` right, `Ctrl+\` / toolbar toggle / Settings switch, auto-hides `< 1100 px`, temporary Inspector override when inspecting a process)
+- [x] **v1.2.1 — Resizable & Auto-Expanding Split View**:
+  - [x] Draggable vertical Split View sash (`300..=760 px` persisted `split_pane_width`, double-click reset) plus automatic display-aware window width expand/restore when toggling Split View on narrow windows
 
 ## Planned Releases
 

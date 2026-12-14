@@ -72,6 +72,8 @@
   - [x] Unified `TypeScale` (`10/11/12/13/15/20 px`) & `Space` (`4/8/12/16/24 px`) design tokens in `crates/app/src/theme/tokens.rs` applied across all views and components
   - [x] Proportional `ProcessColumnWidths::resolve_for_width` + EN/RU header-safe minimums across `Processes` and `Details` / `App History` / `Services`
   - [x] Optional Split View (`Processes` left + compact `Performance` right via `views/performance/split.rs`, `Ctrl+\` & toolbar/Settings toggle, auto-hides `< 1100 px`, Inspector temporarily overrides right slot while open)
+- [x] **`v1.2.1` — Resizable & Auto-Expanding Split View**:
+  - [x] Interactive vertical drag sash (`split-pane-resizer`, persisted `split_pane_width` in `300..=760 px`, double-click reset) and display-bounded auto-expand/restore on Split View toggle
 
 ## Planned Releases
 

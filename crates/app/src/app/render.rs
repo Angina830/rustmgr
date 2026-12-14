@@ -483,12 +483,31 @@ impl Render for RustMgrApp {
                                 .column_widths
                                 .clamp_for_language(this.prefs.language);
                             cx.notify();
+                        } else if let Some((start_x, start_w)) = this.resizing_split_pane {
+                            use crate::views::performance::{
+                                SPLIT_LEFT_MIN_W, SPLIT_PANE_MAX_W, SPLIT_PANE_MIN_W, SPLIT_SASH_W,
+                            };
+                            let delta = start_x - f32::from(ev.position.x);
+                            let avail_width = (this.last_viewport_width
+                                - this.animated_sidebar_width())
+                            .max(320.0);
+                            let max_right = ((avail_width - SPLIT_SASH_W).max(320.0)
+                                - SPLIT_LEFT_MIN_W)
+                                .clamp(SPLIT_PANE_MIN_W, SPLIT_PANE_MAX_W);
+                            let new_w =
+                                (start_w + delta).clamp(SPLIT_PANE_MIN_W, max_right).round() as u16;
+                            if this.prefs.split_pane_width != Some(new_w) {
+                                this.prefs.split_pane_width = Some(new_w);
+                                cx.notify();
+                            }
                         }
                     }))
                     .on_mouse_up(
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| {
-                            if this.resizing_column.take().is_some() {
+                            let col_done = this.resizing_column.take().is_some();
+                            let split_done = this.resizing_split_pane.take().is_some();
+                            if col_done || split_done {
                                 this.prefs.save();
                                 cx.notify();
                             }
@@ -497,7 +516,9 @@ impl Render for RustMgrApp {
                     .on_mouse_up_out(
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| {
-                            if this.resizing_column.take().is_some() {
+                            let col_done = this.resizing_column.take().is_some();
+                            let split_done = this.resizing_split_pane.take().is_some();
+                            if col_done || split_done {
                                 this.prefs.save();
                                 cx.notify();
                             }

@@ -381,9 +381,9 @@ pub fn render_settings_view(
                                         p,
                                         Switch::new("settings-split-view-switch")
                                             .checked(app.prefs.split_view)
-                                            .on_click(move |&checked, _, cx| {
+                                            .on_click(move |&checked, window, cx| {
                                                 entity_split.update(cx, |this, cx| {
-                                                    this.set_split_view(checked, cx);
+                                                    this.set_split_view(checked, window, cx);
                                                 });
                                             }),
                                     ))

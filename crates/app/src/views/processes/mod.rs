@@ -29,14 +29,18 @@ use toolbar::render_toolbar;
 
 use std::ops::Range;
 
-use gpui::{Context, IntoElement, Window, div, prelude::*, px, uniform_list};
+use gpui::{
+    Context, CursorStyle, IntoElement, MouseButton, MouseDownEvent, Window, div, prelude::*, px,
+    uniform_list,
+};
 use gpui_component::scroll::Scrollbar;
 use gpui_component::{h_flex, v_flex};
 
 use crate::app::{RustMgrApp, ScrollTarget};
 use crate::views::inspector::{inspector_target_width, render_process_inspector};
 use crate::views::performance::{
-    render_performance_split_pane, split_pane_widths, split_view_fits,
+    SPLIT_SASH_W, SPLIT_VIEW_MIN_VIEWPORT_W, render_performance_split_pane,
+    split_pane_widths_with_custom, split_view_fits,
 };
 
 pub(super) const SCROLLBAR_GUTTER: f32 = 14.0;
@@ -62,10 +66,18 @@ pub fn render_processes_view(
     let show_inspector_slot = insp_frac > 0.01 && inspector_proc.is_some();
     let viewport_w = f32::from(window.viewport_size().width);
     let avail_width = (viewport_w - app.animated_sidebar_width()).max(320.0);
+    let split_can_expand = split_view_fits(viewport_w)
+        || window
+            .display(cx)
+            .is_none_or(|d| f32::from(d.bounds().size.width) >= SPLIT_VIEW_MIN_VIEWPORT_W);
     let show_split_perf =
         !show_inspector_slot && app.prefs.split_view && split_view_fits(viewport_w);
     let split_right_w = if show_split_perf {
-        split_pane_widths(avail_width).1
+        split_pane_widths_with_custom(
+            (avail_width - SPLIT_SASH_W).max(320.0),
+            app.prefs.split_pane_width.map(f32::from),
+        )
+        .1
     } else {
         0.0
     };
@@ -74,7 +86,12 @@ pub fn render_processes_view(
     } else {
         0.0
     };
-    let table_avail_width = (avail_width - inspector_anim_w.max(split_right_w)).max(280.0);
+    let split_total_w = if show_split_perf {
+        split_right_w + SPLIT_SASH_W
+    } else {
+        0.0
+    };
+    let table_avail_width = (avail_width - inspector_anim_w.max(split_total_w)).max(280.0);
     let vis = app.prefs.visible_columns;
     let cw = app.prefs.column_widths.resolve_for_width(
         vis,
@@ -94,6 +111,7 @@ pub fn render_processes_view(
             selected.as_ref(),
             viewport_w,
             avail_width,
+            split_can_expand,
             &p,
             cx,
         ))
@@ -228,7 +246,45 @@ pub fn render_processes_view(
                     },
                 )
                 .when(show_split_perf, |el| {
-                    el.child(render_performance_split_pane(
+                    let is_resizing_split = app.resizing_split_pane.is_some();
+                    el.child(
+                        div()
+                            .id("split-pane-resizer")
+                            .w(px(SPLIT_SASH_W))
+                            .h_full()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor(CursorStyle::ResizeLeftRight)
+                            .hover(|st| st.bg(p.row_hover_bg))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    if ev.click_count >= 2 {
+                                        this.reset_split_pane_width(cx);
+                                    } else {
+                                        this.begin_split_pane_resize(
+                                            f32::from(ev.position.x),
+                                            split_right_w,
+                                            cx,
+                                        );
+                                    }
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .w(if is_resizing_split { px(2.0) } else { px(1.0) })
+                                    .h_full()
+                                    .bg(if is_resizing_split {
+                                        p.accent
+                                    } else {
+                                        p.divider
+                                    }),
+                            ),
+                    )
+                    .child(render_performance_split_pane(
                         app,
                         split_right_w,
                         &p,

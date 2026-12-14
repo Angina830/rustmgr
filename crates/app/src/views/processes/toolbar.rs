@@ -75,6 +75,7 @@ pub(super) fn render_toolbar(
     selected: Option<&ProcessInfo>,
     viewport_w: f32,
     avail_width: f32,
+    split_can_expand: bool,
     p: &ThemePalette,
     cx: &mut Context<RustMgrApp>,
 ) -> impl IntoElement {
@@ -349,18 +350,18 @@ pub(super) fn render_toolbar(
                 },
                 Some(Icon::new(AppIcon::Columns)),
                 None,
-                !fits,
+                !split_can_expand,
                 CONTROL_HEIGHT,
-                Some(if fits {
+                Some(if split_can_expand {
                     s.split_view_tip
                 } else {
                     s.split_view_narrow_tip
                 }),
                 p,
             )
-            .when(fits, |btn| {
-                btn.on_click(cx.listener(|this, _, _, cx| {
-                    this.toggle_split_view(cx);
+            .when(split_can_expand, |btn| {
+                btn.on_click(cx.listener(|this, _, window, cx| {
+                    this.toggle_split_view(window, cx);
                 }))
             })
         })

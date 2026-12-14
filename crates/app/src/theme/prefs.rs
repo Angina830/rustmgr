@@ -403,6 +403,9 @@ pub struct AppPreferences {
     /// Whether `Processes` and compact `Performance` appear side-by-side when the window is wide enough.
     #[serde(default)]
     pub split_view: bool,
+    /// User-customized Split View right pane width (in logical px), clamped to `300..=760`.
+    #[serde(default)]
+    pub split_pane_width: Option<u16>,
     /// User-customized resizable process table column widths.
     #[serde(default)]
     pub column_widths: ProcessColumnWidths,
@@ -435,6 +438,7 @@ impl Default for AppPreferences {
             last_tab_slug: None,
             last_view_mode: None,
             split_view: false,
+            split_pane_width: None,
             column_widths: ProcessColumnWidths::default(),
             column_widths_customized: false,
             visible_columns: ProcessColumnVisibility::default(),
@@ -458,6 +462,7 @@ impl AppPreferences {
         let cleaned = raw.trim_start_matches('\u{FEFF}');
         let mut prefs: Self = serde_json::from_str(cleaned).unwrap_or_default();
         prefs.column_widths.clamp_for_language(prefs.language);
+        prefs.split_pane_width = prefs.split_pane_width.map(|w| w.clamp(300, 760));
         prefs
     }
 

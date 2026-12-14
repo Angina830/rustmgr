@@ -41,6 +41,7 @@ fn preferences_roundtrip_migrates_removed_liquid_glass_and_handles_corrupt_json(
     assert!(AppPreferences::default().keep_selected_in_place);
     assert!(AppPreferences::default().group_by_type);
     assert!(!AppPreferences::default().eco_charts_1fps);
+    assert_eq!(AppPreferences::default().split_pane_width, None);
 
     let custom = AppPreferences {
         theme: ThemeId {
@@ -70,6 +71,7 @@ fn preferences_roundtrip_migrates_removed_liquid_glass_and_handles_corrupt_json(
         last_tab_slug: Some("performance".to_string()),
         last_view_mode: Some("tree".to_string()),
         split_view: true,
+        split_pane_width: Some(480),
         column_widths: ProcessColumnWidths {
             name: 340.0,
             ..ProcessColumnWidths::default()
@@ -82,6 +84,20 @@ fn preferences_roundtrip_migrates_removed_liquid_glass_and_handles_corrupt_json(
     };
     custom.save_to(&path).expect("save preferences");
     assert_eq!(AppPreferences::load_from(&path), custom);
+
+    // Out-of-range split_pane_width values clamp safely into 300..=760 on load.
+    fs::write(
+        &path,
+        r#"{"theme":{"style":"Antigravity","mode":"Dark"},"poll_interval_ms":1000,"split_pane_width":120}"#,
+    )
+    .expect("write low split width");
+    assert_eq!(AppPreferences::load_from(&path).split_pane_width, Some(300));
+    fs::write(
+        &path,
+        r#"{"theme":{"style":"Antigravity","mode":"Dark"},"poll_interval_ms":1000,"split_pane_width":1400}"#,
+    )
+    .expect("write high split width");
+    assert_eq!(AppPreferences::load_from(&path).split_pane_width, Some(760));
 
     // Legacy JSON referencing removed `"LiquidGlass"` migrates cleanly to `Antigravity`
     // with all new QoL fields receiving safe defaults.
@@ -98,6 +114,7 @@ fn preferences_roundtrip_migrates_removed_liquid_glass_and_handles_corrupt_json(
     assert!(loaded.highlight_process_lifecycle);
     assert!(loaded.remember_window_geometry);
     assert!(!loaded.split_view);
+    assert_eq!(loaded.split_pane_width, None);
     assert!(!loaded.column_widths_customized);
     assert_eq!(loaded.visible_columns, ProcessColumnVisibility::default());
     assert!(!loaded.eco_charts_1fps);

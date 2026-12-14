@@ -131,3 +131,77 @@ fn split_view_thresholds_and_pane_widths_stay_balanced() {
     assert!(left >= 660.0);
     assert!((left + right - 1200.0).abs() < 1.0);
 }
+
+#[test]
+fn split_pane_widths_with_custom_honors_bounds_and_left_floor() {
+    // Default (`None`) matches `split_pane_widths`.
+    assert_eq!(
+        split_pane_widths_with_custom(1200.0, None),
+        split_pane_widths(1200.0)
+    );
+
+    // Custom width within bounds is preserved.
+    let (left, right) = split_pane_widths_with_custom(1400.0, Some(620.0));
+    assert_eq!(right, 620.0);
+    assert_eq!(left, 780.0);
+
+    // Clamps below `SPLIT_PANE_MIN_W` and above `SPLIT_PANE_MAX_W`.
+    assert_eq!(
+        split_pane_widths_with_custom(1400.0, Some(150.0)),
+        (1100.0, SPLIT_PANE_MIN_W)
+    );
+    assert_eq!(
+        split_pane_widths_with_custom(1400.0, Some(1000.0)),
+        (640.0, SPLIT_PANE_MAX_W)
+    );
+
+    // Preserves `SPLIT_LEFT_MIN_W` (380 px) on tighter workspaces.
+    let (tight_left, tight_right) = split_pane_widths_with_custom(820.0, Some(600.0));
+    assert_eq!(tight_right, 440.0);
+    assert_eq!(tight_left, 380.0);
+}
+
+#[test]
+fn split_view_expand_target_width_adapts_to_viewport_display_and_right_edge() {
+    // Narrow 860px window expands by default 420px -> 1280px (>= 1100px) on a 1920px display.
+    assert_eq!(
+        split_view_expand_target_width(860.0, None, Some(1920.0), Some(1840.0)),
+        Some(1280.0)
+    );
+
+    // Default 1260px window also expands cleanly by 420px -> 1680px when room permits.
+    assert_eq!(
+        split_view_expand_target_width(1260.0, None, Some(1920.0), Some(1840.0)),
+        Some(1680.0)
+    );
+
+    // Custom right pane width drives expansion delta when larger/smaller than default.
+    assert_eq!(
+        split_view_expand_target_width(900.0, Some(520.0), Some(1920.0), Some(1840.0)),
+        Some(1420.0)
+    );
+
+    // Caps to available right-edge room (`available_right_edge_w - 16.0`) to avoid off-screen overflow.
+    assert_eq!(
+        split_view_expand_target_width(900.0, None, Some(1920.0), Some(1200.0)),
+        Some(1184.0)
+    );
+
+    // Already near display cap returns `None`.
+    assert_eq!(
+        split_view_expand_target_width(1888.0, None, Some(1920.0), Some(1900.0)),
+        None
+    );
+
+    // Small display (< 1100 px) cannot fit Split View and returns `None`.
+    assert_eq!(
+        split_view_expand_target_width(860.0, None, Some(1024.0), Some(980.0)),
+        None
+    );
+
+    // Without display metrics, falls back to desired rounded expansion.
+    assert_eq!(
+        split_view_expand_target_width(860.0, None, None, None),
+        Some(1280.0)
+    );
+}

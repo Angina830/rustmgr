@@ -21,7 +21,12 @@ use gpu::render_gpu_detail;
 use memory::render_memory_detail;
 use network::render_network_detail;
 use rail::render_resource_rail;
-pub use split::{render_performance_split_pane, split_pane_widths, split_view_fits};
+#[allow(unused_imports)]
+pub use split::{
+    SPLIT_DEFAULT_EXPAND_W, SPLIT_LEFT_MIN_W, SPLIT_PANE_MAX_W, SPLIT_PANE_MIN_W, SPLIT_SASH_W,
+    SPLIT_VIEW_MIN_VIEWPORT_W, render_performance_split_pane, split_pane_widths,
+    split_pane_widths_with_custom, split_view_expand_target_width, split_view_fits,
+};
 pub(crate) use summary::format_performance_summary;
 
 use std::time::Duration;
