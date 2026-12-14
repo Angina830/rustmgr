@@ -765,11 +765,21 @@ mod tests {
         );
         set_affinity(pid, orig_aff.system_mask).expect("restore full affinity");
 
-        // Efficiency Mode (EcoQoS) toggle.
+        // Efficiency Mode (EcoQoS) toggle: Windows updates ProcessPowerThrottling asynchronously
+        // (~1-15ms), so poll briefly for kernel propagation before asserting.
+        let wait_eco_state = |expected: bool| -> bool {
+            for _ in 0..40 {
+                if get_efficiency_mode(pid) == expected {
+                    return true;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            false
+        };
         set_efficiency_mode(pid, true).expect("enable EcoQoS");
-        assert!(get_efficiency_mode(pid), "EcoQoS should report active");
+        assert!(wait_eco_state(true), "EcoQoS should report active");
         set_efficiency_mode(pid, false).expect("disable EcoQoS");
-        assert!(!get_efficiency_mode(pid), "EcoQoS should report inactive");
+        assert!(wait_eco_state(false), "EcoQoS should report inactive");
 
         // Suspend -> verify collector detects Suspended -> Resume -> verify Running.
         suspend_process(pid).expect("suspend child");
