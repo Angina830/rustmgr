@@ -5,15 +5,27 @@
 //! Includes quick utility buttons for UAC Administrator elevation (or Admin status badge),
 //! Run New Task, Always on Top, and native Windows Task Manager.
 
-use gpui::{Context, IntoElement, Window, div, img, prelude::*, px};
-use gpui_component::button::{Button, ButtonVariants as _};
-use gpui_component::tooltip::Tooltip;
-use gpui_component::{Disableable as _, Icon, IconName, Sizable as _, TitleBar, h_flex};
+use gpui::{Context, Div, IntoElement, MouseButton, Stateful, Window, div, img, prelude::*, px};
+use gpui_component::{Icon, IconName, TitleBar, h_flex};
 
 use crate::app::{ActiveTab, RustMgrApp};
 use crate::assets::{APP_ICON_PNG_PATH, AppIcon};
+use crate::components::controls::{
+    ButtonTone, ICON_BTN_COMPACT, action_btn, icon_btn, status_dot_label,
+};
 use crate::i18n::{Strings, tr};
 use crate::theme::ThemePalette;
+
+/// Marks a clickable control inside `TitleBar` as `HTCLIENT` (`.occlude()`) and stops
+/// left `MouseDown` from triggering `TitleBar`'s window-drag handler while keeping
+/// `on_click` working and leaving empty titlebar space draggable.
+fn titlebar_interactive(el: Stateful<Div>) -> Stateful<Div> {
+    el.occlude()
+        .on_mouse_down(MouseButton::Left, |_, window, cx| {
+            cx.stop_propagation();
+            window.prevent_default();
+        })
+}
 
 /// Renders the integrated titlebar with native Windows caption controls and quick utility buttons.
 pub fn render_titlebar(
@@ -49,88 +61,145 @@ pub fn render_titlebar(
         .bg(p.titlebar_bg)
         .border_color(p.border_subtle)
         .child(
-            // Left: app brand icon + sidebar toggle + quiet active view title
-            h_flex()
-                .items_center()
-                .gap_2()
-                .child(img(APP_ICON_PNG_PATH).size(px(16.0)).flex_shrink_0())
-                .when(!app.prefs.less_details, |el| {
-                    el.child(
-                        Button::new("titlebar-toggle-sidebar")
-                            .ghost()
-                            .xsmall()
-                            .icon(Icon::new(sidebar_icon))
-                            .tooltip(s.toggle_sidebar_tip)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.toggle_sidebar_collapsed(cx);
-                            })),
+            // Left: app brand icon (centered over the 48px collapsed sidebar) + toggle + active view title
+            if app.prefs.less_details {
+                h_flex()
+                    .items_center()
+                    .pl(px(2.0))
+                    .gap(px(8.0))
+                    .child(img(APP_ICON_PNG_PATH).size(px(20.0)).flex_shrink_0())
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(p.text_secondary)
+                            .child(view_title),
                     )
-                })
-                .child(
-                    div()
-                        .text_size(px(12.5))
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(p.text_secondary)
-                        .child(view_title),
-                ),
+                    .into_any_element()
+            } else {
+                h_flex()
+                    .items_center()
+                    .child(
+                        // `TitleBar` has 12px left padding; `36px` slot reaches the exact 48px sidebar seam
+                        // with 2px + 20px icon + 14px = symmetric 14px margins around x = 24px.
+                        h_flex()
+                            .w(px(36.0))
+                            .h_full()
+                            .items_center()
+                            .pl(px(2.0))
+                            .child(img(APP_ICON_PNG_PATH).size(px(20.0)).flex_shrink_0()),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .pl(px(8.0))
+                            .gap(px(8.0))
+                            .child(
+                                titlebar_interactive(icon_btn(
+                                    "titlebar-toggle-sidebar",
+                                    Icon::new(sidebar_icon),
+                                    ICON_BTN_COMPACT,
+                                    false,
+                                    false,
+                                    Some(s.toggle_sidebar_tip),
+                                    p,
+                                ))
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.toggle_sidebar_collapsed(cx);
+                                    },
+                                )),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(p.text_secondary)
+                                    .child(view_title),
+                            ),
+                    )
+                    .into_any_element()
+            },
         )
         .child(
-            // Right (left of native Min/Max/Close): Paused pill, UAC / Admin, Run task, Always on top, Native Taskmgr
+            // Right (left of native Min/Max/Close): Paused pill, UAC / Admin, dividers, Run task, Always on top, Native Taskmgr
             h_flex()
                 .items_center()
-                .gap_1()
-                .pr_2()
+                .gap_1p5()
+                .pr_1()
                 .when(app.is_paused, |el| {
                     el.child(
-                        Button::new("titlebar-paused-pill")
-                            .warning()
-                            .xsmall()
-                            .icon(Icon::new(AppIcon::Play))
-                            .label(s.paused)
-                            .tooltip(s.resume_tip)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.toggle_pause(cx);
-                            })),
+                        titlebar_interactive(action_btn(
+                            "titlebar-paused-pill",
+                            ButtonTone::Warning,
+                            Some(Icon::new(AppIcon::Play)),
+                            Some(s.paused),
+                            false,
+                            24.0,
+                            Some(s.resume_tip),
+                            p,
+                        ))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.toggle_pause(cx);
+                        })),
                     )
                 })
                 .child(render_uac_control(app, s, p, cx))
-                .child(div().w(px(1.0)).h(px(14.0)).mx(px(2.0)).bg(p.divider))
+                .child(div().w(px(1.0)).h(px(14.0)).mx_1().bg(p.divider))
                 .child(
-                    Button::new("titlebar-run-task")
-                        .ghost()
-                        .xsmall()
-                        .icon(Icon::new(AppIcon::Terminal))
-                        .tooltip(s.run_new_task_tip)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.open_run_task_dialog(window, cx);
-                        })),
+                    h_flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            titlebar_interactive(icon_btn(
+                                "titlebar-run-task",
+                                Icon::new(AppIcon::Terminal),
+                                ICON_BTN_COMPACT,
+                                false,
+                                false,
+                                Some(s.run_new_task_tip),
+                                p,
+                            ))
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.open_run_task_dialog(window, cx);
+                                },
+                            )),
+                        )
+                        .child(
+                            titlebar_interactive(icon_btn(
+                                "titlebar-always-on-top",
+                                Icon::new(AppIcon::Pin),
+                                ICON_BTN_COMPACT,
+                                is_topmost,
+                                false,
+                                Some(s.always_on_top_tip),
+                                p,
+                            ))
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.toggle_always_on_top(window, cx);
+                                },
+                            )),
+                        )
+                        .child(
+                            titlebar_interactive(icon_btn(
+                                "titlebar-native-taskmgr",
+                                Icon::new(AppIcon::AppWindow),
+                                ICON_BTN_COMPACT,
+                                false,
+                                false,
+                                Some(s.open_native_taskmgr_tip),
+                                p,
+                            ))
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.action_launch_native_taskmgr(window, cx);
+                                },
+                            )),
+                        ),
                 )
-                .child(
-                    Button::new("titlebar-always-on-top")
-                        .xsmall()
-                        .map(|btn| {
-                            if is_topmost {
-                                btn.primary()
-                            } else {
-                                btn.ghost()
-                            }
-                        })
-                        .icon(Icon::new(AppIcon::Pin))
-                        .tooltip(s.always_on_top_tip)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.toggle_always_on_top(window, cx);
-                        })),
-                )
-                .child(
-                    Button::new("titlebar-native-taskmgr")
-                        .ghost()
-                        .xsmall()
-                        .icon(Icon::new(AppIcon::AppWindow))
-                        .tooltip(s.open_native_taskmgr_tip)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.action_launch_native_taskmgr(window, cx);
-                        })),
-                ),
+                .child(div().w(px(1.0)).h(px(14.0)).mx_1().bg(p.divider)),
         )
 }
 
@@ -141,88 +210,64 @@ fn render_uac_control(
     cx: &mut Context<RustMgrApp>,
 ) -> impl IntoElement {
     if app.is_elevated {
-        let elevated_tip = s.uac_elevated_tip;
-        h_flex()
-            .id("titlebar-admin-badge")
-            .items_center()
-            .gap_1()
-            .h(px(22.0))
-            .px_2()
-            .rounded(p.radius_control)
-            .bg(p.eco_soft)
-            .border_1()
-            .border_color(p.eco.alpha(0.35))
-            .tooltip(move |window, cx| Tooltip::new(elevated_tip).build(window, cx))
-            .child(
-                Icon::new(AppIcon::ShieldCheck)
-                    .size(px(12.0))
-                    .text_color(p.eco),
-            )
-            .child(
-                div()
-                    .text_size(px(11.0))
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .text_color(p.eco)
-                    .whitespace_nowrap()
-                    .child(s.uac_admin_badge),
-            )
+        div()
+            .px_1p5()
+            .child(status_dot_label(
+                "titlebar-admin-badge",
+                s.uac_admin_badge,
+                p.eco,
+                p.text_secondary,
+                Some(s.uac_elevated_tip.to_string()),
+                p,
+            ))
             .into_any_element()
     } else {
         let elevating = app.elevation_in_progress;
         let service_connected = app.service_connected;
-        let service_tip = s.service_connected_tip;
 
         h_flex()
             .items_center()
-            .gap_1()
+            .gap_1p5()
             .when(service_connected, |el| {
                 el.child(
-                    h_flex()
-                        .id("titlebar-service-badge")
-                        .items_center()
-                        .gap_1()
-                        .h(px(22.0))
-                        .px_2()
-                        .rounded(p.radius_control)
-                        .bg(p.accent_soft)
-                        .border_1()
-                        .border_color(p.accent_border)
-                        .cursor_pointer()
-                        .hover(|st| st.bg(p.accent.alpha(0.22)))
-                        .tooltip(move |window, cx| Tooltip::new(service_tip).build(window, cx))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.open_system_integration_settings(cx);
-                        }))
-                        .child(
-                            Icon::new(AppIcon::Server)
-                                .size(px(11.5))
-                                .text_color(p.accent),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(11.0))
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(p.accent)
-                                .whitespace_nowrap()
-                                .child(s.service_badge),
-                        ),
+                    titlebar_interactive(status_dot_label(
+                        "titlebar-service-badge",
+                        s.service_badge,
+                        p.accent,
+                        p.text_secondary,
+                        Some(s.service_connected_tip.to_string()),
+                        p,
+                    ))
+                    .h(px(24.0))
+                    .px_1p5()
+                    .rounded(p.radius_control)
+                    .cursor_pointer()
+                    .hover(|st| st.bg(p.row_hover_bg).text_color(p.text_primary))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.open_system_integration_settings(cx);
+                    })),
                 )
             })
             .child(
-                Button::new("titlebar-uac-elevate")
-                    .outline()
-                    .xsmall()
-                    .disabled(elevating)
-                    .icon(Icon::new(AppIcon::ShieldUac).text_color(p.warning))
-                    .label(s.uac_btn)
-                    .tooltip(if elevating {
+                titlebar_interactive(action_btn(
+                    "titlebar-uac-elevate",
+                    ButtonTone::Outline,
+                    Some(Icon::new(AppIcon::ShieldUac).text_color(p.warning)),
+                    Some(s.uac_btn),
+                    elevating,
+                    24.0,
+                    Some(if elevating {
                         s.uac_elevating_tip
                     } else {
                         s.uac_elevate_tip
-                    })
-                    .on_click(cx.listener(|this, _, window, cx| {
+                    }),
+                    p,
+                ))
+                .when(!elevating, |el| {
+                    el.on_click(cx.listener(|this, _, window, cx| {
                         this.action_restart_as_admin(window, cx);
-                    })),
+                    }))
+                }),
             )
             .into_any_element()
     }

@@ -11,8 +11,8 @@ use gpui_component::IconNamed;
 const FONT_INTER: &[u8] = include_bytes!("../assets/fonts/Inter.ttf");
 /// Embedded variable `JetBrains Mono` typeface for technical identifiers (PID, paths).
 const FONT_JETBRAINS_MONO: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono.ttf");
-/// Embedded crisp 64x64 application brand mark PNG for UI chrome (title bar, dialogs).
-const APP_ICON_PNG: &[u8] = include_bytes!("../assets/icons/rustmgr_64.png");
+/// Embedded crisp 40x40 application brand mark PNG for UI chrome (title bar, dialogs).
+const APP_ICON_PNG: &[u8] = include_bytes!("../assets/icons/rustmgr_40.png");
 
 /// Asset path for the embedded application icon PNG served by [`AppAssets`].
 pub const APP_ICON_PNG_PATH: &str = "rustmgr/app-icon.png";
