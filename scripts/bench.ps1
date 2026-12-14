@@ -40,7 +40,9 @@ public class RustMgrBenchWin {
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
     [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+    [DllImport("user32.dll")] public static extern IntPtr SendMessageTimeoutW(IntPtr hWnd, uint Msg, UIntPtr wParam, IntPtr lParam, uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);
     [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
+    public class ColdTiming { public double VisibleMs; public double ReadyMs; }
 
     public static IntPtr FindMainWindow(uint pid) {
         IntPtr found = IntPtr.Zero;
@@ -59,17 +61,26 @@ public class RustMgrBenchWin {
         return found;
     }
 
-    public static double MeasureWindowReadyMs(string exe, string args) {
+    public static ColdTiming MeasureWindowColdMs(string exe, string args) {
         var sw = Stopwatch.StartNew();
         var psi = new ProcessStartInfo(exe, args) { UseShellExecute = false };
         var p = Process.Start(psi);
+        IntPtr hwnd = IntPtr.Zero;
+        double visMs = -1;
         while (sw.ElapsedMilliseconds < 10000) {
-            if (FindMainWindow((uint)p.Id) != IntPtr.Zero) break;
-            System.Threading.Thread.Sleep(5);
+            hwnd = FindMainWindow((uint)p.Id);
+            if (hwnd != IntPtr.Zero) { visMs = sw.Elapsed.TotalMilliseconds; break; }
+            System.Threading.Thread.Sleep(2);
         }
-        double ms = sw.Elapsed.TotalMilliseconds;
+        double readyMs = visMs;
+        if (hwnd != IntPtr.Zero) {
+            UIntPtr res;
+            if (SendMessageTimeoutW(hwnd, 0, UIntPtr.Zero, IntPtr.Zero, 0x0002, 5000, out res) != IntPtr.Zero) {
+                readyMs = sw.Elapsed.TotalMilliseconds;
+            }
+        }
         try { p.Kill(); p.WaitForExit(1000); } catch {}
-        return ms;
+        return new ColdTiming { VisibleMs = visMs, ReadyMs = readyMs };
     }
 
     public static void ClickAt(IntPtr hwnd, int x, int y) {
@@ -113,9 +124,23 @@ Pop-Location
 $coreData = $coreJson | ConvertFrom-Json
 
 Write-Host "[2/5] Measuring cold start (5 runs) and warm IPC activation (5 runs)..."
-$coldRuns = 1..5 | ForEach-Object { [RustMgrBenchWin]::MeasureWindowReadyMs($Exe, "--allow-multiple") }
-$coldMed = [Math]::Round((Get-Percentile $coldRuns 0.5), 1)
-$coldP95 = [Math]::Round((Get-Percentile $coldRuns 0.95), 1)
+# Warm up once, then measure 5 runs via isolated copy if another rustmgr instance shares image pages.
+$benchExe = $Exe
+$existingForSection = Get-Process rustmgr -ErrorAction SilentlyContinue
+$isoTmp = $null
+if ($existingForSection) {
+    $isoTmp = Join-Path $env:TEMP "rustmgr_cold_bench_tmp.exe"
+    Copy-Item $Exe $isoTmp -Force
+    $benchExe = $isoTmp
+}
+$null = [RustMgrBenchWin]::MeasureWindowColdMs($benchExe, "--allow-multiple")
+$coldSamples = 1..5 | ForEach-Object { [RustMgrBenchWin]::MeasureWindowColdMs($benchExe, "--allow-multiple") }
+if ($isoTmp -and (Test-Path $isoTmp)) { Remove-Item $isoTmp -Force -ErrorAction SilentlyContinue }
+$coldVisRuns = @($coldSamples | ForEach-Object { $_.VisibleMs })
+$coldReadyRuns = @($coldSamples | ForEach-Object { $_.ReadyMs })
+$coldVisMed = [Math]::Round((Get-Percentile $coldVisRuns 0.5), 1)
+$coldMed = [Math]::Round((Get-Percentile $coldReadyRuns 0.5), 1)
+$coldP95 = [Math]::Round((Get-Percentile $coldReadyRuns 0.95), 1)
 
 # Warm IPC: launch primary without --allow-multiple (only if no primary running)
 $ipcMed = $null
@@ -220,7 +245,7 @@ $ramGb = [Math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemor
 
 $summary = [PSCustomObject]@{
     env = "$cpuName | ${ramGb} GB RAM | Windows $([Environment]::OSVersion.Version) | $($coreData.process_count) processes"
-    startup = [PSCustomObject]@{ cold_median_ms = $coldMed; cold_p95_ms = $coldP95; warm_ipc_ms = $ipcMed }
+    startup = [PSCustomObject]@{ cold_visible_median_ms = $coldVisMed; cold_median_ms = $coldMed; cold_p95_ms = $coldP95; warm_ipc_ms = $ipcMed }
     views = [PSCustomObject]@{
         processes    = $mProcesses
         perf_cpu     = $mPerfCpu
