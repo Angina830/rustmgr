@@ -11,6 +11,7 @@ use crate::assets::{AppIcon, TabularStyled as _, tabular_font_features};
 use crate::components::controls::{ButtonTone, action_btn};
 use crate::format::{format_count, format_percent_int, format_uptime};
 use crate::i18n::tr;
+use crate::theme::TypeScale;
 use crate::views;
 
 use super::*;
@@ -55,7 +56,7 @@ impl RustMgrApp {
             .bg(p.titlebar_bg)
             .border_t_1()
             .border_color(p.border_subtle)
-            .text_size(px(11.0))
+            .text_size(TypeScale::body_sm())
             .text_color(p.text_muted)
             // Left: Less/More details + live counts & load readouts
             .child(
@@ -110,7 +111,7 @@ impl RustMgrApp {
                             .child(
                                 h_flex()
                                     .items_center()
-                                    .gap_2p5()
+                                    .gap_2()
                                     .font_features(tnum.clone())
                                     .child(
                                         h_flex()
@@ -155,7 +156,7 @@ impl RustMgrApp {
             .child(
                 h_flex()
                     .items_center()
-                    .gap_1p5()
+                    .gap_1()
                     .flex_shrink_0()
                     .child(
                         action_btn(
@@ -275,9 +276,11 @@ impl Render for RustMgrApp {
         }
 
         // Step 2: Advance phase-locked continuous oscilloscope head and sync cached chart series
-        // once per telemetry sequence when viewing Performance (or at <= 1 FPS when unfocused / Eco).
+        // once per telemetry sequence when viewing Performance (or Split View, at <= 1 FPS when unfocused / Eco).
         let window_active = window.is_window_active();
+        let viewport_w = f32::from(window.viewport_size().width);
         self.last_window_active = window_active;
+        self.last_viewport_width = viewport_w;
         if !window_active && self.ctrl_freeze_active {
             self.ctrl_freeze_active = false;
             if let Some(pending) = self.pending_snapshot_during_ctrl.take() {
@@ -285,7 +288,8 @@ impl Render for RustMgrApp {
                 self.projected_dirty = true;
             }
         }
-        if self.active_tab == ActiveTab::Performance && !self.prefs.less_details {
+        let perf_visible = self.is_performance_visible(viewport_w);
+        if perf_visible {
             self.advance_chart_scroll(window_active);
             if self.prefs.eco_charts_1fps {
                 if self.perf_chart_cache.sequence == 0
@@ -325,8 +329,7 @@ impl Render for RustMgrApp {
 
         let need_perf_scroll = perf_chart_should_animate(
             window_active,
-            self.active_tab,
-            self.prefs.less_details,
+            perf_visible,
             self.is_paused,
             self.snapshot.sequence,
         );
@@ -341,10 +344,10 @@ impl Render for RustMgrApp {
                 cx.background_executor().timer(interval).await;
                 let _ = this.update(cx, |app, cx| {
                     app.perf_chart_frame_scheduled = false;
+                    let perf_vis = app.is_performance_visible(app.last_viewport_width);
                     if perf_chart_should_animate(
                         app.last_window_active,
-                        app.active_tab,
-                        app.prefs.less_details,
+                        perf_vis,
                         app.is_paused,
                         app.snapshot.sequence,
                     ) {
@@ -475,7 +478,10 @@ impl Render for RustMgrApp {
                                     this.prefs.column_widths.threads = new_w
                                 }
                             }
-                            this.prefs.column_widths.clamp_all();
+                            this.prefs.column_widths_customized = true;
+                            this.prefs
+                                .column_widths
+                                .clamp_for_language(this.prefs.language);
                             cx.notify();
                         }
                     }))
@@ -524,6 +530,7 @@ impl Render for RustMgrApp {
                     .on_action(cx.listener(Self::on_tab_services))
                     .on_action(cx.listener(Self::on_tab_settings))
                     .on_action(cx.listener(Self::on_toggle_sidebar))
+                    .on_action(cx.listener(Self::on_toggle_split_view))
                     .on_action(cx.listener(Self::on_cycle_theme))
                     .on_action(cx.listener(Self::on_toggle_mode))
                     .on_action(cx.listener(Self::on_run_new_task))

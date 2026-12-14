@@ -14,6 +14,7 @@ use crate::components::controls::{
 };
 use crate::components::ellipsis::ellipsis_text;
 use crate::i18n::{service_start_type_label, service_state_label, tr};
+use crate::theme::TypeScale;
 
 use super::common::*;
 use super::*;
@@ -94,7 +95,7 @@ pub fn render_services_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> i
 
     let actions = h_flex()
         .items_center()
-        .gap_1p5()
+        .gap_1()
         .child(segmented_control(
             "services-filter-tabs",
             vec![
@@ -241,7 +242,7 @@ pub fn render_services_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> i
                 .child(plain_hdr(s.col_pid, Some(72.0), true, &p))
                 .child(plain_hdr(s.services_display_name, None, false, &p))
                 .child(plain_hdr(s.col_status, Some(112.0), false, &p))
-                .child(plain_hdr(s.services_start_type, Some(102.0), false, &p)),
+                .child(plain_hdr(s.services_start_type, Some(112.0), false, &p)),
         )
         .child(
             div()
@@ -299,7 +300,7 @@ pub fn render_services_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> i
                                             h_flex()
                                                 .w(px(186.0))
                                                 .flex_shrink_0()
-                                                .px_2p5()
+                                                .px_2()
                                                 .items_center()
                                                 .overflow_hidden()
                                                 .child(
@@ -307,7 +308,7 @@ pub fn render_services_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> i
                                                         .flex_1()
                                                         .min_w_0()
                                                         .overflow_hidden()
-                                                        .text_size(px(12.5))
+                                                        .text_size(TypeScale::body_lg())
                                                         .font_weight(gpui::FontWeight::MEDIUM)
                                                         .text_color(pal.text_primary)
                                                         .child(ellipsis_text(sv.name.clone())),
@@ -324,9 +325,9 @@ pub fn render_services_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> i
                                             div()
                                                 .flex_1()
                                                 .min_w(px(160.0))
-                                                .px_2p5()
+                                                .px_2()
                                                 .overflow_hidden()
-                                                .text_size(px(12.0))
+                                                .text_size(TypeScale::body())
                                                 .text_color(pal.text_secondary)
                                                 .child(ellipsis_text(sv.display_name.clone())),
                                         )
@@ -335,7 +336,7 @@ pub fn render_services_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> i
                                                 .w(px(112.0))
                                                 .flex_shrink_0()
                                                 .h_full()
-                                                .px_2p5()
+                                                .px_2()
                                                 .items_center()
                                                 .child(status_pill(
                                                     ("svc-status", idx),
@@ -345,7 +346,7 @@ pub fn render_services_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> i
                                                 )),
                                         )
                                         .child(text_cell(
-                                            102.0,
+                                            112.0,
                                             service_start_type_label(sv.start_type, lang)
                                                 .to_string(),
                                             pal.text_muted,

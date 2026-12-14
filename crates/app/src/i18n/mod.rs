@@ -536,6 +536,15 @@ pub struct Strings {
     pub sc_export: &'static str,
     pub sc_shortcuts_help: &'static str,
     pub sc_key_hold_ctrl: &'static str,
+
+    // Split View (v1.2.0)
+    pub split_view_tip: &'static str,
+    pub split_view_narrow_tip: &'static str,
+    pub split_view_open_perf_tip: &'static str,
+    pub split_view_close_tip: &'static str,
+    pub settings_split_view: &'static str,
+    pub settings_split_view_desc: &'static str,
+    pub sc_toggle_split_view: &'static str,
 }
 
 /// Returns the static localized string table for `lang`.

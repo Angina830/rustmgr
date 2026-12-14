@@ -15,41 +15,35 @@ Out of scope: chat bots, Docker management, "cleaners" and "RAM optimizers", Win
 1. **One home screen.** `Processes` is the main screen. Everything else is secondary (tab, side panel, dialog).
 2. **Brand once.** The app name and icon appear once (window title bar). Do not repeat them in the sidebar or the header.
 3. **One place per action.** Do not duplicate the same button in several panels.
-4. **Shared tokens only.** Colors, radii, row height and fonts come from `ThemePalette` in `crates/app/src/theme.rs`. Do not hard-code them in a view.
+4. **Shared tokens only.** Colors, radii, row height, fonts (`ThemePalette`), typography (`TypeScale`), and spacing (`Space`) come from `crates/app/src/theme/`. Do not hard-code them in a view.
 5. **Columns stay readable.** A column cannot be narrowed so far that its header is cut off. Empty columns should not waste width.
 6. **Match neighbors.** A new screen reuses the spacing rhythm and type sizes of existing screens.
 7. **Two themes only:** Strict UI (Antigravity) and Task Manager+, each in Dark and Light. Do not bring back Liquid Glass.
 
-## 3. Type scale (approved, not yet applied in code)
+## 3. Type scale (`crates/app/src/theme/tokens.rs` — `TypeScale`)
 
-Current code uses 14 different inline `text_size(px(...))` values, many of them half pixels (9.5, 10.5, 11.5, 12.5, 13.5, 14.5). This is the main source of visual drift between tabs.
-
-Approved scale (use only these; no half pixels):
+All UI views and components use only these 6 integer pixel sizes (no half pixels):
 
 | Token | Size | Use |
 |---|---|---|
-| `caption` | 10 px | footers, secondary labels |
-| `body_sm` | 11 px | table cells, chips |
-| `body` | 12 px | default text, buttons |
-| `body_lg` | 13 px | emphasized rows, inputs |
-| `title` | 15 px | section and panel titles |
-| `display` | 20 px | big numbers on Performance |
+| `TypeScale::CAPTION` | 10 px | footers, secondary labels, badges |
+| `TypeScale::BODY_SM` | 11 px | table headers/cells, chips, secondary descriptions |
+| `TypeScale::BODY` | 12 px | default text, buttons, numeric cells |
+| `TypeScale::BODY_LG` | 13 px | emphasized rows, panel headers, titlebar titles |
+| `TypeScale::TITLE` | 15 px | section and card titles, overview stat tiles |
+| `TypeScale::DISPLAY` | 20 px | big numbers and page headers on Performance & Settings |
 
-Migration is a separate, reviewed change. Do not mix it with feature work.
+## 3b. Spacing scale (`crates/app/src/theme/tokens.rs` — `Space`)
 
-## 3b. Spacing scale (approved, not yet applied in code)
-
-Padding, gaps and margins use only these steps. No half steps (`0.5`, `1.5`, `2.5`) and no one-off pixel values.
+Padding, gaps and margins use only these steps (`gap_1..4`, `px_1..4`, `py_1..4`, `p_1..4`, `pl_6`/`pr_6`). No half steps (`0.5`, `1.5`, `2.5`) and no one-off pixel values:
 
 | Token | Size | Typical use |
 |---|---|---|
-| `space_1` | 4 px | gap inside a chip or between icon and label |
-| `space_2` | 8 px | gap between controls, default row padding |
-| `space_3` | 12 px | padding inside cards and panels |
-| `space_4` | 16 px | gap between sections, window content padding |
-| `space_6` | 24 px | large separation between page blocks |
-
-In GPUI, `gap_1/2/3/4` map to 4/8/12/16 px, so prefer the named helpers over `px(...)`. The most used values today are `gap_2` (50 uses), `gap_1` (33) and `gap_3` (28); they already fit this scale. Values to migrate: right paddings of 20, 22, 28 and 34 px in table cells, and `py` of 0.5 and 2.5.
+| `Space::S1` | 4 px | gap inside a chip or between icon and label |
+| `Space::S2` | 8 px | gap between controls, default row padding |
+| `Space::S3` | 12 px | padding inside cards and panels |
+| `Space::S4` | 16 px | gap between sections, window content padding, scrollbar clearance |
+| `Space::S6` | 24 px | large separation between page blocks |
 
 ## 4. Technical invariants (GPUI 0.2.x)
 
@@ -69,8 +63,9 @@ In GPUI, `gap_1/2/3/4` map to 4/8/12/16 px, so prefer the named helpers over `px
 - [ ] `cargo test --workspace`
 - [ ] Idle GPU stays low (see benchmarks); smooth scrolling still works.
 
-## 6. Known drift (to fix, tracked here)
+## 6. Known drift & resolved items
 
-- 14 distinct inline font sizes instead of a scale (section 3).
-- Column widths are fixed pixels (`ProcessColumnWidths`), so proportions drift with window size and display scale.
-- No shared spacing constants: paddings and gaps are inline per view (see section 3b for the approved scale).
+- **Resolved in `v1.2.0`**:
+  - Unified `TypeScale` (6 integer steps) and `Space` (5 integer steps) in `crates/app/src/theme/tokens.rs` across all views and components.
+  - Proportional `ProcessColumnWidths::resolve_for_width` with EN/RU header-safe minimums so columns fill available viewport width and never clip headers.
+  - Optional Split View (`Processes` left + compact `Performance` right, `Ctrl+\`) for viewports `>= 1100 px`.

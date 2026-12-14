@@ -91,7 +91,7 @@ Workspace crates: `crates/sys-core` (zero-GUI Win32/NTAPI core), `crates/service
 - `src/icons.rs` — bounded LRU GPU `IconCache` (`MAX_CACHED_ICONS` + `window.drop_image`).
 - `src/format.rs`, `src/export.rs` — byte/rate/percent/uptime formatters; CSV & JSON table exporters.
 - `src/i18n/` — `Language`, `Strings`, `tr()`, enum label helpers (`mod.rs`), static string tables `en.rs` and `ru.rs`.
-- `src/theme/` — `ThemeStyle`, `ColorMode`, `ThemePalette` (`mod.rs`), 4 palettes (`palettes.rs`), `AppPreferences` (`prefs.rs`), `tests.rs`.
+- `src/theme/` — `ThemeStyle`, `ColorMode`, `ThemePalette` (`mod.rs`), 4 palettes (`palettes.rs`), `AppPreferences` & proportional `ProcessColumnWidths` (`prefs.rs`), `TypeScale`/`Space` tokens (`tokens.rs`), `tests.rs`.
 - `src/process_model/` — `ProcessDisplayRow`, sorts & filters (`mod.rs`), grouping/tree projection (`projection.rs`), row anchoring (`anchoring.rs`), `tests.rs`.
 - `src/components/`:
   - `controls.rs` — pixel-exact `action_btn`, `icon_btn`, `status_dot_label`, `segmented_control` (`CONTROL_HEIGHT = 28`, `ICON_BTN_COMPACT = 26`).
@@ -116,7 +116,7 @@ Workspace crates: `crates/sys-core` (zero-GUI Win32/NTAPI core), `crates/service
   - `sidebar.rs` — collapsible `228px <-> 48px` nav rail, live CPU/RAM/GPU mini-meters, Settings button.
   - `processes/` — `mod.rs` (table + inspector split), `toolbar.rs` (`ToolbarLayoutMode`), `table_header.rs`, `rows.rs`, `process_row.rs`, `less_details.rs`, `menus.rs`, `dialogs.rs`, `tests.rs`.
   - `inspector/` — `mod.rs`, `common.rs`, `overview.rs`, `peb_token.rs`, `threads.rs`, `modules.rs`, `network.rs`, `handles.rs`, `memory.rs`, `file_lock.rs`, `tests.rs`.
-  - `performance/` — `mod.rs`, `rail.rs`, `cpu.rs`, `memory.rs`, `disk.rs`, `network.rs`, `gpu.rs`, `widgets.rs`, `summary.rs`, `tests.rs`.
+  - `performance/` — `mod.rs`, `rail.rs`, `split.rs` (Split View pane), `cpu.rs`, `memory.rs`, `disk.rs`, `network.rs`, `gpu.rs`, `widgets.rs`, `summary.rs`, `tests.rs`.
   - `extra_tabs/` — `mod.rs`, `common.rs`, `app_history.rs`, `startup.rs`, `users.rs`, `details.rs`, `services.rs`.
   - `settings/` — `mod.rs`, `common.rs`, `system_integration.rs`, `preview.rs`, `shortcuts.rs`, `tests.rs`.
 

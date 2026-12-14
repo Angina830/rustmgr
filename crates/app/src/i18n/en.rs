@@ -492,4 +492,12 @@ pub(super) static EN: Strings = Strings {
     sc_export: "Export current table to CSV",
     sc_shortcuts_help: "Show keyboard shortcuts",
     sc_key_hold_ctrl: "Hold Ctrl",
+
+    split_view_tip: "Toggle Split View (Processes + Performance, Ctrl+\\)",
+    split_view_narrow_tip: "Split View requires at least 1100 px window width",
+    split_view_open_perf_tip: "Open full Performance view (Ctrl+2)",
+    split_view_close_tip: "Close Split View",
+    settings_split_view: "Split View (Processes + Performance)",
+    settings_split_view_desc: "Show a compact Performance pane beside Processes when window width is at least 1100 px",
+    sc_toggle_split_view: "Toggle Split View (Processes + Performance)",
 };

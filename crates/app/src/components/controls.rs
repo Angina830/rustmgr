@@ -14,7 +14,7 @@ use gpui_component::tooltip::Tooltip;
 use gpui_component::{Icon, h_flex};
 
 use crate::components::ellipsis::ellipsis_text;
-use crate::theme::ThemePalette;
+use crate::theme::{Space, ThemePalette, TypeScale};
 
 /// Standard height (`px`) for toolbar buttons, segmented switches, and settings actions.
 pub const CONTROL_HEIGHT: f32 = 28.0;
@@ -61,9 +61,17 @@ pub fn action_btn(
     } else {
         ICON_SIZE
     };
-    let text_px = if is_compact_footer { 11.0 } else { 12.0 };
-    let pad_x = if is_compact_footer { 6.0 } else { 8.0 };
-    let gap_px = if is_compact_footer { 4.0 } else { 6.0 };
+    let text_px = if is_compact_footer {
+        TypeScale::BODY_SM
+    } else {
+        TypeScale::BODY
+    };
+    let pad_x = if is_compact_footer {
+        Space::S1
+    } else {
+        Space::S2
+    };
+    let gap_px = Space::S1;
     let icon_only = label.is_none();
 
     let (bg, border, fg, hover_bg, hover_border, hover_fg, active_bg, has_border) = match tone {
@@ -212,7 +220,7 @@ pub fn status_dot_label(
         .id(id)
         .min_w_0()
         .items_center()
-        .gap(px(6.0))
+        .gap_1()
         .when_some(tooltip, |el, tip| {
             el.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
         })
@@ -227,7 +235,7 @@ pub fn status_dot_label(
             div()
                 .min_w_0()
                 .overflow_hidden()
-                .text_size(px(12.0))
+                .text_size(TypeScale::body())
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(text_color)
                 .child(ellipsis_text(label.into())),
@@ -327,20 +335,20 @@ pub fn segmented_control(
             .h_full()
             .map(|el| {
                 if equal_segments {
-                    el.flex_1().min_w_0().px(px(8.0))
+                    el.flex_1().min_w_0().px_2()
                 } else {
-                    el.flex_shrink_0().px(px(8.0))
+                    el.flex_shrink_0().px_2()
                 }
             })
             .items_center()
             .justify_center()
-            .gap(px(6.0))
+            .gap_1()
             .rounded(px(4.0))
             .bg(seg_bg)
             .when(active && !use_accent, |el| {
                 el.border_1().border_color(seg_border)
             })
-            .text_size(px(12.0))
+            .text_size(TypeScale::body())
             .font_weight(seg_weight)
             .text_color(seg_fg)
             .cursor_pointer()

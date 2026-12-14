@@ -193,6 +193,7 @@ impl RustMgrApp {
         cx: &mut Context<Self>,
     ) {
         self.resizing_column = Some((col, start_x, start_width));
+        self.prefs.column_widths_customized = true;
         cx.notify();
     }
 
@@ -213,6 +214,9 @@ impl RustMgrApp {
             ResizableColumn::Gpu => self.prefs.column_widths.gpu = def.gpu,
             ResizableColumn::Threads => self.prefs.column_widths.threads = def.threads,
         }
+        self.prefs
+            .column_widths
+            .clamp_for_language(self.prefs.language);
         self.prefs.save();
         cx.notify();
     }
@@ -220,6 +224,10 @@ impl RustMgrApp {
     /// Resets all process table columns back to their default widths.
     pub(crate) fn reset_all_column_widths(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.prefs.column_widths = ProcessColumnWidths::default();
+        self.prefs
+            .column_widths
+            .clamp_for_language(self.prefs.language);
+        self.prefs.column_widths_customized = false;
         self.prefs.save();
         self.notify_info(tr(self.prefs.language).notif_columns_reset, window, cx);
         cx.notify();
@@ -295,6 +303,7 @@ impl RustMgrApp {
             return;
         }
         self.prefs.language = lang;
+        self.prefs.column_widths.clamp_for_language(lang);
         self.prefs.save();
         let placeholder = tr(lang).search_placeholder;
         self.search_input
@@ -399,6 +408,56 @@ impl RustMgrApp {
         };
         self.sidebar_width_anim
             .animate_to(target_w, MOTION_DURATION_MS);
+        cx.notify();
+    }
+
+    /// Returns whether the Split View compact Performance pane is currently visible beside Processes.
+    #[must_use]
+    pub(crate) fn is_split_performance_visible(&self, viewport_w: f32) -> bool {
+        let inspector_covering = self.inspector_anim.value() > 0.01
+            && (self.selected_process.is_some() || self.closing_inspector_snapshot.is_some());
+        self.active_tab == ActiveTab::Processes
+            && !self.prefs.less_details
+            && self.prefs.split_view
+            && crate::views::performance::split_view_fits(viewport_w)
+            && !inspector_covering
+    }
+
+    /// Returns whether live Performance oscilloscope charts are currently visible (full tab or Split View).
+    #[must_use]
+    pub(crate) fn is_performance_visible(&self, viewport_w: f32) -> bool {
+        (self.active_tab == ActiveTab::Performance && !self.prefs.less_details)
+            || self.is_split_performance_visible(viewport_w)
+    }
+
+    pub(crate) fn toggle_split_view(&mut self, cx: &mut Context<Self>) {
+        let next = !self.prefs.split_view;
+        self.set_split_view(next, cx);
+    }
+
+    pub(crate) fn set_split_view(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.prefs.split_view == enabled {
+            return;
+        }
+        self.prefs.split_view = enabled;
+        self.prefs.save();
+        if enabled {
+            // If an inspector drawer is currently covering the right slot on Processes, clear the
+            // transient selection so the newly enabled Split View appears immediately; selecting a
+            // process later still opens the Inspector temporarily over the Performance pane.
+            if self.active_tab == ActiveTab::Processes
+                && self.prefs.show_process_inspector
+                && self.selected_process.is_some()
+            {
+                self.selected_process = None;
+                self.selected_group_key = None;
+                self.selected_priority = None;
+                self.pinned_anchor = None;
+                self.closing_inspector_snapshot = None;
+                self.inspector_anim = ScalarAnim::stationary(0.0);
+            }
+            self.perf_chart_cache.sync_from(&self.snapshot);
+        }
         cx.notify();
     }
 

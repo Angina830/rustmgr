@@ -13,7 +13,7 @@ use crate::components::ellipsis::ellipsis_text;
 use crate::format::{format_memory_compact, format_percent, format_rate, heat_ratio};
 use crate::i18n::{Language, category_label_i18n};
 use crate::process_model::ProcessDisplayRow;
-use crate::theme::{ProcessColumnVisibility, ProcessColumnWidths, ThemePalette};
+use crate::theme::{ProcessColumnVisibility, ProcessColumnWidths, ThemePalette, TypeScale};
 
 use super::SCROLLBAR_GUTTER;
 use super::menus::populate_process_menu;
@@ -181,7 +181,7 @@ pub(super) fn render_category_row(
         .border_color(p.divider)
         .child(
             div()
-                .text_size(px(11.5))
+                .text_size(TypeScale::body_sm())
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_color(p.text_secondary)
                 .child(category_label_i18n(category, lang)),
@@ -189,7 +189,7 @@ pub(super) fn render_category_row(
         .child(
             div()
                 .font_features(tabular_font_features())
-                .text_size(px(11.0))
+                .text_size(TypeScale::body_sm())
                 .text_color(p.text_muted)
                 .child(format!("{group_count} ({process_count})")),
         )
@@ -296,7 +296,7 @@ pub(super) fn render_group_row(
                 .flex_shrink_0()
                 .pl_2()
                 .pr_2()
-                .gap_1p5()
+                .gap_1()
                 .overflow_hidden()
                 // Dedicated disclosure chevron button (click toggles expand without interfering with selection)
                 .child(
@@ -326,7 +326,7 @@ pub(super) fn render_group_row(
                         .flex_1()
                         .min_w_0()
                         .overflow_hidden()
-                        .text_size(px(12.5))
+                        .text_size(TypeScale::body_lg())
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(p.text_primary)
                         .child(ellipsis_text(display_name)),
@@ -335,7 +335,7 @@ pub(super) fn render_group_row(
                     div()
                         .flex_shrink_0()
                         .font_features(tabular_font_features())
-                        .text_size(px(11.0))
+                        .text_size(TypeScale::body_sm())
                         .text_color(p.text_muted)
                         .child(format!("({member_count})")),
                 ),

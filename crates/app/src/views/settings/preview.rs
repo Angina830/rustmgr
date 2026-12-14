@@ -2,7 +2,7 @@ use gpui::{Entity, IntoElement, div, prelude::*, px};
 use gpui_component::{h_flex, v_flex};
 
 use crate::app::RustMgrApp;
-use crate::theme::{ThemeId, ThemePalette, ThemeStyle};
+use crate::theme::{ThemeId, ThemePalette, ThemeStyle, TypeScale};
 
 pub(super) fn render_style_preview_card(
     app: &RustMgrApp,
@@ -28,7 +28,7 @@ pub(super) fn render_style_preview_card(
         .flex_shrink_0()
         .min_w_0()
         .p_3()
-        .gap_2p5()
+        .gap_2()
         .rounded(active_palette.radius_surface)
         .bg(if selected {
             active_palette.accent_soft
@@ -70,7 +70,7 @@ pub(super) fn render_style_preview_card(
                     v_flex()
                         .w(px(40.0))
                         .h_full()
-                        .p_1p5()
+                        .p_1()
                         .gap_1()
                         .bg(preview.sidebar_bg)
                         .border_r_1()
@@ -102,7 +102,7 @@ pub(super) fn render_style_preview_card(
                         .flex_1()
                         .h_full()
                         .p_2()
-                        .gap_1p5()
+                        .gap_1()
                         .bg(preview.panel_bg)
                         .child(
                             h_flex()
@@ -134,7 +134,7 @@ pub(super) fn render_style_preview_card(
                                     h_flex()
                                         .size_full()
                                         .items_end()
-                                        .px_1p5()
+                                        .px_1()
                                         .pb_1()
                                         .gap_1()
                                         .child(
@@ -166,7 +166,7 @@ pub(super) fn render_style_preview_card(
             v_flex()
                 .w_full()
                 .min_w_0()
-                .gap(px(2.0))
+                .gap_1()
                 .child(
                     h_flex()
                         .w_full()
@@ -175,7 +175,7 @@ pub(super) fn render_style_preview_card(
                         .justify_between()
                         .child(
                             div()
-                                .text_size(px(13.0))
+                                .text_size(TypeScale::body_lg())
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(active_palette.text_primary)
                                 .child(style.label_i18n(lang)),
@@ -185,7 +185,7 @@ pub(super) fn render_style_preview_card(
                     div()
                         .w_full()
                         .min_w_0()
-                        .text_size(px(11.5))
+                        .text_size(TypeScale::body_sm())
                         .text_color(active_palette.text_muted)
                         .child(style.description_i18n(lang)),
                 ),

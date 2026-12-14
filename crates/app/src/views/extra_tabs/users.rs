@@ -14,6 +14,7 @@ use crate::components::controls::{ButtonTone, CONTROL_HEIGHT, action_btn};
 use crate::components::ellipsis::ellipsis_text;
 use crate::format::{format_memory_compact, format_percent, format_rate};
 use crate::i18n::tr;
+use crate::theme::TypeScale;
 use crate::views::processes::populate_process_menu;
 
 use super::common::*;
@@ -133,7 +134,7 @@ pub fn render_users_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> impl
     let selected = app.selected_process_info().cloned();
     let actions = h_flex()
         .items_center()
-        .gap_1p5()
+        .gap_1()
         .when_some(selected, |el, sel| {
             let pid = sel.pid;
             let nm = sel.name.clone();
@@ -261,7 +262,7 @@ pub fn render_users_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> impl
                                                 h_flex()
                                                     .flex_1()
                                                     .min_w(px(200.0))
-                                                    .px_2p5()
+                                                    .px_2()
                                                     .gap_2()
                                                     .items_center()
                                                     .overflow_hidden()
@@ -281,7 +282,7 @@ pub fn render_users_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> impl
                                                         div()
                                                             .min_w_0()
                                                             .overflow_hidden()
-                                                            .text_size(px(12.5))
+                                                            .text_size(TypeScale::body_lg())
                                                             .font_weight(gpui::FontWeight::SEMIBOLD)
                                                             .text_color(pal.text_primary)
                                                             .child(ellipsis_text(label.clone())),
@@ -289,11 +290,14 @@ pub fn render_users_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> impl
                                                     .child(
                                                         div()
                                                             .flex_shrink_0()
-                                                            .px_1p5()
+                                                            .px_1()
+                                                            .h(px(16.0))
+                                                            .flex()
+                                                            .items_center()
                                                             .rounded(pal.radius_badge)
                                                             .bg(pal.elevated_bg)
                                                             .font_features(tnum.clone())
-                                                            .text_size(px(10.5))
+                                                            .text_size(TypeScale::caption())
                                                             .text_color(pal.text_muted)
                                                             .child(format!(
                                                                 "{} {} · {process_count}",
@@ -378,8 +382,8 @@ pub fn render_users_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> impl
                                                 h_flex()
                                                     .flex_1()
                                                     .min_w(px(200.0))
-                                                    .pl(px(34.0))
-                                                    .pr_2p5()
+                                                    .pl_6()
+                                                    .pr_2()
                                                     .gap_2()
                                                     .items_center()
                                                     .overflow_hidden()
@@ -389,7 +393,7 @@ pub fn render_users_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> impl
                                                             .flex_1()
                                                             .min_w_0()
                                                             .overflow_hidden()
-                                                            .text_size(px(12.5))
+                                                            .text_size(TypeScale::body_lg())
                                                             .text_color(pal.text_primary)
                                                             .child(ellipsis_text(
                                                                 proc.display_name().to_string(),

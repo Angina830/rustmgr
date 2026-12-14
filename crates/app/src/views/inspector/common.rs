@@ -7,15 +7,15 @@ use crate::app::RustMgrApp;
 use crate::assets::{AppIcon, TabularStyled as _, tabular_font_features};
 use crate::components::ellipsis::ellipsis_text;
 use crate::i18n::tr;
-use crate::theme::ThemePalette;
+use crate::theme::{ThemePalette, TypeScale};
 
 pub(super) fn inspector_padded_state(child: impl IntoElement) -> impl IntoElement {
     div()
         .flex_1()
         .min_h_0()
         .w_full()
-        .pl_3p5()
-        .pr(px(20.0))
+        .pl_3()
+        .pr_4()
         .py_3()
         .child(child)
 }
@@ -25,8 +25,8 @@ pub(super) fn inspector_card(p: &ThemePalette) -> gpui::Div {
         .w_full()
         .min_w_0()
         .px_3()
-        .py_2p5()
-        .gap(px(2.0))
+        .py_2()
+        .gap_1()
         .rounded(p.radius_control)
         .bg(p.surface_bg)
         .border_1()
@@ -36,7 +36,7 @@ pub(super) fn inspector_card(p: &ThemePalette) -> gpui::Div {
 pub(super) fn inspector_section_label(text: &'static str, p: &ThemePalette) -> impl IntoElement {
     div()
         .pb_1()
-        .text_size(px(11.5))
+        .text_size(TypeScale::body_sm())
         .font_weight(gpui::FontWeight::SEMIBOLD)
         .text_color(p.text_secondary)
         .child(text)
@@ -48,11 +48,11 @@ pub(super) fn kv_row(label: &'static str, value: String, p: &ThemePalette) -> im
         .items_center()
         .justify_between()
         .gap_3()
-        .py(px(3.0))
+        .py_1()
         .child(
             div()
                 .flex_shrink_0()
-                .text_size(px(11.5))
+                .text_size(TypeScale::body_sm())
                 .text_color(p.text_muted)
                 .child(label),
         )
@@ -61,7 +61,7 @@ pub(super) fn kv_row(label: &'static str, value: String, p: &ThemePalette) -> im
                 .min_w_0()
                 .overflow_hidden()
                 .font_features(tabular_font_features())
-                .text_size(px(11.5))
+                .text_size(TypeScale::body_sm())
                 .font_weight(gpui::FontWeight::MEDIUM)
                 .text_color(p.text_primary)
                 .child(ellipsis_text(value)),
@@ -76,12 +76,14 @@ pub(super) fn badge_pill(
 ) -> impl IntoElement {
     div()
         .flex_shrink_0()
-        .px_1p5()
-        .py(px(1.0))
+        .px_1()
+        .h(px(16.0))
+        .flex()
+        .items_center()
         .rounded(p.radius_badge)
         .bg(bg)
         .font_features(tabular_font_features())
-        .text_size(px(10.0))
+        .text_size(TypeScale::caption())
         .font_weight(gpui::FontWeight::MEDIUM)
         .text_color(fg)
         .child(label.into())
@@ -99,12 +101,14 @@ pub(super) fn badge_pill_truncating(
         .min_w_0()
         .max_w_full()
         .overflow_hidden()
-        .px_1p5()
-        .py(px(1.0))
+        .px_1()
+        .h(px(16.0))
+        .flex()
+        .items_center()
         .rounded(p.radius_badge)
         .bg(bg)
         .font_features(tabular_font_features())
-        .text_size(px(10.0))
+        .text_size(TypeScale::caption())
         .font_weight(gpui::FontWeight::MEDIUM)
         .text_color(fg)
         .child(ellipsis_text(label))
@@ -116,7 +120,7 @@ pub(super) fn muted_notice(
 ) -> impl IntoElement {
     div()
         .py_1()
-        .text_size(px(11.5))
+        .text_size(TypeScale::body_sm())
         .text_color(p.text_muted)
         .child(text.into())
 }
@@ -136,7 +140,7 @@ pub(super) fn access_denied_notice(
         .w_full()
         .items_center()
         .gap_2()
-        .px_2p5()
+        .px_2()
         .py_2()
         .rounded(p.radius_control)
         .bg(p.warning_soft)
@@ -152,7 +156,7 @@ pub(super) fn access_denied_notice(
             div()
                 .flex_1()
                 .min_w_0()
-                .text_size(px(11.0))
+                .text_size(TypeScale::body_sm())
                 .text_color(p.text_secondary)
                 .child(text),
         )

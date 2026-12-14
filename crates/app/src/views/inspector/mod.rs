@@ -37,7 +37,7 @@ use crate::assets::AppIcon;
 use crate::components::controls::{ICON_BTN_COMPACT, icon_btn};
 use crate::components::ellipsis::ellipsis_text;
 use crate::i18n::{Language, tr};
-use crate::theme::ThemePalette;
+use crate::theme::{ThemePalette, TypeScale};
 
 pub(super) const MAX_RENDERED_ENV_VARS: usize = 200;
 pub(super) const THREAD_ROW_HEIGHT: f32 = 82.0;
@@ -92,8 +92,8 @@ pub fn render_process_inspector(
                         v_flex()
                             .w_full()
                             .min_w_0()
-                            .pl_3p5()
-                            .pr(px(20.0))
+                            .pl_3()
+                            .pr_4()
                             .py_3()
                             .gap_3()
                             .child(render_overview_tab(app, &proc, p, cx)),
@@ -122,15 +122,15 @@ pub fn render_process_inspector(
             h_flex()
                 .items_center()
                 .justify_between()
-                .px_3p5()
-                .py_2p5()
+                .px_3()
+                .py_3()
                 .border_b_1()
                 .border_color(p.divider)
                 .gap_2()
                 .child(
                     h_flex()
                         .items_center()
-                        .gap_2p5()
+                        .gap_2()
                         .flex_1()
                         .min_w_0()
                         .child(render_icon_slot(icon_img, p))
@@ -138,13 +138,13 @@ pub fn render_process_inspector(
                             v_flex()
                                 .flex_1()
                                 .min_w_0()
-                                .gap(px(1.0))
+                                .gap_1()
                                 .child(
                                     div()
                                         .w_full()
                                         .min_w_0()
                                         .overflow_hidden()
-                                        .text_size(px(13.0))
+                                        .text_size(TypeScale::body_lg())
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .text_color(p.text_primary)
                                         .child(ellipsis_text(proc.display_name().to_string())),
@@ -155,7 +155,7 @@ pub fn render_process_inspector(
                                         .min_w_0()
                                         .overflow_hidden()
                                         .font_family(p.font_mono)
-                                        .text_size(px(11.0))
+                                        .text_size(TypeScale::body_sm())
                                         .text_color(p.text_muted)
                                         .child(ellipsis_text(format!(
                                             "PID {} · PPID {} · {}",
@@ -245,8 +245,8 @@ pub(super) fn render_inspector_tab_bar(
         .w_full()
         .flex_shrink_0()
         .px_2()
-        .py_1p5()
-        .gap(px(2.0))
+        .py_1()
+        .gap_1()
         .bg(p.header_bg)
         .border_b_1()
         .border_color(p.border_subtle)
@@ -285,7 +285,7 @@ pub(super) fn render_inspector_tab_bar(
                         .max_w_full()
                         .min_w_0()
                         .overflow_hidden()
-                        .text_size(px(10.5))
+                        .text_size(TypeScale::caption())
                         .font_weight(if is_active {
                             gpui::FontWeight::SEMIBOLD
                         } else {

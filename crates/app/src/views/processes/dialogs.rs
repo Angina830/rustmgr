@@ -9,7 +9,7 @@ use gpui_component::{Sizable as _, WindowExt as _, h_flex, v_flex};
 use crate::app::{AffinityEditorState, RunTaskDialogState, RustMgrApp};
 use crate::assets::{TabularStyled as _, tabular_font_features};
 use crate::i18n::{Language, tr};
-use crate::theme::ThemePalette;
+use crate::theme::{ThemePalette, TypeScale};
 
 /// Opens a native animated `gpui_component::dialog::Dialog` to configure CPU Affinity.
 ///
@@ -75,7 +75,7 @@ pub fn show_affinity_dialog(
                             .child(
                                 div()
                                     .font_features(tabular_font_features())
-                                    .text_size(px(12.0))
+                                    .text_size(TypeScale::body())
                                     .text_color(p.text_secondary)
                                     .child(format!(
                                         "{} (PID {}) · {selected_count} / {} {}",
@@ -195,7 +195,7 @@ pub fn show_run_task_dialog(
                     .gap_3()
                     .child(
                         div()
-                            .text_size(px(12.5))
+                            .text_size(TypeScale::body())
                             .text_color(p.text_secondary)
                             .child(s.dlg_run_desc),
                     )

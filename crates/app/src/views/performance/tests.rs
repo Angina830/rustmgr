@@ -118,3 +118,16 @@ fn performance_summary_formats_all_five_resources_cleanly() {
     let gpu_s = format_performance_summary(&snap, &PerfResource::Gpu(0), Language::En);
     assert!(gpu_s.contains("Radeon RX 6700 XT") && gpu_s.contains("7.5%"));
 }
+
+#[test]
+fn split_view_thresholds_and_pane_widths_stay_balanced() {
+    assert!(!split_view_fits(860.0));
+    assert!(!split_view_fits(1099.0));
+    assert!(split_view_fits(1100.0));
+    assert!(split_view_fits(1260.0));
+
+    let (left, right) = split_pane_widths(1200.0);
+    assert!((360.0..=540.0).contains(&right));
+    assert!(left >= 660.0);
+    assert!((left + right - 1200.0).abs() < 1.0);
+}

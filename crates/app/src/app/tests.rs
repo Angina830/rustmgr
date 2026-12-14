@@ -132,48 +132,12 @@ fn perf_frame_interval_and_footer_uptime_adapt_to_view_and_width() {
     assert!(footer_shows_uptime(980.0));
     assert!(footer_shows_uptime(1260.0));
 
-    assert!(perf_chart_should_animate(
-        true,
-        ActiveTab::Performance,
-        false,
-        false,
-        5
-    ));
-    assert!(!perf_chart_should_animate(
-        false,
-        ActiveTab::Performance,
-        false,
-        false,
-        5
-    ));
-    assert!(!perf_chart_should_animate(
-        true,
-        ActiveTab::Processes,
-        false,
-        false,
-        5
-    ));
-    assert!(!perf_chart_should_animate(
-        true,
-        ActiveTab::Performance,
-        true,
-        false,
-        5
-    ));
-    assert!(!perf_chart_should_animate(
-        true,
-        ActiveTab::Performance,
-        false,
-        true,
-        5
-    ));
-    assert!(!perf_chart_should_animate(
-        true,
-        ActiveTab::Performance,
-        false,
-        false,
-        1
-    ));
+    // Active Performance tab or active Split View animates when focused, unpaused, and sequence > 1.
+    assert!(perf_chart_should_animate(true, true, false, 5));
+    assert!(!perf_chart_should_animate(false, true, false, 5));
+    assert!(!perf_chart_should_animate(true, false, false, 5));
+    assert!(!perf_chart_should_animate(true, true, true, 5));
+    assert!(!perf_chart_should_animate(true, true, false, 1));
 }
 
 #[test]

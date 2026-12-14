@@ -12,7 +12,7 @@ use crate::components::charts::{ChartConfig, ChartValueFormatter, area_chart, au
 use crate::components::ellipsis::ellipsis_text;
 use crate::format::{format_bytes, format_nonneg_1dp, format_percent, format_rate};
 use crate::i18n::{drive_type_label_i18n, tr};
-use crate::theme::{ThemePalette, ThemeStyle};
+use crate::theme::{ThemePalette, ThemeStyle, TypeScale};
 
 use super::widgets::*;
 use super::*;
@@ -129,7 +129,7 @@ pub(super) fn render_disk_detail(
 
     let disk_title = v_flex()
         .flex_1()
-        .gap(px(2.0))
+        .gap_1()
         .min_w_0()
         .child(
             h_flex()
@@ -138,7 +138,7 @@ pub(super) fn render_disk_detail(
                 .child(
                     div()
                         .whitespace_nowrap()
-                        .text_size(px(20.0))
+                        .text_size(TypeScale::display())
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(p.text_primary)
                         .child(title),
@@ -147,7 +147,7 @@ pub(super) fn render_disk_detail(
                     div()
                         .whitespace_nowrap()
                         .font_features(tabular_font_features())
-                        .text_size(px(20.0))
+                        .text_size(TypeScale::display())
                         .font_weight(gpui::FontWeight::BOLD)
                         .text_color(p.chart_disk)
                         .child(format_percent(active_pct)),
@@ -159,7 +159,7 @@ pub(super) fn render_disk_detail(
                     .w_full()
                     .min_w_0()
                     .overflow_hidden()
-                    .text_size(px(12.5))
+                    .text_size(TypeScale::body())
                     .text_color(p.text_muted)
                     .child(ellipsis_text(subtitle)),
             )
@@ -176,7 +176,7 @@ pub(super) fn render_disk_detail(
         .gap_x_3()
         .gap_y_1()
         .font_features(tabular_font_features())
-        .text_size(px(12.5))
+        .text_size(TypeScale::body())
         .child(legend_dot(
             p.chart_disk,
             format!("{} {}", s.perf_read, format_rate(read_bps)),
@@ -210,7 +210,7 @@ pub(super) fn render_disk_detail(
     };
 
     v_flex()
-        .gap_5()
+        .gap_4()
         .child(disk_header)
         .child(
             div()
@@ -219,7 +219,7 @@ pub(super) fn render_disk_detail(
                 .gap_4()
                 .child(
                     v_flex()
-                        .gap_1p5()
+                        .gap_1()
                         .child(chart_axis_header(s.perf_active_time, "100%", p))
                         .child(div().h(px(196.0)).w_full().child(area_chart(ChartConfig {
                             primary: active_series,
@@ -246,7 +246,7 @@ pub(super) fn render_disk_detail(
                 )
                 .child(
                     v_flex()
-                        .gap_1p5()
+                        .gap_1()
                         .child(chart_axis_header(
                             s.perf_transfer_rate,
                             &format_rate(tp_max as u64),
@@ -346,14 +346,14 @@ pub(super) fn render_disk_detail(
                                             .items_center()
                                             .child(
                                                 div()
-                                                    .text_size(px(13.0))
+                                                    .text_size(TypeScale::body_lg())
                                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                                     .text_color(p.text_primary)
                                                     .child(v.root_path.clone()),
                                             )
                                             .child(
                                                 div()
-                                                    .text_size(px(11.5))
+                                                    .text_size(TypeScale::body_sm())
                                                     .text_color(p.text_muted)
                                                     .child(
                                                         drive_type_label_i18n(
@@ -369,7 +369,7 @@ pub(super) fn render_disk_detail(
                                         h_flex()
                                             .justify_between()
                                             .font_features(tabular_font_features())
-                                            .text_size(px(11.5))
+                                            .text_size(TypeScale::body_sm())
                                             .text_color(p.text_secondary)
                                             .child(format!(
                                                 "{} / {}",

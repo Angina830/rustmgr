@@ -29,27 +29,162 @@ impl Default for ProcessColumnWidths {
         Self {
             name: 300.0,
             pid: 64.0,
-            status: 82.0,
+            status: 92.0,
             cpu: 74.0,
             memory: 90.0,
             disk: 90.0,
             gpu: 66.0,
-            threads: 66.0,
+            threads: 76.0,
         }
     }
 }
 
 impl ProcessColumnWidths {
-    /// Clamps every column width to safe ergonomic bounds.
-    pub fn clamp_all(&mut self) {
-        self.name = self.name.clamp(140.0, 720.0);
-        self.pid = self.pid.clamp(48.0, 140.0);
-        self.status = self.status.clamp(60.0, 180.0);
-        self.cpu = self.cpu.clamp(56.0, 160.0);
-        self.memory = self.memory.clamp(68.0, 200.0);
-        self.disk = self.disk.clamp(68.0, 220.0);
-        self.gpu = self.gpu.clamp(52.0, 160.0);
-        self.threads = self.threads.clamp(52.0, 140.0);
+    const MAX_NAME: f32 = 1200.0;
+    const MAX_PID: f32 = 140.0;
+    const MAX_STATUS: f32 = 180.0;
+    const MAX_CPU: f32 = 160.0;
+    const MAX_MEMORY: f32 = 200.0;
+    const MAX_DISK: f32 = 220.0;
+    const MAX_GPU: f32 = 160.0;
+    const MAX_THREADS: f32 = 140.0;
+
+    /// Minimum readable column widths per language so header labels + sort icons never clip.
+    #[must_use]
+    pub const fn min_widths(lang: Language) -> Self {
+        match lang {
+            Language::En => Self {
+                name: 160.0,
+                pid: 56.0,
+                status: 72.0,
+                cpu: 60.0,
+                memory: 78.0,
+                disk: 72.0,
+                gpu: 58.0,
+                threads: 72.0,
+            },
+            Language::Ru => Self {
+                name: 160.0,
+                pid: 56.0,
+                status: 88.0,
+                cpu: 60.0,
+                memory: 80.0,
+                disk: 72.0,
+                gpu: 58.0,
+                threads: 76.0,
+            },
+        }
+    }
+
+    /// Clamps every column width to safe ergonomic bounds for `lang`.
+    pub fn clamp_for_language(&mut self, lang: Language) {
+        let min = Self::min_widths(lang);
+        self.name = self.name.clamp(min.name, Self::MAX_NAME);
+        self.pid = self.pid.clamp(min.pid, Self::MAX_PID);
+        self.status = self.status.clamp(min.status, Self::MAX_STATUS);
+        self.cpu = self.cpu.clamp(min.cpu, Self::MAX_CPU);
+        self.memory = self.memory.clamp(min.memory, Self::MAX_MEMORY);
+        self.disk = self.disk.clamp(min.disk, Self::MAX_DISK);
+        self.gpu = self.gpu.clamp(min.gpu, Self::MAX_GPU);
+        self.threads = self.threads.clamp(min.threads, Self::MAX_THREADS);
+    }
+
+    /// Resolves effective rendered column widths proportionally to `table_avail_width`
+    /// (excluding `scrollbar_gutter`), preserving readable header minimums in `lang`.
+    #[must_use]
+    pub fn resolve_for_width(
+        mut self,
+        vis: ProcessColumnVisibility,
+        table_avail_width: f32,
+        lang: Language,
+        scrollbar_gutter: f32,
+        compress_to_fit: bool,
+    ) -> Self {
+        self.clamp_for_language(lang);
+        let min = Self::min_widths(lang);
+        let content_avail = (table_avail_width - scrollbar_gutter).max(0.0);
+        let cur_total = self.name + self.visible_fixed_sum(vis);
+
+        if content_avail > cur_total + 0.5 {
+            let surplus = content_avail - cur_total;
+            let fixed_sum = self.visible_fixed_sum(vis);
+            let name_target_share = if fixed_sum > 0.0 {
+                surplus * 0.55
+            } else {
+                surplus
+            };
+            let new_name = (self.name + name_target_share).min(Self::MAX_NAME);
+            let used_by_name = new_name - self.name;
+            self.name = new_name;
+
+            let remaining = (surplus - used_by_name).max(0.0);
+            if remaining > 0.0 && fixed_sum > 0.0 {
+                let mut distributed = 0.0_f32;
+                let mut grow = |val: &mut f32, shown: bool, max_val: f32| {
+                    if !shown {
+                        return;
+                    }
+                    let share = remaining * (*val / fixed_sum);
+                    let next = (*val + share).min(max_val);
+                    distributed += next - *val;
+                    *val = next;
+                };
+                grow(&mut self.pid, vis.pid, Self::MAX_PID);
+                grow(&mut self.status, vis.status, Self::MAX_STATUS);
+                grow(&mut self.cpu, vis.cpu, Self::MAX_CPU);
+                grow(&mut self.memory, vis.memory, Self::MAX_MEMORY);
+                grow(&mut self.disk, vis.disk, Self::MAX_DISK);
+                grow(&mut self.gpu, vis.gpu, Self::MAX_GPU);
+                grow(&mut self.threads, vis.threads, Self::MAX_THREADS);
+
+                let leftover = (remaining - distributed).max(0.0);
+                if leftover > 0.5 {
+                    self.name = (self.name + leftover).min(Self::MAX_NAME);
+                }
+            }
+        } else if compress_to_fit && content_avail + 0.5 < cur_total {
+            let min_total = min.name + min.visible_fixed_sum(vis);
+            let target = content_avail.max(min_total);
+            let need_cut = (cur_total - target).max(0.0);
+            let slack = |val: f32, m: f32, shown: bool| {
+                if shown { (val - m).max(0.0) } else { 0.0 }
+            };
+            let total_slack = slack(self.name, min.name, true)
+                + slack(self.pid, min.pid, vis.pid)
+                + slack(self.status, min.status, vis.status)
+                + slack(self.cpu, min.cpu, vis.cpu)
+                + slack(self.memory, min.memory, vis.memory)
+                + slack(self.disk, min.disk, vis.disk)
+                + slack(self.gpu, min.gpu, vis.gpu)
+                + slack(self.threads, min.threads, vis.threads);
+            if total_slack > 0.5 && need_cut > 0.0 {
+                let keep_ratio = (1.0 - (need_cut / total_slack)).clamp(0.0, 1.0);
+                self.name = min.name + (self.name - min.name).max(0.0) * keep_ratio;
+                let shrink = |val: &mut f32, m: f32, shown: bool| {
+                    if shown {
+                        *val = m + (*val - m).max(0.0) * keep_ratio;
+                    }
+                };
+                shrink(&mut self.pid, min.pid, vis.pid);
+                shrink(&mut self.status, min.status, vis.status);
+                shrink(&mut self.cpu, min.cpu, vis.cpu);
+                shrink(&mut self.memory, min.memory, vis.memory);
+                shrink(&mut self.disk, min.disk, vis.disk);
+                shrink(&mut self.gpu, min.gpu, vis.gpu);
+                shrink(&mut self.threads, min.threads, vis.threads);
+            }
+        }
+
+        // Round to integer logical pixels so headers, vertical dividers, and cells align crisply.
+        self.name = self.name.floor();
+        self.pid = self.pid.floor();
+        self.status = self.status.floor();
+        self.cpu = self.cpu.floor();
+        self.memory = self.memory.floor();
+        self.disk = self.disk.floor();
+        self.gpu = self.gpu.floor();
+        self.threads = self.threads.floor();
+        self
     }
 
     /// Total width of currently visible fixed numeric columns (excluding `name`).
@@ -265,9 +400,15 @@ pub struct AppPreferences {
     /// Last active process view mode (`"grouped"`, `"flat"`, `"tree"`).
     #[serde(default)]
     pub last_view_mode: Option<String>,
+    /// Whether `Processes` and compact `Performance` appear side-by-side when the window is wide enough.
+    #[serde(default)]
+    pub split_view: bool,
     /// User-customized resizable process table column widths.
     #[serde(default)]
     pub column_widths: ProcessColumnWidths,
+    /// Whether the user manually resized process table columns (disables auto-compression).
+    #[serde(default)]
+    pub column_widths_customized: bool,
     /// Optional column visibility toggles for the Processes table.
     #[serde(default)]
     pub visible_columns: ProcessColumnVisibility,
@@ -293,7 +434,9 @@ impl Default for AppPreferences {
             window_geometry: None,
             last_tab_slug: None,
             last_view_mode: None,
+            split_view: false,
             column_widths: ProcessColumnWidths::default(),
+            column_widths_customized: false,
             visible_columns: ProcessColumnVisibility::default(),
         }
     }
@@ -314,7 +457,7 @@ impl AppPreferences {
         };
         let cleaned = raw.trim_start_matches('\u{FEFF}');
         let mut prefs: Self = serde_json::from_str(cleaned).unwrap_or_default();
-        prefs.column_widths.clamp_all();
+        prefs.column_widths.clamp_for_language(prefs.language);
         prefs
     }
 

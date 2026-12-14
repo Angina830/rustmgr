@@ -10,7 +10,7 @@ use crate::assets::{TabularStyled as _, tabular_font_features};
 use crate::components::controls::{ICON_BTN_COMPACT, icon_btn};
 use crate::components::ellipsis::ellipsis_text;
 use crate::i18n::tr;
-use crate::theme::ThemePalette;
+use crate::theme::{ThemePalette, TypeScale};
 
 use super::NETWORK_ROW_HEIGHT;
 use super::common::*;
@@ -56,12 +56,12 @@ pub(super) fn render_network_tab(
                 .child(
                     div()
                         .flex_shrink_0()
-                        .pl_3p5()
-                        .pr(px(20.0))
+                        .pl_3()
+                        .pr_4()
                         .pt_3()
                         .pb_2()
                         .font_features(tnum.clone())
-                        .text_size(px(11.5))
+                        .text_size(TypeScale::body_sm())
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(p.text_secondary)
                         .child(format!("{total} TCP/UDP")),
@@ -112,16 +112,16 @@ pub(super) fn render_network_tab(
                                                 div()
                                                     .w_full()
                                                     .h(px(NETWORK_ROW_HEIGHT))
-                                                    .pl_3p5()
-                                                    .pr(px(20.0))
-                                                    .pb_1p5()
+                                                    .pl_3()
+                                                    .pr_4()
+                                                    .pb_1()
                                                     .child(
                                                         v_flex()
                                                             .size_full()
                                                             .min_w_0()
                                                             .justify_between()
-                                                            .px_2p5()
-                                                            .py_1p5()
+                                                            .px_3()
+                                                            .py_1()
                                                             .rounded(pal.radius_control)
                                                             .bg(pal.surface_bg)
                                                             .border_1()
@@ -132,11 +132,11 @@ pub(super) fn render_network_tab(
                                                                     .w_full()
                                                                     .items_center()
                                                                     .justify_between()
-                                                                    .gap_1p5()
+                                                                    .gap_1()
                                                                     .child(
                                                                         h_flex()
                                                                             .items_center()
-                                                                            .gap_1p5()
+                                                                            .gap_1()
                                                                             .child(badge_pill(
                                                                                 sock.protocol
                                                                                     .as_str(),
@@ -203,7 +203,7 @@ pub(super) fn render_network_tab(
                                                                     .overflow_hidden()
                                                                     .font_family(pal.font_mono)
                                                                     .font_features(tnum.clone())
-                                                                    .text_size(px(11.0))
+                                                                    .text_size(TypeScale::body_sm())
                                                                     .text_color(pal.text_primary)
                                                                     .child(ellipsis_text(line)),
                                                             ),

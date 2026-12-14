@@ -14,7 +14,7 @@ use crate::components::controls::{
     ButtonTone, ICON_BTN_COMPACT, action_btn, icon_btn, status_dot_label,
 };
 use crate::i18n::{Strings, tr};
-use crate::theme::ThemePalette;
+use crate::theme::{ThemePalette, TypeScale};
 
 /// Marks a clickable control inside `TitleBar` as `HTCLIENT` (`.occlude()`) and stops
 /// left `MouseDown` from triggering `TitleBar`'s window-drag handler while keeping
@@ -65,12 +65,12 @@ pub fn render_titlebar(
             if app.prefs.less_details {
                 h_flex()
                     .items_center()
-                    .pl(px(2.0))
-                    .gap(px(8.0))
+                    .pl_1()
+                    .gap_2()
                     .child(img(APP_ICON_PNG_PATH).size(px(20.0)).flex_shrink_0())
                     .child(
                         div()
-                            .text_size(px(13.0))
+                            .text_size(TypeScale::body_lg())
                             .font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(p.text_secondary)
                             .child(view_title),
@@ -92,8 +92,8 @@ pub fn render_titlebar(
                     .child(
                         h_flex()
                             .items_center()
-                            .pl(px(8.0))
-                            .gap(px(8.0))
+                            .pl_2()
+                            .gap_2()
                             .child(
                                 titlebar_interactive(icon_btn(
                                     "titlebar-toggle-sidebar",
@@ -112,7 +112,7 @@ pub fn render_titlebar(
                             )
                             .child(
                                 div()
-                                    .text_size(px(13.0))
+                                    .text_size(TypeScale::body_lg())
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(p.text_secondary)
                                     .child(view_title),
@@ -125,7 +125,7 @@ pub fn render_titlebar(
             // Right (left of native Min/Max/Close): Paused pill, UAC / Admin, dividers, Run task, Always on top, Native Taskmgr
             h_flex()
                 .items_center()
-                .gap_1p5()
+                .gap_1()
                 .pr_1()
                 .when(app.is_paused, |el| {
                     el.child(
@@ -149,7 +149,7 @@ pub fn render_titlebar(
                 .child(
                     h_flex()
                         .items_center()
-                        .gap_1p5()
+                        .gap_1()
                         .child(
                             titlebar_interactive(icon_btn(
                                 "titlebar-run-task",
@@ -211,7 +211,7 @@ fn render_uac_control(
 ) -> impl IntoElement {
     if app.is_elevated {
         div()
-            .px_1p5()
+            .px_2()
             .child(status_dot_label(
                 "titlebar-admin-badge",
                 s.uac_admin_badge,
@@ -227,7 +227,7 @@ fn render_uac_control(
 
         h_flex()
             .items_center()
-            .gap_1p5()
+            .gap_1()
             .when(service_connected, |el| {
                 el.child(
                     titlebar_interactive(status_dot_label(
@@ -239,7 +239,7 @@ fn render_uac_control(
                         p,
                     ))
                     .h(px(24.0))
-                    .px_1p5()
+                    .px_2()
                     .rounded(p.radius_control)
                     .cursor_pointer()
                     .hover(|st| st.bg(p.row_hover_bg).text_color(p.text_primary))

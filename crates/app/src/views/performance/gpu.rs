@@ -11,7 +11,7 @@ use crate::components::charts::{ChartConfig, ChartValueFormatter, area_chart};
 use crate::components::ellipsis::ellipsis_text;
 use crate::format::format_percent;
 use crate::i18n::tr;
-use crate::theme::{ThemePalette, ThemeStyle};
+use crate::theme::{ThemePalette, ThemeStyle, TypeScale};
 
 use super::widgets::*;
 use super::*;
@@ -58,7 +58,7 @@ pub(super) fn render_gpu_detail(
     };
 
     v_flex()
-        .gap_5()
+        .gap_4()
         .child(
             h_flex()
                 .items_start()
@@ -67,7 +67,7 @@ pub(super) fn render_gpu_detail(
                 .child(
                     v_flex()
                         .flex_1()
-                        .gap(px(2.0))
+                        .gap_1()
                         .min_w_0()
                         .child(
                             h_flex()
@@ -75,7 +75,7 @@ pub(super) fn render_gpu_detail(
                                 .gap_3()
                                 .child(
                                     div()
-                                        .text_size(px(20.0))
+                                        .text_size(TypeScale::display())
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .text_color(p.text_primary)
                                         .child(heading),
@@ -83,7 +83,7 @@ pub(super) fn render_gpu_detail(
                                 .child(
                                     div()
                                         .font_features(tabular_font_features())
-                                        .text_size(px(20.0))
+                                        .text_size(TypeScale::display())
                                         .font_weight(gpui::FontWeight::BOLD)
                                         .text_color(p.chart_gpu)
                                         .child(format_percent(pct)),
@@ -94,7 +94,7 @@ pub(super) fn render_gpu_detail(
                                 .w_full()
                                 .min_w_0()
                                 .overflow_hidden()
-                                .text_size(px(12.5))
+                                .text_size(TypeScale::body())
                                 .text_color(p.text_muted)
                                 .child(ellipsis_text(model_name)),
                         ),
@@ -110,7 +110,7 @@ pub(super) fn render_gpu_detail(
                                     .flex_shrink_0()
                                     .whitespace_nowrap()
                                     .font_features(tabular_font_features())
-                                    .text_size(px(11.5))
+                                    .text_size(TypeScale::body_sm())
                                     .text_color(p.text_muted)
                                     .child(format!(
                                         "LUID {:08X}:{:08X}",
@@ -132,7 +132,7 @@ pub(super) fn render_gpu_detail(
         )
         .child(
             v_flex()
-                .gap_1p5()
+                .gap_1()
                 .child(chart_axis_header(s.perf_utilization, "100%", p))
                 .child(div().h(px(220.0)).w_full().child(area_chart(ChartConfig {
                     primary: series,

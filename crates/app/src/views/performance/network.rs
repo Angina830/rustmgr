@@ -11,7 +11,7 @@ use crate::components::charts::{ChartConfig, ChartValueFormatter, area_chart, au
 use crate::components::ellipsis::ellipsis_text;
 use crate::format::{format_bytes, format_link_speed, format_network_bps};
 use crate::i18n::tr;
-use crate::theme::{ThemePalette, ThemeStyle};
+use crate::theme::{ThemePalette, ThemeStyle, TypeScale};
 
 use super::widgets::*;
 use super::*;
@@ -99,12 +99,12 @@ pub(super) fn render_network_detail(
 
     let net_title = v_flex()
         .flex_1()
-        .gap(px(2.0))
+        .gap_1()
         .min_w_0()
         .child(
             h_flex()
                 .items_center()
-                .gap_2p5()
+                .gap_2()
                 .min_w_0()
                 .child(
                     div()
@@ -118,7 +118,7 @@ pub(super) fn render_network_detail(
                         .flex_1()
                         .min_w_0()
                         .overflow_hidden()
-                        .text_size(px(20.0))
+                        .text_size(TypeScale::display())
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(p.text_primary)
                         .child(ellipsis_text(title)),
@@ -130,7 +130,7 @@ pub(super) fn render_network_detail(
                     .w_full()
                     .min_w_0()
                     .overflow_hidden()
-                    .text_size(px(12.5))
+                    .text_size(TypeScale::body())
                     .text_color(p.text_muted)
                     .child(ellipsis_text(description)),
             )
@@ -147,7 +147,7 @@ pub(super) fn render_network_detail(
         .gap_x_3()
         .gap_y_1()
         .font_features(tabular_font_features())
-        .text_size(px(12.5))
+        .text_size(TypeScale::body())
         .child(legend_dot(
             p.chart_network_rx,
             format!("{} {}", s.perf_receive, format_network_bps(recv_bps)),
@@ -181,11 +181,11 @@ pub(super) fn render_network_detail(
     };
 
     v_flex()
-        .gap_5()
+        .gap_4()
         .child(net_header)
         .child(
             v_flex()
-                .gap_1p5()
+                .gap_1()
                 .child(chart_axis_header(
                     s.perf_throughput,
                     &format_network_bps(max_val as u64),

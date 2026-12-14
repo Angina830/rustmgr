@@ -6,11 +6,13 @@ mod palettes;
 mod prefs;
 #[cfg(test)]
 mod tests;
+mod tokens;
 
 pub use prefs::{
     AppPreferences, ProcessColumnVisibility, ProcessColumnWidths, SavedWindowGeometry,
     clamp_window_geometry,
 };
+pub use tokens::{Space, TypeScale};
 
 use gpui::{BoxShadow, Hsla, Pixels, WindowBackgroundAppearance};
 use serde::{Deserialize, Deserializer, Serialize};

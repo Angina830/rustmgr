@@ -12,7 +12,8 @@ use crate::components::controls::{
 };
 use crate::i18n::tr;
 use crate::process_model::{ProcessQuickFilter, ProcessViewMode};
-use crate::theme::ThemePalette;
+use crate::theme::{ThemePalette, TypeScale};
+use crate::views::performance::split_view_fits;
 
 use super::menus::{populate_process_menu, populate_table_tools_menu};
 
@@ -72,6 +73,7 @@ impl ToolbarLayoutMode {
 pub(super) fn render_toolbar(
     app: &RustMgrApp,
     selected: Option<&ProcessInfo>,
+    viewport_w: f32,
     avail_width: f32,
     p: &ThemePalette,
     cx: &mut Context<RustMgrApp>,
@@ -200,7 +202,7 @@ pub(super) fn render_toolbar(
     let search_el = h_flex()
         .flex_1()
         .items_center()
-        .gap_1p5()
+        .gap_1()
         .min_w(px(150.0))
         .when(layout_mode.is_single_row(), |el| el.max_w(px(420.0)))
         .child(
@@ -222,14 +224,14 @@ pub(super) fn render_toolbar(
         .flex_shrink_0()
         .whitespace_nowrap()
         .font_features(tabular_font_features())
-        .text_size(px(12.0))
+        .text_size(TypeScale::body())
         .text_color(if is_filtered { p.accent } else { p.text_muted })
         .child(count_text);
 
     let actions_el = h_flex()
         .flex_shrink_0()
         .items_center()
-        .gap_1p5()
+        .gap_1()
         .child(
             action_btn(
                 "toolbar-file-lock-finder",
@@ -335,6 +337,33 @@ pub(super) fn render_toolbar(
                     populate_table_tools_menu(menu, vis, lang, entity_menu.clone(), window, cx)
                 }),
         )
+        .child({
+            let fits = split_view_fits(viewport_w);
+            let active = app.prefs.split_view && fits;
+            action_btn(
+                "toolbar-toggle-split-view",
+                if active {
+                    ButtonTone::Primary
+                } else {
+                    ButtonTone::Ghost
+                },
+                Some(Icon::new(AppIcon::Columns)),
+                None,
+                !fits,
+                CONTROL_HEIGHT,
+                Some(if fits {
+                    s.split_view_tip
+                } else {
+                    s.split_view_narrow_tip
+                }),
+                p,
+            )
+            .when(fits, |btn| {
+                btn.on_click(cx.listener(|this, _, _, cx| {
+                    this.toggle_split_view(cx);
+                }))
+            })
+        })
         .child(
             icon_btn(
                 "toolbar-toggle-inspector",
@@ -390,8 +419,8 @@ pub(super) fn render_toolbar(
             .flex_shrink_0()
             .overflow_hidden()
             .px_3()
-            .py(px(6.0))
-            .gap(px(6.0))
+            .py_2()
+            .gap_2()
             .bg(p.header_bg)
             .border_b_1()
             .border_color(p.border_subtle)

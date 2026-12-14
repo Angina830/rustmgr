@@ -8,7 +8,7 @@ use crate::assets::{TabularStyled as _, tabular_font_features};
 use crate::format::format_percent_int;
 use crate::i18n::tr;
 use crate::process_model::UiSortColumn;
-use crate::theme::{ProcessColumnWidths, ThemePalette};
+use crate::theme::{ProcessColumnWidths, ThemePalette, TypeScale};
 
 use super::SCROLLBAR_GUTTER;
 use super::menus::populate_columns_menu;
@@ -92,7 +92,7 @@ pub(super) fn render_table_header(
                     .min_w_0()
                     .justify_center()
                     .items_end()
-                    .pl_1p5()
+                    .pl_2()
                     .pr_1()
                     .h_full()
                     .overflow_hidden()
@@ -109,7 +109,7 @@ pub(super) fn render_table_header(
                                 .overflow_hidden()
                                 .whitespace_nowrap()
                                 .font_features(tnum.clone())
-                                .text_size(px(12.5))
+                                .text_size(TypeScale::body())
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(if is_sorted { p.accent } else { p.text_primary })
                                 .child(sum),
@@ -120,12 +120,12 @@ pub(super) fn render_table_header(
                             .w_full()
                             .items_center()
                             .justify_end()
-                            .gap(px(2.0))
+                            .gap_1()
                             .overflow_hidden()
                             .child(
                                 div()
                                     .whitespace_nowrap()
-                                    .text_size(px(11.0))
+                                    .text_size(TypeScale::body_sm())
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(if is_sorted { p.accent } else { p.text_muted })
                                     .child(label),
@@ -179,7 +179,7 @@ pub(super) fn render_table_header(
                         .child(
                             div()
                                 .whitespace_nowrap()
-                                .text_size(px(11.5))
+                                .text_size(TypeScale::body_sm())
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .text_color(if name_sorted {
                                     p.accent

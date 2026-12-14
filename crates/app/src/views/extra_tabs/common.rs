@@ -10,7 +10,7 @@ use crate::components::controls::{CONTROL_HEIGHT, ICON_SIZE, status_dot_label};
 use crate::components::ellipsis::ellipsis_text;
 use crate::export::ExportFormat;
 use crate::i18n::tr;
-use crate::theme::ThemePalette;
+use crate::theme::{ThemePalette, TypeScale};
 
 pub(super) fn export_table_button(
     id: &'static str,
@@ -24,14 +24,14 @@ pub(super) fn export_table_button(
         .outline()
         .small()
         .h(px(CONTROL_HEIGHT))
-        .px_2p5()
+        .px_2()
         .bg(p.surface_bg)
         .border_color(p.border_strong)
         .cursor_pointer()
         .child(
             h_flex()
                 .items_center()
-                .gap(px(6.0))
+                .gap_1()
                 .child(
                     Icon::new(AppIcon::Download)
                         .size(px(ICON_SIZE))
@@ -42,7 +42,7 @@ pub(super) fn export_table_button(
                     div()
                         .flex_none()
                         .line_height(gpui::relative(1.0))
-                        .text_size(px(12.0))
+                        .text_size(TypeScale::body())
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(p.text_primary)
                         .child(s.export_label),
@@ -81,7 +81,7 @@ pub(super) fn render_tab_header(
         .w_full()
         .flex_shrink_0()
         .px_4()
-        .py_2p5()
+        .py_3()
         .gap_2()
         .bg(p.surface_bg)
         .border_b_1()
@@ -98,26 +98,28 @@ pub(super) fn render_tab_header(
                     v_flex()
                         .flex_1()
                         .min_w(px(180.0))
-                        .gap(px(1.0))
+                        .gap_1()
                         .child(
                             h_flex()
                                 .items_center()
                                 .gap_2()
                                 .child(
                                     div()
-                                        .text_size(px(14.5))
+                                        .text_size(TypeScale::title())
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .text_color(p.text_primary)
                                         .child(title),
                                 )
                                 .child(
                                     div()
-                                        .px_1p5()
-                                        .py(px(1.0))
+                                        .px_2()
+                                        .h(px(18.0))
+                                        .flex()
+                                        .items_center()
                                         .rounded(p.radius_badge)
                                         .bg(p.elevated_bg)
                                         .font_features(tabular_font_features())
-                                        .text_size(px(11.0))
+                                        .text_size(TypeScale::body_sm())
                                         .text_color(p.text_muted)
                                         .child(count.to_string()),
                                 ),
@@ -127,7 +129,7 @@ pub(super) fn render_tab_header(
                                 .w_full()
                                 .min_w_0()
                                 .overflow_hidden()
-                                .text_size(px(11.5))
+                                .text_size(TypeScale::body_sm())
                                 .text_color(p.text_muted)
                                 .child(ellipsis_text(subtitle)),
                         ),
@@ -168,11 +170,11 @@ pub(super) fn plain_hdr(
             None => el.flex_1().min_w(px(80.0)),
         })
         .h_full()
-        .px_2p5()
+        .px_2()
         .items_center()
         .overflow_hidden()
         .map(|el| if right { el.justify_end() } else { el })
-        .text_size(px(11.5))
+        .text_size(TypeScale::body_sm())
         .font_weight(gpui::FontWeight::MEDIUM)
         .text_color(p.text_muted)
         .child(
@@ -199,7 +201,7 @@ pub(super) fn num_cell(width: f32, text: String, color: gpui::Hsla) -> impl Into
                 .max_w_full()
                 .overflow_hidden()
                 .font_features(tabular_font_features())
-                .text_size(px(12.0))
+                .text_size(TypeScale::body())
                 .text_color(color)
                 .child(ellipsis_text(text)),
         )
@@ -210,7 +212,7 @@ pub(super) fn text_cell(width: f32, text: String, color: gpui::Hsla) -> impl Int
         .w(px(width))
         .flex_shrink_0()
         .h_full()
-        .px_2p5()
+        .px_2()
         .items_center()
         .overflow_hidden()
         .child(
@@ -218,7 +220,7 @@ pub(super) fn text_cell(width: f32, text: String, color: gpui::Hsla) -> impl Int
                 .flex_1()
                 .min_w_0()
                 .overflow_hidden()
-                .text_size(px(12.0))
+                .text_size(TypeScale::body())
                 .text_color(color)
                 .child(ellipsis_text(text)),
         )

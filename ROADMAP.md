@@ -29,10 +29,12 @@
   - [x] High-DPI (125%–200%), Multi-GPU & GPU/DirectX failover hardening: responsive layout down to `860×460` (`1080p @ 200% DPI`), distinct-LUID multi-GPU DXGI/PDH attribution tests, and strengthened GPU/DirectX failure failover (always auto-launches native `taskmgr.exe` + localized zero-GPU `MessageBoxW` with `crash.log` path on `open_window` failure, plus automatic native fallback on GPU/DirectX panics)
   - [x] Distribution & Release CI: safe 64-bit NSIS installer (`packaging/nsis/rustmgr.nsi`, auto-unhooks IFEO & `rustmgr-svc` before uninstall, `/S` silent mode), Scoop (`packaging/scoop/rustmgr.json`) & validated WinGet v1.6.0 (`packaging/winget/`) manifests, `scripts/generate_manifests.ps1`, and `.github/workflows/release.yml` with portable ZIP, `SHA256SUMS.txt`, GitHub Artifact Attestations, and SignPath Foundation code signing integration
 
-## Planned Releases
+- [x] **v1.2.0 — UI Polish & Split View**:
+  - [x] Unified `TypeScale` & `Space` design tokens ([docs/DESIGN_PRINCIPLES.md](docs/DESIGN_PRINCIPLES.md), `crates/app/src/theme/tokens.rs`) applied across all views and components (zero half-pixel sizes or off-scale steps)
+  - [x] Proportional `ProcessColumnWidths` scaling to viewport width + EN/RU header-safe minimums across `Processes` and secondary tabs (`Details`, `App History`, `Services`)
+  - [x] Optional Split View (`Processes` left + compact `Performance` right, `Ctrl+\` / toolbar toggle / Settings switch, auto-hides `< 1100 px`, temporary Inspector override when inspecting a process)
 
-### `v1.2.0` — UI Polish & Split View
-- Unified typography & spacing tokens ([docs/DESIGN_PRINCIPLES.md](docs/DESIGN_PRINCIPLES.md)), proportional column widths, and optional split-pane workspace (`Processes` + `Performance` side-by-side).
+## Planned Releases
 
 ### `v1.3.0` — Low-RAM & Resource Footprint (`~35 MB` RAM target)
 - Deep memory profiling separating Direct3D11/DXGI runtime overhead, GPUI glyph/sprite atlas & swap-chain surfaces, and Rust heap (`Working Set` vs `Private Bytes`, aiming down from ~71–82 MB WS / ~78–91 MB Private toward `~35 MB`)

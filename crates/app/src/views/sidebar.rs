@@ -12,7 +12,7 @@ use crate::assets::{AppIcon, TabularStyled as _, tabular_font_features};
 use crate::components::ellipsis::ellipsis_text;
 use crate::format::format_percent_int;
 use crate::i18n::tr;
-use crate::theme::ThemePalette;
+use crate::theme::{ThemePalette, TypeScale};
 
 /// Renders the left navigation sidebar with smooth width interpolation (228px <-> 48px).
 pub fn render_sidebar(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> impl IntoElement {
@@ -35,7 +35,7 @@ pub fn render_sidebar(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> impl In
 
     let count_badge = |text: String, active: bool| {
         div()
-            .text_size(px(11.0))
+            .text_size(TypeScale::body_sm())
             .font_features(tnum.clone())
             .font_weight(gpui::FontWeight::MEDIUM)
             .text_color(if active { p.accent } else { p.text_muted })
@@ -129,14 +129,14 @@ pub fn render_sidebar(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> impl In
         .footer(
             v_flex()
                 .w_full()
-                .gap_1p5()
+                .gap_2()
                 .when(show_labels, |el| {
                     el.child(
                         v_flex()
                             .w_full()
-                            .px_2p5()
+                            .px_3()
                             .py_2()
-                            .gap_1p5()
+                            .gap_1()
                             .rounded(p.radius_control)
                             .bg(p.surface_bg)
                             .border_1()
@@ -194,7 +194,7 @@ pub fn render_sidebar(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> impl In
                                     .flex_1()
                                     .min_w_0()
                                     .overflow_hidden()
-                                    .text_size(px(13.0))
+                                    .text_size(TypeScale::body_lg())
                                     .font_weight(if settings_active {
                                         gpui::FontWeight::MEDIUM
                                     } else {
@@ -215,11 +215,11 @@ pub fn render_sidebar(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> impl In
 fn mini_meter(label: &'static str, pct: f32, color: Hsla, p: &ThemePalette) -> impl IntoElement {
     let frac = (pct / 100.0).clamp(0.0, 1.0);
     v_flex()
-        .gap(px(3.0))
+        .gap_1()
         .child(
             h_flex()
                 .justify_between()
-                .text_size(px(10.5))
+                .text_size(TypeScale::caption())
                 .child(div().text_color(p.text_muted).child(label))
                 .child(
                     div()

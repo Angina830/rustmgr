@@ -5,7 +5,7 @@ use gpui_component::{WindowExt as _, h_flex, v_flex};
 
 use crate::components::ellipsis::ellipsis_text;
 use crate::i18n::{Language, Strings, tr};
-use crate::theme::ThemePalette;
+use crate::theme::{ThemePalette, TypeScale};
 
 /// Complete list of localized shortcut descriptions + keycap strings shared between Settings
 /// and the `F1` / `?` Quick Shortcuts modal.
@@ -29,6 +29,7 @@ pub(crate) fn shortcut_entries(s: &Strings) -> Vec<(&'static str, &'static str)>
         (s.sc_switch_tabs, "Ctrl + 1..7"),
         (s.sc_open_settings, "Ctrl + ,"),
         (s.sc_toggle_sidebar, "Ctrl + B"),
+        (s.sc_toggle_split_view, "Ctrl + \\"),
         (s.sc_pause, "Ctrl + P"),
         (s.sc_refresh, "F5"),
         (s.sc_cycle_theme, "Ctrl + Shift + T"),
@@ -62,7 +63,7 @@ pub(crate) fn show_shortcuts_dialog(
                     .gap_3()
                     .child(
                         div()
-                            .text_size(px(12.0))
+                            .text_size(TypeScale::body())
                             .text_color(p.text_muted)
                             .child(subtitle),
                     )
@@ -76,8 +77,8 @@ pub(crate) fn show_shortcuts_dialog(
                                     .pr_3()
                                     .grid()
                                     .grid_cols(2)
-                                    .gap_x_5()
-                                    .gap_y_1p5()
+                                    .gap_x_4()
+                                    .gap_y_1()
                                     .children(
                                         entries
                                             .iter()
@@ -106,7 +107,7 @@ pub(super) fn shortcut_row(
                 .flex_1()
                 .min_w_0()
                 .overflow_hidden()
-                .text_size(px(12.0))
+                .text_size(TypeScale::body())
                 .text_color(p.text_secondary)
                 .child(ellipsis_text(action)),
         )
@@ -114,13 +115,15 @@ pub(super) fn shortcut_row(
             div()
                 .flex_shrink_0()
                 .px_2()
-                .py(px(2.0))
+                .h(px(20.0))
+                .flex()
+                .items_center()
                 .rounded(p.radius_badge)
                 .bg(p.elevated_bg)
                 .border_1()
                 .border_color(p.border_subtle)
                 .font_family(p.font_mono)
-                .text_size(px(11.0))
+                .text_size(TypeScale::body_sm())
                 .text_color(p.text_secondary)
                 .child(keys),
         )

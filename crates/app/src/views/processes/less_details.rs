@@ -10,6 +10,7 @@ use crate::components::controls::{ButtonTone, CONTROL_HEIGHT, action_btn};
 use crate::components::ellipsis::ellipsis_text;
 use crate::i18n::tr;
 use crate::process_model::project_less_details_apps;
+use crate::theme::TypeScale;
 
 use super::menus::populate_process_menu;
 use super::process_row::render_icon_slot;
@@ -86,7 +87,7 @@ pub(super) fn render_less_details_view(
                                     .w_full()
                                     .min_w_0()
                                     .overflow_hidden()
-                                    .text_size(px(13.0))
+                                    .text_size(TypeScale::body_lg())
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(p.text_primary)
                                     .child(ellipsis_text(title)),
@@ -96,7 +97,7 @@ pub(super) fn render_less_details_view(
                                     .w_full()
                                     .min_w_0()
                                     .overflow_hidden()
-                                    .text_size(px(11.0))
+                                    .text_size(TypeScale::body_sm())
                                     .text_color(p.text_muted)
                                     .child(ellipsis_text(subtitle)),
                             ),
@@ -146,7 +147,7 @@ pub(super) fn render_less_details_view(
                             v_flex()
                                 .w_full()
                                 .pl_4()
-                                .pr(px(22.0))
+                                .pr_4()
                                 .py_3()
                                 .gap_1()
                                 .children(rows),

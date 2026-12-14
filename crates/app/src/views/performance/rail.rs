@@ -13,7 +13,7 @@ use crate::format::{
     format_bytes, format_mhz, format_network_bps, format_percent_int, format_rate,
 };
 use crate::i18n::tr;
-use crate::theme::ThemePalette;
+use crate::theme::{ThemePalette, TypeScale};
 
 use super::*;
 
@@ -75,8 +75,8 @@ pub(super) fn render_rail_item(
         .relative()
         .w_full()
         .h(px(60.0))
-        .px_2p5()
-        .gap_2p5()
+        .px_2()
+        .gap_2()
         .items_center()
         .rounded(p.radius_control)
         .bg(if active {
@@ -122,7 +122,7 @@ pub(super) fn render_rail_item(
             v_flex()
                 .flex_1()
                 .min_w_0()
-                .gap(px(2.0))
+                .gap_1()
                 .child(
                     h_flex()
                         .items_baseline()
@@ -133,7 +133,7 @@ pub(super) fn render_rail_item(
                                 .flex_1()
                                 .min_w_0()
                                 .overflow_hidden()
-                                .text_size(px(12.5))
+                                .text_size(TypeScale::body_lg())
                                 .font_weight(if active {
                                     gpui::FontWeight::SEMIBOLD
                                 } else {
@@ -146,7 +146,7 @@ pub(super) fn render_rail_item(
                             div()
                                 .flex_shrink_0()
                                 .font_features(tnum.clone())
-                                .text_size(px(12.0))
+                                .text_size(TypeScale::body())
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(if active { color } else { p.text_secondary })
                                 .child(headline),
@@ -158,7 +158,7 @@ pub(super) fn render_rail_item(
                         .min_w_0()
                         .overflow_hidden()
                         .font_features(tnum)
-                        .text_size(px(11.0))
+                        .text_size(TypeScale::body_sm())
                         .text_color(p.text_muted)
                         .child(ellipsis_text(subtitle)),
                 ),
@@ -195,7 +195,7 @@ pub(super) fn render_resource_rail(
         format_bytes(snap.memory.total_physical_bytes),
     );
 
-    let mut list = v_flex().pl_2p5().pr(px(16.0)).py_2p5().gap_1();
+    let mut list = v_flex().pl_2().pr_4().py_2().gap_1();
 
     // 1. CPU
     list = list.child(render_rail_item(

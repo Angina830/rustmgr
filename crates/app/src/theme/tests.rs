@@ -69,10 +69,12 @@ fn preferences_roundtrip_migrates_removed_liquid_glass_and_handles_corrupt_json(
         }),
         last_tab_slug: Some("performance".to_string()),
         last_view_mode: Some("tree".to_string()),
+        split_view: true,
         column_widths: ProcessColumnWidths {
             name: 340.0,
             ..ProcessColumnWidths::default()
         },
+        column_widths_customized: true,
         visible_columns: ProcessColumnVisibility {
             threads: false,
             ..ProcessColumnVisibility::default()
@@ -95,6 +97,8 @@ fn preferences_roundtrip_migrates_removed_liquid_glass_and_handles_corrupt_json(
     assert!(!loaded.minimize_to_tray);
     assert!(loaded.highlight_process_lifecycle);
     assert!(loaded.remember_window_geometry);
+    assert!(!loaded.split_view);
+    assert!(!loaded.column_widths_customized);
     assert_eq!(loaded.visible_columns, ProcessColumnVisibility::default());
     assert!(!loaded.eco_charts_1fps);
 
@@ -171,4 +175,57 @@ fn heat_cell_bg_respects_threshold_and_bounds() {
     let mid = tm.heat_cell_bg(0.5).expect("0.5 heat should produce tint");
     let high = tm.heat_cell_bg(1.0).expect("1.0 heat should produce tint");
     assert!(high.a > mid.a);
+}
+
+#[test]
+fn design_tokens_match_approved_scale() {
+    assert_eq!(
+        [
+            TypeScale::CAPTION,
+            TypeScale::BODY_SM,
+            TypeScale::BODY,
+            TypeScale::BODY_LG,
+            TypeScale::TITLE,
+            TypeScale::DISPLAY,
+        ],
+        [10.0, 11.0, 12.0, 13.0, 15.0, 20.0]
+    );
+    assert_eq!(
+        [Space::S1, Space::S2, Space::S3, Space::S4, Space::S6],
+        [4.0, 8.0, 12.0, 16.0, 24.0]
+    );
+}
+
+#[test]
+fn proportional_column_widths_fill_space_and_respect_language_minimums() {
+    let base = ProcessColumnWidths::default();
+    let vis = ProcessColumnVisibility::default();
+    let gutter = 14.0;
+
+    // Wide desktop (e.g. 1600px table width): expands Name and metrics proportionally without dead space.
+    let wide = base.resolve_for_width(vis, 1600.0, Language::Ru, gutter, true);
+    assert!(wide.name > base.name);
+    assert!(wide.memory > base.memory);
+    let wide_sum = wide.name + wide.visible_fixed_sum(vis) + gutter;
+    assert!(
+        (1585.0..=1600.0).contains(&wide_sum),
+        "wide sum {wide_sum} should fill ~1600px table"
+    );
+
+    // Narrow Split View / 860px window with auto-compress: shrinks slack while never clipping RU headers.
+    let ru_min = ProcessColumnWidths::min_widths(Language::Ru);
+    let narrow = base.resolve_for_width(vis, 720.0, Language::Ru, gutter, true);
+    assert!(narrow.name >= ru_min.name);
+    assert!(narrow.status >= ru_min.status);
+    assert!(narrow.memory >= ru_min.memory);
+    assert!(narrow.threads >= ru_min.threads);
+    assert!(narrow.name < base.name);
+
+    // Customized columns never compress below user-set widths (horizontal scroll handles overflow).
+    let custom = ProcessColumnWidths {
+        name: 420.0,
+        ..base
+    };
+    let kept = custom.resolve_for_width(vis, 720.0, Language::En, gutter, false);
+    assert_eq!(kept.name, 420.0);
 }

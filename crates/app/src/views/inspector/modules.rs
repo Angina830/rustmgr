@@ -12,7 +12,7 @@ use crate::components::controls::{ICON_BTN_COMPACT, icon_btn};
 use crate::components::ellipsis::ellipsis_text;
 use crate::format::format_bytes;
 use crate::i18n::tr;
-use crate::theme::ThemePalette;
+use crate::theme::{ThemePalette, TypeScale};
 
 use super::MODULE_ROW_HEIGHT;
 use super::common::*;
@@ -71,23 +71,23 @@ pub(super) fn render_modules_tab(
                 .child(
                     v_flex()
                         .flex_shrink_0()
-                        .pl_3p5()
-                        .pr(px(20.0))
+                        .pl_3()
+                        .pr_4()
                         .pt_3()
                         .pb_2()
-                        .gap_1p5()
+                        .gap_1()
                         .child(
                             h_flex()
                                 .w_full()
                                 .flex_wrap()
                                 .items_center()
                                 .justify_between()
-                                .gap_1p5()
+                                .gap_1()
                                 .child(
                                     div()
                                         .flex_shrink_0()
                                         .font_features(tnum.clone())
-                                        .text_size(px(11.5))
+                                        .text_size(TypeScale::body_sm())
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .text_color(p.text_secondary)
                                         .child(format!("{total} {}", s.insp_modules_word)),
@@ -244,16 +244,16 @@ pub(super) fn render_modules_tab(
                                                 div()
                                                     .w_full()
                                                     .h(px(MODULE_ROW_HEIGHT))
-                                                    .pl_3p5()
-                                                    .pr(px(20.0))
-                                                    .pb_1p5()
+                                                    .pl_3()
+                                                    .pr_4()
+                                                    .pb_1()
                                                     .child(
                                                         v_flex()
                                                             .size_full()
                                                             .min_w_0()
                                                             .justify_between()
-                                                            .px_2p5()
-                                                            .py_1p5()
+                                                            .px_3()
+                                                            .py_1()
                                                             .rounded(pal.radius_control)
                                                             .bg(pal.surface_bg)
                                                             .border_1()
@@ -264,13 +264,15 @@ pub(super) fn render_modules_tab(
                                                                     .w_full()
                                                                     .items_center()
                                                                     .justify_between()
-                                                                    .gap_1p5()
+                                                                    .gap_1()
                                                                     .child(
                                                                         div()
                                                                             .flex_1()
                                                                             .min_w_0()
                                                                             .overflow_hidden()
-                                                                            .text_size(px(12.0))
+                                                                            .text_size(
+                                                                                TypeScale::body(),
+                                                                            )
                                                                             .font_weight(
                                                                                 gpui::FontWeight::SEMIBOLD,
                                                                             )
@@ -295,7 +297,7 @@ pub(super) fn render_modules_tab(
                                                                     .overflow_hidden()
                                                                     .font_family(pal.font_mono)
                                                                     .font_features(tnum.clone())
-                                                                    .text_size(px(10.5))
+                                                                    .text_size(TypeScale::body_sm())
                                                                     .text_color(pal.text_secondary)
                                                                     .child(ellipsis_text(
                                                                         meta_line,
@@ -315,7 +317,9 @@ pub(super) fn render_modules_tab(
                                                                             .font_family(
                                                                                 pal.font_mono,
                                                                             )
-                                                                            .text_size(px(10.0))
+                                                                            .text_size(
+                                                                                TypeScale::caption(),
+                                                                            )
                                                                             .text_color(
                                                                                 pal.text_muted,
                                                                             )
@@ -327,7 +331,7 @@ pub(super) fn render_modules_tab(
                                                                         h_flex()
                                                                             .flex_shrink_0()
                                                                             .items_center()
-                                                                            .gap(px(2.0))
+                                                                            .gap_1()
                                                                             .child(
                                                                                 icon_btn(
                                                                                     (

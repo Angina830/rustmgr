@@ -8,7 +8,7 @@ use crate::assets::{TabularStyled as _, tabular_font_features};
 use crate::components::ellipsis::{ellipsis_text, ellipsis_text_with_suffix};
 use crate::format::{format_memory_compact, format_percent, format_rate, heat_ratio};
 use crate::i18n::{Language, status_label_i18n, tr};
-use crate::theme::{ProcessColumnVisibility, ProcessColumnWidths, ThemePalette};
+use crate::theme::{ProcessColumnVisibility, ProcessColumnWidths, ThemePalette, TypeScale};
 
 use super::SCROLLBAR_GUTTER;
 use super::menus::populate_process_menu;
@@ -160,7 +160,7 @@ pub(super) fn render_process_row(
                         .flex_1()
                         .min_w_0()
                         .overflow_hidden()
-                        .text_size(px(12.5))
+                        .text_size(TypeScale::body_lg())
                         .text_color(text_color)
                         .child(label_el)
                 })
@@ -177,11 +177,13 @@ pub(super) fn render_process_row(
                         el.child(
                             div()
                                 .flex_shrink_0()
-                                .px_1p5()
-                                .py(px(0.5))
+                                .px_1()
+                                .h(px(16.0))
+                                .flex()
+                                .items_center()
                                 .rounded(p.radius_badge)
                                 .bg(p.accent_soft)
-                                .text_size(px(10.0))
+                                .text_size(TypeScale::caption())
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .text_color(p.accent)
                                 .child(t),
@@ -319,18 +321,20 @@ pub(super) fn render_exiting_row(
                         .flex_1()
                         .min_w_0()
                         .overflow_hidden()
-                        .text_size(px(12.5))
+                        .text_size(TypeScale::body_lg())
                         .text_color(p.text_secondary)
                         .child(ellipsis_text(display)),
                 )
                 .child(
                     div()
                         .flex_shrink_0()
-                        .px_1p5()
-                        .py(px(1.0))
+                        .px_1()
+                        .h(px(16.0))
+                        .flex()
+                        .items_center()
                         .rounded(p.radius_badge)
                         .bg(p.danger.alpha(0.18))
-                        .text_size(px(10.0))
+                        .text_size(TypeScale::caption())
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(p.danger)
                         .child(s.badge_exited),
@@ -456,11 +460,13 @@ pub(super) fn render_status_cell(
                     .min_w_0()
                     .max_w_full()
                     .overflow_hidden()
-                    .px_1p5()
-                    .py(px(1.0))
+                    .px_1()
+                    .h(px(16.0))
+                    .flex()
+                    .items_center()
                     .rounded(p.radius_badge)
                     .bg(bg)
-                    .text_size(px(10.5))
+                    .text_size(TypeScale::caption())
                     .font_weight(gpui::FontWeight::MEDIUM)
                     .text_color(fg)
                     .child(ellipsis_text(label)),
@@ -492,7 +498,7 @@ pub(crate) fn metric_cell(
                 .whitespace_nowrap()
                 .when(mono, |el| el.font_family(crate::assets::MONO_FONT_FAMILY))
                 .font_features(tabular_font_features())
-                .text_size(px(12.0))
+                .text_size(TypeScale::body())
                 .text_color(text_color)
                 .child(text),
         )

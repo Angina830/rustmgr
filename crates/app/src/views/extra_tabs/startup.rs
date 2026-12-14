@@ -10,6 +10,7 @@ use crate::assets::AppIcon;
 use crate::components::controls::{ButtonTone, CONTROL_HEIGHT, action_btn, icon_btn};
 use crate::components::ellipsis::ellipsis_text;
 use crate::i18n::{startup_source_label, tr};
+use crate::theme::TypeScale;
 
 use super::common::*;
 use super::*;
@@ -52,7 +53,7 @@ pub fn render_startup_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> im
 
     let actions = h_flex()
         .items_center()
-        .gap_1p5()
+        .gap_1()
         .when_some(selected_entry.clone(), |el, sel| {
             let toggle_label = if sel.enabled {
                 s.startup_disable
@@ -199,7 +200,7 @@ pub fn render_startup_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> im
                                             h_flex()
                                                 .flex_1()
                                                 .min_w(px(180.0))
-                                                .px_2p5()
+                                                .px_2()
                                                 .gap_2()
                                                 .items_center()
                                                 .overflow_hidden()
@@ -218,7 +219,7 @@ pub fn render_startup_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> im
                                                         .flex_1()
                                                         .min_w_0()
                                                         .overflow_hidden()
-                                                        .text_size(px(12.5))
+                                                        .text_size(TypeScale::body_lg())
                                                         .font_weight(gpui::FontWeight::MEDIUM)
                                                         .text_color(pal.text_primary)
                                                         .child(ellipsis_text(entry.name.clone())),
@@ -238,7 +239,7 @@ pub fn render_startup_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> im
                                                 .w(px(104.0))
                                                 .flex_shrink_0()
                                                 .h_full()
-                                                .px_2p5()
+                                                .px_2()
                                                 .items_center()
                                                 .child(status_pill(
                                                     ("st-status", idx),

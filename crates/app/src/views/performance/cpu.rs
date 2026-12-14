@@ -12,7 +12,7 @@ use crate::components::charts::{ChartConfig, ChartValueFormatter, area_chart, sp
 use crate::components::ellipsis::ellipsis_text;
 use crate::format::{format_count, format_mhz, format_percent, format_percent_int, format_uptime};
 use crate::i18n::tr;
-use crate::theme::{ThemePalette, ThemeStyle};
+use crate::theme::{ThemePalette, ThemeStyle, TypeScale};
 
 use super::widgets::*;
 use super::*;
@@ -48,7 +48,7 @@ pub(super) fn render_cpu_detail(
 
     let cpu_title = v_flex()
         .flex_1()
-        .gap(px(2.0))
+        .gap_1()
         .min_w_0()
         .child(
             h_flex()
@@ -56,7 +56,7 @@ pub(super) fn render_cpu_detail(
                 .gap_3()
                 .child(
                     div()
-                        .text_size(px(20.0))
+                        .text_size(TypeScale::display())
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(p.text_primary)
                         .child(s.perf_cpu),
@@ -64,7 +64,7 @@ pub(super) fn render_cpu_detail(
                 .child(
                     div()
                         .font_features(tabular_font_features())
-                        .text_size(px(20.0))
+                        .text_size(TypeScale::display())
                         .font_weight(gpui::FontWeight::BOLD)
                         .text_color(p.chart_cpu)
                         .child(format_percent(cpu.total_percent)),
@@ -75,7 +75,7 @@ pub(super) fn render_cpu_detail(
                 .w_full()
                 .min_w_0()
                 .overflow_hidden()
-                .text_size(px(12.5))
+                .text_size(TypeScale::body())
                 .text_color(p.text_muted)
                 .child(ellipsis_text(cpu.static_info.model_name.clone())),
         );
@@ -120,18 +120,18 @@ pub(super) fn render_cpu_detail(
             .into_any_element()
     } else {
         v_flex()
-            .gap_2p5()
+            .gap_2()
             .child(cpu_title)
             .child(h_flex().child(cpu_tabs))
             .into_any_element()
     };
 
     v_flex()
-        .gap_5()
+        .gap_4()
         .child(cpu_header)
         .child(match app.cpu_chart_view {
             CpuChartView::Overall => v_flex()
-                .gap_1p5()
+                .gap_1()
                 .child(chart_axis_header(s.perf_utilization, "100%", p))
                 .child(div().h(px(240.0)).w_full().child(area_chart(ChartConfig {
                     primary: Arc::clone(&cache.cpu_total),
@@ -161,7 +161,7 @@ pub(super) fn render_cpu_detail(
                 div()
                     .grid()
                     .grid_cols(cols)
-                    .gap_2p5()
+                    .gap_2()
                     .children(cpu.per_core_percent.iter().enumerate().map(|(i, &pct)| {
                         let series: Arc<[f32]> = cache
                             .cpu_per_core
@@ -169,8 +169,8 @@ pub(super) fn render_cpu_detail(
                             .map(Arc::clone)
                             .unwrap_or_else(|| Arc::from([]));
                         v_flex()
-                            .p_2p5()
-                            .gap_1p5()
+                            .p_2()
+                            .gap_1()
                             .rounded(p.radius_control)
                             .bg(p.surface_brush())
                             .border_1()
@@ -178,7 +178,7 @@ pub(super) fn render_cpu_detail(
                             .child(
                                 h_flex()
                                     .justify_between()
-                                    .text_size(px(11.5))
+                                    .text_size(TypeScale::body_sm())
                                     .child(div().text_color(p.text_muted).child(format!("CPU {i}")))
                                     .child(
                                         div()

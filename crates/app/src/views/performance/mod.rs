@@ -9,6 +9,7 @@ mod gpu;
 mod memory;
 mod network;
 mod rail;
+mod split;
 mod summary;
 #[cfg(test)]
 mod tests;
@@ -20,6 +21,7 @@ use gpu::render_gpu_detail;
 use memory::render_memory_detail;
 use network::render_network_detail;
 use rail::render_resource_rail;
+pub use split::{render_performance_split_pane, split_pane_widths, split_view_fits};
 pub(crate) use summary::format_performance_summary;
 
 use std::time::Duration;
@@ -80,7 +82,7 @@ pub(super) fn disk_drive_letters(disk_name: &str) -> Vec<char> {
 
 pub(super) const PERF_RAIL_WIDTH_WIDE: f32 = 252.0;
 pub(super) const PERF_RAIL_WIDTH_COMPACT: f32 = 204.0;
-pub(super) const PERF_DETAIL_HPAD: f32 = 52.0; // pl_6 (24px) + pr(28px)
+pub(super) const PERF_DETAIL_HPAD: f32 = 48.0; // pl_6 (24px) + pr_6 (24px)
 
 /// Responsive width for the left Performance resource rail so 1080p @ 200% DPI (`960×540`)
 /// reclaims extra horizontal room for charts and grids while desktop widths keep full 252px.
@@ -185,8 +187,8 @@ pub fn render_performance_view(
                             div()
                                 .w_full()
                                 .pl_6()
-                                .pr(px(28.0))
-                                .py_5()
+                                .pr_6()
+                                .py_4()
                                 .child(match &resource {
                                     PerfResource::Cpu => {
                                         render_cpu_detail(app, detail_w, p, cx).into_any_element()

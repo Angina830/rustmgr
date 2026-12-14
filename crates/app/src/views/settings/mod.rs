@@ -33,14 +33,14 @@ use crate::components::controls::{
     segmented_control, status_dot_label,
 };
 use crate::i18n::{Language, tr};
-use crate::theme::{ColorMode, ThemeStyle};
+use crate::theme::{ColorMode, ThemeStyle, TypeScale};
 
 /// Computes the uniform card column width and per-style-card width inside Settings so every
 /// section card aligns edge-to-edge regardless of text length or window size.
 pub(super) fn settings_column_widths(viewport_w: f32, sidebar_w: f32) -> (f32, f32) {
     let content_area_w = (viewport_w - sidebar_w).max(380.0);
-    // 32px left padding + 34px right padding (scrollbar clearance) = 66px.
-    let column_w = (content_area_w - 66.0).clamp(320.0, 740.0).floor();
+    // 24px left padding + 24px right padding (scrollbar clearance) = 48px.
+    let column_w = (content_area_w - 48.0).clamp(320.0, 740.0).floor();
     // Inside `Appearance` card: 32px horizontal padding (`p_4`) + 12px gap (`gap_3`) = 44px.
     let style_card_w = ((column_w - 44.0) * 0.5).floor().max(130.0);
     (column_w, style_card_w)
@@ -84,6 +84,7 @@ pub fn render_settings_view(
     let entity_keep = cx.entity();
     let entity_group = cx.entity();
     let entity_inspector = cx.entity();
+    let entity_split = cx.entity();
     let entity_less = cx.entity();
     let entity_lifecycle = cx.entity();
     let entity_reset_cols = cx.entity();
@@ -137,11 +138,11 @@ pub fn render_settings_view(
                 })
                 .track_scroll(&app.settings_scroll_handle)
                 .child(
-                    div().w_full().pl_8().pr(px(34.0)).pt_6().pb_12().child(
+                    div().w_full().pl_6().pr_6().pt_6().pb_12().child(
                         v_flex()
                             .w(px(column_w))
                             .mx_auto()
-                            .gap_5()
+                            .gap_4()
                             // Header + category filter bar
                             .child(
                                 v_flex()
@@ -154,14 +155,14 @@ pub fn render_settings_view(
                                             .gap_1()
                                             .child(
                                                 div()
-                                                    .text_size(px(21.0))
+                                                    .text_size(TypeScale::display())
                                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                                     .text_color(p.text_primary)
                                                     .child(s.tab_settings),
                                             )
                                             .child(
                                                 div()
-                                                    .text_size(px(12.5))
+                                                    .text_size(TypeScale::body())
                                                     .text_color(p.text_muted)
                                                     .child(s.settings_subtitle),
                                             ),
@@ -226,7 +227,7 @@ pub fn render_settings_view(
                                                 div()
                                                     .w_full()
                                                     .min_w_0()
-                                                    .text_size(px(12.5))
+                                                    .text_size(TypeScale::body_lg())
                                                     .font_weight(gpui::FontWeight::MEDIUM)
                                                     .text_color(p.text_primary)
                                                     .child(s.settings_visual_style),
@@ -375,6 +376,19 @@ pub fn render_settings_view(
                                     ))
                                     .child(Divider::horizontal().color(p.divider))
                                     .child(setting_row(
+                                        s.settings_split_view,
+                                        s.settings_split_view_desc,
+                                        p,
+                                        Switch::new("settings-split-view-switch")
+                                            .checked(app.prefs.split_view)
+                                            .on_click(move |&checked, _, cx| {
+                                                entity_split.update(cx, |this, cx| {
+                                                    this.set_split_view(checked, cx);
+                                                });
+                                            }),
+                                    ))
+                                    .child(Divider::horizontal().color(p.divider))
+                                    .child(setting_row(
                                         s.less_details,
                                         s.settings_less_details_desc,
                                         p,
@@ -408,7 +422,7 @@ pub fn render_settings_view(
                                         p,
                                         h_flex()
                                             .items_center()
-                                            .gap_1p5()
+                                            .gap_1()
                                             .when(!app.prefs.visible_columns.all_visible(), |el| {
                                                 el.child(
                                                     action_btn(

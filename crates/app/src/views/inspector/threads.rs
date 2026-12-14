@@ -12,7 +12,7 @@ use crate::assets::{AppIcon, TabularStyled as _, tabular_font_features};
 use crate::components::ellipsis::ellipsis_text;
 use crate::format::{format_count, format_percent};
 use crate::i18n::{thread_state_label, tr};
-use crate::theme::ThemePalette;
+use crate::theme::{ThemePalette, TypeScale};
 
 use super::THREAD_ROW_HEIGHT;
 use super::common::*;
@@ -60,8 +60,8 @@ pub(super) fn render_threads_tab(
                 .child(
                     h_flex()
                         .flex_shrink_0()
-                        .pl_3p5()
-                        .pr(px(20.0))
+                        .pl_3()
+                        .pr_4()
                         .pt_3()
                         .pb_2()
                         .items_center()
@@ -69,7 +69,7 @@ pub(super) fn render_threads_tab(
                         .child(
                             div()
                                 .font_features(tnum.clone())
-                                .text_size(px(11.5))
+                                .text_size(TypeScale::body_sm())
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(p.text_secondary)
                                 .child(format!("{total} {}", s.threads_word)),
@@ -131,16 +131,16 @@ pub(super) fn render_threads_tab(
                                                 div()
                                                     .w_full()
                                                     .h(px(THREAD_ROW_HEIGHT))
-                                                    .pl_3p5()
-                                                    .pr(px(20.0))
-                                                    .pb_1p5()
+                                                    .pl_3()
+                                                    .pr_4()
+                                                    .pb_1()
                                                     .child(
                                                         v_flex()
                                                             .size_full()
                                                             .min_w_0()
                                                             .justify_between()
-                                                            .px_2p5()
-                                                            .py_1p5()
+                                                            .px_3()
+                                                            .py_1()
                                                             .rounded(pal.radius_control)
                                                             .bg(pal.surface_bg)
                                                             .border_1()
@@ -151,11 +151,11 @@ pub(super) fn render_threads_tab(
                                                                     .w_full()
                                                                     .items_center()
                                                                     .justify_between()
-                                                                    .gap_1p5()
+                                                                    .gap_1()
                                                                     .child(
                                                                         h_flex()
                                                                             .items_center()
-                                                                            .gap_1p5()
+                                                                            .gap_1()
                                                                             .min_w_0()
                                                                             .flex_1()
                                                                             .child(
@@ -167,9 +167,9 @@ pub(super) fn render_threads_tab(
                                                                                     .font_features(
                                                                                         tnum.clone(),
                                                                                     )
-                                                                                    .text_size(px(
-                                                                                        11.5,
-                                                                                    ))
+                                                                                    .text_size(
+                                                                                        TypeScale::body_sm(),
+                                                                                    )
                                                                                     .font_weight(
                                                                                         gpui::FontWeight::SEMIBOLD,
                                                                                     )
@@ -195,7 +195,9 @@ pub(super) fn render_threads_tab(
                                                                             .font_features(
                                                                                 tnum.clone(),
                                                                             )
-                                                                            .text_size(px(11.5))
+                                                                            .text_size(
+                                                                                TypeScale::body_sm(),
+                                                                            )
                                                                             .font_weight(
                                                                                 gpui::FontWeight::SEMIBOLD,
                                                                             )
@@ -219,7 +221,7 @@ pub(super) fn render_threads_tab(
                                                                     .min_w_0()
                                                                     .overflow_hidden()
                                                                     .font_family(pal.font_mono)
-                                                                    .text_size(px(10.5))
+                                                                    .text_size(TypeScale::body_sm())
                                                                     .text_color(pal.text_secondary)
                                                                     .child(ellipsis_text(
                                                                         start_label,
@@ -239,7 +241,9 @@ pub(super) fn render_threads_tab(
                                                                             .font_features(
                                                                                 tnum.clone(),
                                                                             )
-                                                                            .text_size(px(10.5))
+                                                                            .text_size(
+                                                                                TypeScale::body_sm(),
+                                                                            )
                                                                             .text_color(
                                                                                 pal.text_muted,
                                                                             )

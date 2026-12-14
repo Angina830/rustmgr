@@ -9,7 +9,7 @@ use crate::assets::AppIcon;
 use crate::components::ellipsis::ellipsis_text;
 use crate::format::format_count;
 use crate::i18n::{elevation_type_label, integrity_level_label, tr};
-use crate::theme::ThemePalette;
+use crate::theme::{ThemePalette, TypeScale};
 
 use super::MAX_RENDERED_ENV_VARS;
 use super::common::*;
@@ -31,7 +31,7 @@ pub(super) fn render_peb_card(
             .child(
                 h_flex()
                     .items_center()
-                    .gap_1p5()
+                    .gap_1()
                     .child(
                         Icon::new(AppIcon::Terminal)
                             .size(px(12.0))
@@ -39,7 +39,7 @@ pub(super) fn render_peb_card(
                     )
                     .child(
                         div()
-                            .text_size(px(11.5))
+                            .text_size(TypeScale::body_sm())
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(p.text_secondary)
                             .child(s.insp_peb_title),
@@ -108,7 +108,7 @@ pub(super) fn render_peb_card(
                     .justify_between()
                     .child(
                         div()
-                            .text_size(px(11.0))
+                            .text_size(TypeScale::body_sm())
                             .text_color(p.text_muted)
                             .child(s.insp_cmdline),
                     )
@@ -147,10 +147,10 @@ pub(super) fn render_peb_card(
                             .min_w_0()
                             .pl_2()
                             .pr_4()
-                            .py_1p5()
+                            .py_1()
                             .overflow_hidden()
                             .font_family(p.font_mono)
-                            .text_size(px(10.5))
+                            .text_size(TypeScale::body_sm())
                             .text_color(p.text_secondary)
                             .child(cmd_str),
                     ),
@@ -159,10 +159,10 @@ pub(super) fn render_peb_card(
                 h_flex()
                     .items_center()
                     .justify_between()
-                    .pt_1p5()
+                    .pt_2()
                     .child(
                         div()
-                            .text_size(px(11.0))
+                            .text_size(TypeScale::body_sm())
                             .text_color(p.text_muted)
                             .child(s.insp_cwd),
                     )
@@ -190,11 +190,11 @@ pub(super) fn render_peb_card(
                     .min_w_0()
                     .overflow_hidden()
                     .font_family(p.font_mono)
-                    .text_size(px(10.5))
+                    .text_size(TypeScale::body_sm())
                     .text_color(p.text_secondary)
                     .child(ellipsis_text(cwd_str)),
             )
-            .child(Divider::horizontal().my_1p5().color(p.divider))
+            .child(Divider::horizontal().my_2().color(p.divider))
             .child(
                 h_flex()
                     .id("insp-env-toggle")
@@ -212,7 +212,7 @@ pub(super) fn render_peb_card(
                     .child(
                         h_flex()
                             .items_center()
-                            .gap_1p5()
+                            .gap_1()
                             .child(
                                 Icon::new(if env_expanded {
                                     IconName::ChevronDown
@@ -224,7 +224,7 @@ pub(super) fn render_peb_card(
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.5))
+                                    .text_size(TypeScale::body_sm())
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(p.text_primary)
                                     .child(s.insp_env_vars),
@@ -248,59 +248,53 @@ pub(super) fn render_peb_card(
                         .bg(p.panel_bg)
                         .border_1()
                         .border_color(p.divider)
-                        .child(
-                            v_flex()
-                                .w_full()
-                                .pl_2()
-                                .pr_4()
-                                .py_1()
-                                .gap(px(2.0))
-                                .children(env_rows.into_iter().enumerate().map(|(idx, (k, v))| {
-                                    let pair_copy = format!("{k}={v}");
-                                    h_flex()
-                                        .id(("insp-env-row", idx))
-                                        .w_full()
-                                        .min_w_0()
-                                        .items_center()
-                                        .gap_1p5()
-                                        .py(px(2.0))
-                                        .px_1()
-                                        .rounded(px(3.0))
-                                        .cursor_pointer()
-                                        .hover(|st| st.bg(p.row_hover_bg))
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                                pair_copy.clone(),
-                                            ));
-                                            this.notify_info(
-                                                tr(this.prefs.language).notif_copied_value,
-                                                window,
-                                                cx,
-                                            );
-                                        }))
-                                        .child(
-                                            div()
-                                                .flex_shrink_0()
-                                                .max_w(px(120.0))
-                                                .overflow_hidden()
-                                                .font_family(p.font_mono)
-                                                .text_size(px(10.5))
-                                                .font_weight(gpui::FontWeight::MEDIUM)
-                                                .text_color(p.accent)
-                                                .child(ellipsis_text(k)),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .overflow_hidden()
-                                                .font_family(p.font_mono)
-                                                .text_size(px(10.5))
-                                                .text_color(p.text_secondary)
-                                                .child(ellipsis_text(v)),
-                                        )
-                                })),
-                        ),
+                        .child(v_flex().w_full().pl_2().pr_4().py_1().gap_1().children(
+                            env_rows.into_iter().enumerate().map(|(idx, (k, v))| {
+                                let pair_copy = format!("{k}={v}");
+                                h_flex()
+                                    .id(("insp-env-row", idx))
+                                    .w_full()
+                                    .min_w_0()
+                                    .items_center()
+                                    .gap_1()
+                                    .py_0()
+                                    .px_1()
+                                    .rounded(px(3.0))
+                                    .cursor_pointer()
+                                    .hover(|st| st.bg(p.row_hover_bg))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            pair_copy.clone(),
+                                        ));
+                                        this.notify_info(
+                                            tr(this.prefs.language).notif_copied_value,
+                                            window,
+                                            cx,
+                                        );
+                                    }))
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .max_w(px(120.0))
+                                            .overflow_hidden()
+                                            .font_family(p.font_mono)
+                                            .text_size(TypeScale::body_sm())
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(p.accent)
+                                            .child(ellipsis_text(k)),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .font_family(p.font_mono)
+                                            .text_size(TypeScale::body_sm())
+                                            .text_color(p.text_secondary)
+                                            .child(ellipsis_text(v)),
+                                    )
+                            }),
+                        )),
                 )
             })
             .when(env_expanded && env_count > MAX_RENDERED_ENV_VARS, |el| {
@@ -335,7 +329,7 @@ pub(super) fn render_token_card(
             .child(
                 h_flex()
                     .items_center()
-                    .gap_1p5()
+                    .gap_1()
                     .child(
                         Icon::new(AppIcon::Shield)
                             .size(px(12.0))
@@ -343,7 +337,7 @@ pub(super) fn render_token_card(
                     )
                     .child(
                         div()
-                            .text_size(px(11.5))
+                            .text_size(TypeScale::body_sm())
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(p.text_secondary)
                             .child(s.insp_token_title),
@@ -415,11 +409,11 @@ pub(super) fn render_token_card(
                             .items_center()
                             .justify_between()
                             .gap_2()
-                            .py(px(2.5))
+                            .py_1()
                             .child(
                                 div()
                                     .flex_shrink_0()
-                                    .text_size(px(11.5))
+                                    .text_size(TypeScale::body_sm())
                                     .text_color(p.text_muted)
                                     .child(s.insp_sid),
                             )
@@ -435,7 +429,7 @@ pub(super) fn render_token_card(
                                             .min_w_0()
                                             .overflow_hidden()
                                             .font_family(p.font_mono)
-                                            .text_size(px(10.5))
+                                            .text_size(TypeScale::body_sm())
                                             .text_color(p.text_secondary)
                                             .child(ellipsis_text(sid)),
                                     )
@@ -468,12 +462,12 @@ pub(super) fn render_token_card(
                             .min_w_0()
                             .overflow_hidden()
                             .font_family(p.font_mono)
-                            .text_size(px(10.0))
+                            .text_size(TypeScale::caption())
                             .text_color(p.text_muted)
                             .child(ellipsis_text(ac_sid)),
                     )
                 })
-                .child(Divider::horizontal().my_1p5().color(p.divider))
+                .child(Divider::horizontal().my_2().color(p.divider))
                 .child(
                     h_flex()
                         .id("insp-privs-toggle")
@@ -491,7 +485,7 @@ pub(super) fn render_token_card(
                         .child(
                             h_flex()
                                 .items_center()
-                                .gap_1p5()
+                                .gap_1()
                                 .child(
                                     Icon::new(if privs_expanded {
                                         IconName::ChevronDown
@@ -503,7 +497,7 @@ pub(super) fn render_token_card(
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(11.5))
+                                        .text_size(TypeScale::body_sm())
                                         .font_weight(gpui::FontWeight::MEDIUM)
                                         .text_color(p.text_primary)
                                         .child(s.insp_privileges),
@@ -538,47 +532,39 @@ pub(super) fn render_token_card(
                             .bg(p.panel_bg)
                             .border_1()
                             .border_color(p.divider)
-                            .child(
-                                v_flex()
-                                    .w_full()
-                                    .pl_2()
-                                    .pr_4()
-                                    .py_1()
-                                    .gap(px(2.0))
-                                    .children(privs_list.into_iter().map(|pr| {
-                                        h_flex()
-                                            .w_full()
-                                            .min_w_0()
-                                            .items_center()
-                                            .gap_2()
-                                            .py(px(2.0))
-                                            .child(
-                                                div()
-                                                    .size(px(6.0))
-                                                    .flex_shrink_0()
-                                                    .rounded_full()
-                                                    .bg(if pr.enabled {
-                                                        p.success
-                                                    } else {
-                                                        p.border_strong
-                                                    }),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .overflow_hidden()
-                                                    .font_family(p.font_mono)
-                                                    .text_size(px(10.5))
-                                                    .text_color(if pr.enabled {
-                                                        p.text_primary
-                                                    } else {
-                                                        p.text_muted
-                                                    })
-                                                    .child(ellipsis_text(pr.name)),
-                                            )
-                                    })),
-                            ),
+                            .child(v_flex().w_full().pl_2().pr_4().py_1().gap_1().children(
+                                privs_list.into_iter().map(|pr| {
+                                    h_flex()
+                                        .w_full()
+                                        .min_w_0()
+                                        .items_center()
+                                        .gap_2()
+                                        .py_0()
+                                        .child(
+                                            div().size(px(6.0)).flex_shrink_0().rounded_full().bg(
+                                                if pr.enabled {
+                                                    p.success
+                                                } else {
+                                                    p.border_strong
+                                                },
+                                            ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .overflow_hidden()
+                                                .font_family(p.font_mono)
+                                                .text_size(TypeScale::body_sm())
+                                                .text_color(if pr.enabled {
+                                                    p.text_primary
+                                                } else {
+                                                    p.text_muted
+                                                })
+                                                .child(ellipsis_text(pr.name)),
+                                        )
+                                }),
+                            )),
                     )
                 })
         }

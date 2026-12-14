@@ -145,12 +145,11 @@ pub(crate) const MAX_EXITING_FLASHES: usize = 24;
 #[must_use]
 pub(crate) fn perf_chart_should_animate(
     window_active: bool,
-    tab: ActiveTab,
-    less_details: bool,
+    perf_visible: bool,
     is_paused: bool,
     sequence: u64,
 ) -> bool {
-    window_active && tab == ActiveTab::Performance && !less_details && !is_paused && sequence > 1
+    window_active && perf_visible && !is_paused && sequence > 1
 }
 
 #[must_use]

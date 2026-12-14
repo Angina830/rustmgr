@@ -12,6 +12,7 @@ use crate::components::controls::{ButtonTone, CONTROL_HEIGHT, action_btn};
 use crate::components::ellipsis::ellipsis_text;
 use crate::format::{format_count, format_memory_compact, format_percent};
 use crate::i18n::{status_label_i18n, tr};
+use crate::theme::TypeScale;
 use crate::views::processes::populate_process_menu;
 
 use super::common::*;
@@ -94,7 +95,7 @@ pub fn render_details_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> im
     let selected = app.selected_process_info().cloned();
     let actions = h_flex()
         .items_center()
-        .gap_1p5()
+        .gap_1()
         .child(export_table_button(
             "details-export-btn",
             ExportScope::Details,
@@ -182,7 +183,7 @@ pub fn render_details_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> im
             .overflow_hidden()
             .map(|el| if right { el.justify_end() } else { el })
             .cursor_pointer()
-            .text_size(px(11.5))
+            .text_size(TypeScale::body_sm())
             .font_weight(if active {
                 gpui::FontWeight::SEMIBOLD
             } else {
@@ -241,56 +242,56 @@ pub fn render_details_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> im
                     "det-status",
                     s.col_status,
                     DetailsSort::Status,
-                    Some(90.0),
+                    Some(96.0),
                     false,
                 ))
                 .child(sort_hdr(
                     "det-user",
                     s.col_user,
                     DetailsSort::User,
-                    Some(106.0),
+                    Some(108.0),
                     false,
                 ))
                 .child(sort_hdr(
                     "det-cpu",
                     s.col_cpu,
                     DetailsSort::Cpu,
-                    Some(62.0),
+                    Some(64.0),
                     true,
                 ))
                 .child(sort_hdr(
                     "det-mem",
                     s.col_memory,
                     DetailsSort::PrivateMem,
-                    Some(82.0),
+                    Some(86.0),
                     true,
                 ))
                 .child(sort_hdr(
                     "det-ws",
                     s.col_working_set,
                     DetailsSort::WorkingSet,
-                    Some(106.0),
+                    Some(124.0),
                     true,
                 ))
                 .child(sort_hdr(
                     "det-thr",
                     s.col_threads,
                     DetailsSort::Threads,
-                    Some(68.0),
+                    Some(76.0),
                     true,
                 ))
                 .child(sort_hdr(
                     "det-hdl",
                     s.col_handles,
                     DetailsSort::Handles,
-                    Some(98.0),
+                    Some(108.0),
                     true,
                 ))
                 .child(sort_hdr(
                     "det-prio",
                     s.col_priority,
                     DetailsSort::Priority,
-                    Some(82.0),
+                    Some(96.0),
                     true,
                 ))
                 .child(plain_hdr(s.col_description, None, false, &p)),
@@ -372,7 +373,7 @@ pub fn render_details_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> im
                                                 .w(px(164.0))
                                                 .flex_shrink_0()
                                                 .px_2()
-                                                .gap_1p5()
+                                                .gap_1()
                                                 .items_center()
                                                 .overflow_hidden()
                                                 .child(small_icon_slot(icon_img, &pal))
@@ -381,7 +382,7 @@ pub fn render_details_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> im
                                                         .flex_1()
                                                         .min_w_0()
                                                         .overflow_hidden()
-                                                        .text_size(px(12.0))
+                                                        .text_size(TypeScale::body())
                                                         .font_weight(gpui::FontWeight::MEDIUM)
                                                         .text_color(pal.text_primary)
                                                         .child(ellipsis_text(proc.name.clone())),
@@ -389,38 +390,38 @@ pub fn render_details_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> im
                                         )
                                         .child(num_cell(60.0, pid.to_string(), pal.text_muted))
                                         .child(text_cell(
-                                            90.0,
+                                            96.0,
                                             status_label_i18n(proc.status, lang).to_string(),
                                             pal.text_secondary,
                                         ))
-                                        .child(text_cell(106.0, user, pal.text_secondary))
+                                        .child(text_cell(108.0, user, pal.text_secondary))
                                         .child(num_cell(
-                                            62.0,
+                                            64.0,
                                             format_percent(proc.cpu_percent),
                                             pal.text_primary,
                                         ))
                                         .child(num_cell(
-                                            82.0,
+                                            86.0,
                                             format_memory_compact(proc.memory_private_bytes),
                                             pal.text_primary,
                                         ))
                                         .child(num_cell(
-                                            106.0,
+                                            124.0,
                                             format_memory_compact(proc.memory_working_set_bytes),
                                             pal.text_secondary,
                                         ))
                                         .child(num_cell(
-                                            68.0,
+                                            76.0,
                                             format_count(u64::from(proc.thread_count)),
                                             pal.text_muted,
                                         ))
                                         .child(num_cell(
-                                            98.0,
+                                            108.0,
                                             format_count(u64::from(proc.handle_count)),
                                             pal.text_muted,
                                         ))
                                         .child(num_cell(
-                                            82.0,
+                                            96.0,
                                             proc.base_priority.to_string(),
                                             pal.text_muted,
                                         ))
@@ -430,7 +431,7 @@ pub fn render_details_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -> im
                                                 .min_w(px(80.0))
                                                 .px_2()
                                                 .overflow_hidden()
-                                                .text_size(px(11.5))
+                                                .text_size(TypeScale::body_sm())
                                                 .text_color(pal.text_muted)
                                                 .child(ellipsis_text(desc)),
                                         )

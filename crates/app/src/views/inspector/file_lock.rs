@@ -13,7 +13,7 @@ use crate::app::{FileLockFinderState, RustMgrApp};
 use crate::components::controls::{ButtonTone, ICON_BTN_COMPACT, action_btn};
 use crate::components::ellipsis::ellipsis_text;
 use crate::i18n::{Language, file_lock_source_label, tr};
-use crate::theme::ThemePalette;
+use crate::theme::{ThemePalette, TypeScale};
 
 use super::common::*;
 
@@ -53,7 +53,7 @@ pub fn show_file_lock_dialog(
                     .border_color(p.border_subtle)
                     .child(
                         div()
-                            .text_size(px(12.0))
+                            .text_size(TypeScale::body())
                             .text_color(p.accent)
                             .child(s.dlg_file_lock_scanning),
                     )
@@ -70,7 +70,7 @@ pub fn show_file_lock_dialog(
                     .border_color(p.danger.alpha(0.35))
                     .child(
                         div()
-                            .text_size(px(12.0))
+                            .text_size(TypeScale::body())
                             .text_color(p.danger)
                             .child(err.clone()),
                     )
@@ -88,7 +88,7 @@ pub fn show_file_lock_dialog(
                         .border_color(p.border_subtle)
                         .child(
                             div()
-                                .text_size(px(12.0))
+                                .text_size(TypeScale::body())
                                 .text_color(p.text_muted)
                                 .child(s.dlg_file_lock_empty),
                         )
@@ -163,7 +163,7 @@ pub fn show_file_lock_dialog(
                     .gap_3()
                     .child(
                         div()
-                            .text_size(px(12.5))
+                            .text_size(TypeScale::body())
                             .text_color(p.text_secondary)
                             .child(s.dlg_file_lock_desc),
                     )
@@ -227,17 +227,17 @@ pub(super) fn render_file_lock_result_row(
                     v_flex()
                         .flex_1()
                         .min_w_0()
-                        .gap(px(1.0))
+                        .gap_1()
                         .child(
                             h_flex()
                                 .items_center()
-                                .gap_1p5()
+                                .gap_1()
                                 .min_w_0()
                                 .child(
                                     div()
                                         .min_w_0()
                                         .overflow_hidden()
-                                        .text_size(px(12.5))
+                                        .text_size(TypeScale::body_lg())
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .text_color(p.text_primary)
                                         .child(ellipsis_text(proc_name)),
@@ -255,7 +255,7 @@ pub(super) fn render_file_lock_result_row(
                                 .min_w_0()
                                 .overflow_hidden()
                                 .font_family(p.font_mono)
-                                .text_size(px(10.5))
+                                .text_size(TypeScale::body_sm())
                                 .text_color(p.text_muted)
                                 .child(ellipsis_text(subtitle)),
                         ),
@@ -336,7 +336,7 @@ pub(super) fn render_file_lock_result_row(
                     .min_w_0()
                     .overflow_hidden()
                     .font_family(p.font_mono)
-                    .text_size(px(10.0))
+                    .text_size(TypeScale::caption())
                     .text_color(p.text_secondary)
                     .child(ellipsis_text(line)),
             )

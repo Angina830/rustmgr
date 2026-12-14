@@ -1,4 +1,4 @@
-use gpui::{ClipboardItem, Context, Hsla, IntoElement, div, prelude::*, px};
+use gpui::{ClipboardItem, Context, Hsla, IntoElement, div, prelude::*};
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::divider::Divider;
 use gpui_component::{Disableable as _, Icon, IconName, Sizable as _, h_flex, v_flex};
@@ -13,7 +13,7 @@ use crate::format::{
     format_bytes, format_count, format_memory_compact, format_percent, format_rate,
 };
 use crate::i18n::tr;
-use crate::theme::ThemePalette;
+use crate::theme::{ThemePalette, TypeScale};
 
 use super::common::*;
 use super::peb_token::{render_peb_card, render_token_card};
@@ -69,9 +69,9 @@ pub(super) fn render_overview_tab(
 
     let stat_tile = |label: &'static str, value: String, color: Hsla| {
         v_flex()
-            .px_2p5()
+            .px_2()
             .py_2()
-            .gap(px(2.0))
+            .gap_1()
             .min_w_0()
             .rounded(p.radius_control)
             .bg(p.surface_bg)
@@ -79,7 +79,7 @@ pub(super) fn render_overview_tab(
             .border_color(p.border_subtle)
             .child(
                 div()
-                    .text_size(px(10.5))
+                    .text_size(TypeScale::caption())
                     .text_color(p.text_muted)
                     .child(label),
             )
@@ -89,7 +89,7 @@ pub(super) fn render_overview_tab(
                     .min_w_0()
                     .overflow_hidden()
                     .font_features(tnum.clone())
-                    .text_size(px(14.0))
+                    .text_size(TypeScale::title())
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(color)
                     .child(ellipsis_text(value)),
@@ -126,10 +126,10 @@ pub(super) fn render_overview_tab(
         // Quick action buttons
         .child(
             v_flex()
-                .gap_1p5()
+                .gap_1()
                 .child(
                     h_flex()
-                        .gap_1p5()
+                        .gap_1()
                         .child(
                             action_btn(
                                 "insp-primary-kill-or-restart",
@@ -194,7 +194,7 @@ pub(super) fn render_overview_tab(
                     div()
                         .grid()
                         .grid_cols(2)
-                        .gap_1p5()
+                        .gap_1()
                         .child(
                             Button::new("insp-suspend")
                                 .outline()
@@ -362,14 +362,14 @@ pub(super) fn render_overview_tab(
                 .child(inspector_section_label(s.insp_image, p))
                 .child(kv_row(s.insp_publisher, company, p))
                 .child(kv_row(s.insp_version, version, p))
-                .child(Divider::horizontal().my_1p5().color(p.divider))
+                .child(Divider::horizontal().my_2().color(p.divider))
                 .child(
                     h_flex()
                         .items_center()
                         .justify_between()
                         .child(
                             div()
-                                .text_size(px(11.0))
+                                .text_size(TypeScale::body_sm())
                                 .text_color(p.text_muted)
                                 .child(s.insp_path),
                         )
@@ -397,7 +397,7 @@ pub(super) fn render_overview_tab(
                         .min_w_0()
                         .overflow_hidden()
                         .font_family(p.font_mono)
-                        .text_size(px(10.5))
+                        .text_size(TypeScale::body_sm())
                         .text_color(p.text_secondary)
                         .child(exe_str),
                 ),

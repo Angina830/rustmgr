@@ -11,7 +11,7 @@ use crate::components::controls::{ICON_BTN_COMPACT, icon_btn};
 use crate::components::ellipsis::ellipsis_text;
 use crate::format::format_count;
 use crate::i18n::tr;
-use crate::theme::ThemePalette;
+use crate::theme::{ThemePalette, TypeScale};
 
 use super::HANDLE_ROW_HEIGHT;
 use super::common::*;
@@ -85,8 +85,8 @@ pub(super) fn render_handles_loaded(
 
     let header = v_flex()
         .flex_shrink_0()
-        .pl_3p5()
-        .pr(px(20.0))
+        .pl_3()
+        .pr_4()
         .pt_3()
         .pb_2()
         .gap_2()
@@ -94,7 +94,7 @@ pub(super) fn render_handles_loaded(
             h_flex().w_full().items_center().justify_between().child(
                 div()
                     .font_features(tnum.clone())
-                    .text_size(px(11.5))
+                    .text_size(TypeScale::body_sm())
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(p.text_secondary)
                     .child(format!(
@@ -140,7 +140,7 @@ pub(super) fn render_handles_loaded(
                                 .max_w_full()
                                 .min_w_0()
                                 .overflow_hidden()
-                                .text_size(px(10.5))
+                                .text_size(TypeScale::caption())
                                 .font_weight(if active {
                                     gpui::FontWeight::SEMIBOLD
                                 } else {
@@ -228,16 +228,16 @@ pub(super) fn render_handles_loaded(
                                     div()
                                         .w_full()
                                         .h(px(HANDLE_ROW_HEIGHT))
-                                        .pl_3p5()
-                                        .pr(px(20.0))
-                                        .pb_1p5()
+                                        .pl_3()
+                                        .pr_4()
+                                        .pb_1()
                                         .child(
                                             v_flex()
                                                 .size_full()
                                                 .min_w_0()
                                                 .justify_between()
-                                                .px_2p5()
-                                                .py_1p5()
+                                                .px_3()
+                                                .py_1()
                                                 .rounded(pal.radius_control)
                                                 .bg(pal.surface_bg)
                                                 .border_1()
@@ -248,18 +248,20 @@ pub(super) fn render_handles_loaded(
                                                         .w_full()
                                                         .items_center()
                                                         .justify_between()
-                                                        .gap_1p5()
+                                                        .gap_1()
                                                         .child(
                                                             h_flex()
                                                                 .items_center()
-                                                                .gap_1p5()
+                                                                .gap_1()
                                                                 .min_w_0()
                                                                 .child(
                                                                     div()
                                                                         .flex_shrink_0()
                                                                         .font_family(pal.font_mono)
                                                                         .font_features(tnum.clone())
-                                                                        .text_size(px(11.0))
+                                                                        .text_size(
+                                                                            TypeScale::body_sm(),
+                                                                        )
                                                                         .font_weight(
                                                                             gpui::FontWeight::MEDIUM,
                                                                         )
@@ -287,7 +289,9 @@ pub(super) fn render_handles_loaded(
                                                                     div()
                                                                         .font_family(pal.font_mono)
                                                                         .font_features(tnum.clone())
-                                                                        .text_size(px(9.5))
+                                                                        .text_size(
+                                                                            TypeScale::caption(),
+                                                                        )
                                                                         .text_color(pal.text_muted)
                                                                         .child(format!(
                                                                             "0x{:06X}",
@@ -342,7 +346,7 @@ pub(super) fn render_handles_loaded(
                                                         .min_w_0()
                                                         .overflow_hidden()
                                                         .font_family(pal.font_mono)
-                                                        .text_size(px(10.5))
+                                                        .text_size(TypeScale::body_sm())
                                                         .text_color(if has_real_name {
                                                             pal.text_primary
                                                         } else {

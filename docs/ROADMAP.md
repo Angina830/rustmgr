@@ -68,10 +68,12 @@
 - [x] **High-DPI (125%–200%), Multi-GPU & GPU/DirectX failover verification** (`sys_core::telemetry::gpu`, `crates/app`): responsive layouts audited down to `860×460` (`1080p @ 200% DPI`) with `TwoRowUltraCompact` toolbar, responsive Performance rail & Settings columns; distinct-LUID multi-GPU DXGI/PDH attribution & per-PID aggregation unit tests; strengthened GPU/DirectX failover (`open_window` failures always launch native `taskmgr.exe` + localized zero-GPU Win32 `MessageBoxW` with `crash.log` path; GPU/DirectX panics auto-launch native `taskmgr.exe` even outside IFEO)
 - [x] **Packaging, manifests & Release CI** (`packaging/`, `scripts/generate_manifests.ps1`, `.github/workflows/release.yml`, `ci.yml`): safe 64-bit NSIS installer (`packaging/nsis/rustmgr.nsi`, `/S` silent mode, opt-in `rustmgr-svc`, uninstaller runs `--disable-ifeo` & `--uninstall-service` before file removal), Scoop manifest (`packaging/scoop/rustmgr.json`, `pre_uninstall` safety hook), WinGet v1.6.0 multi-file manifests (`packaging/winget/`, validated via `winget validate`), automated SHA256/manifest generator, GitHub Release workflow producing portable ZIP + NSIS setup + `SHA256SUMS.txt` + **GitHub Artifact Attestations** (`actions/attest-build-provenance@v2`), and gated **SignPath Foundation** Authenticode code signing integration
 
-## Planned Releases
+- [x] **`v1.2.0` — UI Polish & Split View**:
+  - [x] Unified `TypeScale` (`10/11/12/13/15/20 px`) & `Space` (`4/8/12/16/24 px`) design tokens in `crates/app/src/theme/tokens.rs` applied across all views and components
+  - [x] Proportional `ProcessColumnWidths::resolve_for_width` + EN/RU header-safe minimums across `Processes` and `Details` / `App History` / `Services`
+  - [x] Optional Split View (`Processes` left + compact `Performance` right via `views/performance/split.rs`, `Ctrl+\` & toolbar/Settings toggle, auto-hides `< 1100 px`, Inspector temporarily overrides right slot while open)
 
-### `v1.2.0` — UI Polish & Split View
-- Design-token unification (`docs/DESIGN_PRINCIPLES.md`), proportional column widths, and optional split-pane workspace (`Processes` + `Performance` side-by-side).
+## Planned Releases
 
 ### `v1.3.0` — Low-RAM & Resource Footprint (`~35 MB` RAM target)
 - Deep memory profiling separating Direct3D11/DXGI runtime overhead, GPUI glyph/sprite atlas & swap-chain surfaces, and Rust heap (`Working Set` vs `Private Bytes`, aiming down from ~71–82 MB WS / ~78–91 MB Private toward `~35 MB`)

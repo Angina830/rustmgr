@@ -35,6 +35,9 @@ use gpui_component::{h_flex, v_flex};
 
 use crate::app::{RustMgrApp, ScrollTarget};
 use crate::views::inspector::{inspector_target_width, render_process_inspector};
+use crate::views::performance::{
+    render_performance_split_pane, split_pane_widths, split_view_fits,
+};
 
 pub(super) const SCROLLBAR_GUTTER: f32 = 14.0;
 
@@ -57,17 +60,43 @@ pub fn render_processes_view(
         .clone()
         .or_else(|| app.closing_inspector_snapshot.clone());
     let show_inspector_slot = insp_frac > 0.01 && inspector_proc.is_some();
-    let cw = app.prefs.column_widths;
+    let viewport_w = f32::from(window.viewport_size().width);
+    let avail_width = (viewport_w - app.animated_sidebar_width()).max(320.0);
+    let show_split_perf =
+        !show_inspector_slot && app.prefs.split_view && split_view_fits(viewport_w);
+    let split_right_w = if show_split_perf {
+        split_pane_widths(avail_width).1
+    } else {
+        0.0
+    };
+    let inspector_anim_w = if show_inspector_slot {
+        (inspector_target_width(avail_width) * insp_frac).max(0.0)
+    } else {
+        0.0
+    };
+    let table_avail_width = (avail_width - inspector_anim_w.max(split_right_w)).max(280.0);
     let vis = app.prefs.visible_columns;
+    let cw = app.prefs.column_widths.resolve_for_width(
+        vis,
+        table_avail_width,
+        app.prefs.language,
+        SCROLLBAR_GUTTER,
+        !app.prefs.column_widths_customized,
+    );
     let total_table_width = cw.name + cw.visible_fixed_sum(vis) + SCROLLBAR_GUTTER;
-    let avail_width =
-        (f32::from(window.viewport_size().width) - app.animated_sidebar_width()).max(320.0);
 
     v_flex()
         .size_full()
         .bg(p.panel_bg)
         .overflow_hidden()
-        .child(render_toolbar(app, selected.as_ref(), avail_width, &p, cx))
+        .child(render_toolbar(
+            app,
+            selected.as_ref(),
+            viewport_w,
+            avail_width,
+            &p,
+            cx,
+        ))
         .child(
             h_flex()
                 .flex_1()
@@ -178,7 +207,8 @@ pub fn render_processes_view(
                                 .child(Scrollbar::horizontal(&app.table_hscroll_handle)),
                         ),
                 )
-                // Smoothly animated right-hand Deep Process Inspector drawer (responsive width + opacity)
+                // Right slot: Deep Process Inspector (temporarily overrides Split View when open),
+                // or compact Performance split pane when Split View is enabled.
                 .when_some(
                     show_inspector_slot.then_some(inspector_proc).flatten(),
                     |el, proc| {
@@ -196,7 +226,15 @@ pub fn render_processes_view(
                                 )),
                         )
                     },
-                ),
+                )
+                .when(show_split_perf, |el| {
+                    el.child(render_performance_split_pane(
+                        app,
+                        split_right_w,
+                        &p,
+                        cx,
+                    ))
+                }),
         )
         .into_any_element()
 }

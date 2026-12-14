@@ -3,7 +3,7 @@ use gpui_component::divider::Divider;
 use gpui_component::{Icon, h_flex, v_flex};
 
 use crate::components::controls::ICON_SIZE;
-use crate::theme::ThemePalette;
+use crate::theme::{ThemePalette, TypeScale};
 
 pub(super) fn settings_group_card(
     title: &'static str,
@@ -17,7 +17,7 @@ pub(super) fn settings_group_card(
         .min_w_0()
         .flex_shrink_0()
         .p_4()
-        .gap_3p5()
+        .gap_3()
         .rounded(p.radius_surface)
         .bg(p.surface_bg)
         .border_1()
@@ -27,7 +27,7 @@ pub(super) fn settings_group_card(
                 .w_full()
                 .min_w_0()
                 .items_center()
-                .gap_2p5()
+                .gap_2()
                 .child(
                     div()
                         .size(px(28.0))
@@ -45,12 +45,12 @@ pub(super) fn settings_group_card(
                     v_flex()
                         .flex_1()
                         .min_w_0()
-                        .gap(px(1.0))
+                        .gap_1()
                         .child(
                             div()
                                 .w_full()
                                 .min_w_0()
-                                .text_size(px(13.5))
+                                .text_size(TypeScale::title())
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(p.text_primary)
                                 .child(title),
@@ -59,7 +59,7 @@ pub(super) fn settings_group_card(
                             div()
                                 .w_full()
                                 .min_w_0()
-                                .text_size(px(11.5))
+                                .text_size(TypeScale::body_sm())
                                 .text_color(p.text_muted)
                                 .child(subtitle),
                         ),
@@ -84,12 +84,12 @@ pub(super) fn setting_row(
             v_flex()
                 .flex_1()
                 .min_w_0()
-                .gap(px(2.0))
+                .gap_1()
                 .child(
                     div()
                         .w_full()
                         .min_w_0()
-                        .text_size(px(13.0))
+                        .text_size(TypeScale::body_lg())
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(p.text_primary)
                         .child(title),
@@ -98,7 +98,7 @@ pub(super) fn setting_row(
                     div()
                         .w_full()
                         .min_w_0()
-                        .text_size(px(11.5))
+                        .text_size(TypeScale::body_sm())
                         .text_color(p.text_muted)
                         .child(subtitle),
                 ),

@@ -18,7 +18,7 @@ fn settings_column_widths_fit_two_style_cards_within_uniform_column() {
             style_w * 2.0 + 44.0 <= col_w + 0.01,
             "style cards ({style_w}*2 + 44) overflowed uniform column ({col_w}) at viewport {viewport_w}"
         );
-        assert!(col_w + 66.0 <= (viewport_w - sidebar_w).max(380.0) + 0.01);
+        assert!(col_w + 48.0 <= (viewport_w - sidebar_w).max(380.0) + 0.01);
     }
 
     // Shortcuts grid and wide Escape Hatch row adapt on narrow High-DPI columns.

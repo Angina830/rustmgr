@@ -492,4 +492,12 @@ pub(super) static RU: Strings = Strings {
     sc_export: "Экспорт текущей таблицы в CSV",
     sc_shortcuts_help: "Показать список горячих клавиш",
     sc_key_hold_ctrl: "Удерж. Ctrl",
+
+    split_view_tip: "Разделение экрана (Процессы + Производительность, Ctrl+\\)",
+    split_view_narrow_tip: "Разделение экрана доступно при ширине окна от 1100 px",
+    split_view_open_perf_tip: "Открыть полный экран Производительности (Ctrl+2)",
+    split_view_close_tip: "Закрыть разделение экрана",
+    settings_split_view: "Разделение экрана (Процессы + Производительность)",
+    settings_split_view_desc: "Показывать компактную панель производительности справа от процессов при ширине окна от 1100 px",
+    sc_toggle_split_view: "Переключить разделение экрана",
 };

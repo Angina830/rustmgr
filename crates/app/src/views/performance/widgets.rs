@@ -8,12 +8,12 @@ use crate::assets::{TabularStyled as _, tabular_font_features};
 use crate::components::ellipsis::ellipsis_text;
 use crate::format::{format_bytes, format_percent_int};
 use crate::i18n::{Language, tr};
-use crate::theme::ThemePalette;
+use crate::theme::{ThemePalette, TypeScale};
 
 pub(super) fn chart_axis_header(left: &str, right: &str, p: &ThemePalette) -> impl IntoElement {
     h_flex()
         .justify_between()
-        .text_size(px(11.5))
+        .text_size(TypeScale::body_sm())
         .text_color(p.text_muted)
         .child(left.to_string())
         .child(
@@ -27,7 +27,7 @@ pub(super) fn chart_axis_footer(left: &str, right: &str, p: &ThemePalette) -> im
     h_flex()
         .justify_between()
         .font_features(tabular_font_features())
-        .text_size(px(11.0))
+        .text_size(TypeScale::body_sm())
         .text_color(p.text_muted)
         .child(left.to_string())
         .child(right.to_string())
@@ -35,7 +35,7 @@ pub(super) fn chart_axis_footer(left: &str, right: &str, p: &ThemePalette) -> im
 
 pub(super) fn section_heading(title: &'static str, p: &ThemePalette) -> impl IntoElement {
     div()
-        .text_size(px(13.0))
+        .text_size(TypeScale::body_lg())
         .font_weight(gpui::FontWeight::SEMIBOLD)
         .text_color(p.text_primary)
         .child(title)
@@ -48,11 +48,11 @@ pub(super) fn metric_readout(
     p: &ThemePalette,
 ) -> impl IntoElement {
     v_flex()
-        .gap(px(2.0))
+        .gap_1()
         .min_w_0()
         .child(
             div()
-                .text_size(px(11.5))
+                .text_size(TypeScale::body_sm())
                 .text_color(p.text_muted)
                 .child(label),
         )
@@ -60,7 +60,7 @@ pub(super) fn metric_readout(
             div()
                 .whitespace_nowrap()
                 .font_features(tabular_font_features())
-                .text_size(px(15.0))
+                .text_size(TypeScale::title())
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_color(accent.unwrap_or(p.text_primary))
                 .child(value),
@@ -70,7 +70,7 @@ pub(super) fn metric_readout(
 pub(super) fn legend_dot(color: Hsla, text: String, p: &ThemePalette) -> impl IntoElement {
     h_flex()
         .items_center()
-        .gap_1p5()
+        .gap_1()
         .flex_shrink_0()
         .whitespace_nowrap()
         .child(div().flex_shrink_0().size(px(8.0)).rounded_full().bg(color))
@@ -84,13 +84,13 @@ pub(super) fn engine_meter(
     p: &ThemePalette,
 ) -> impl IntoElement {
     v_flex()
-        .gap_1p5()
+        .gap_1()
         .min_w_0()
         .child(
             h_flex()
                 .justify_between()
                 .gap_1()
-                .text_size(px(11.5))
+                .text_size(TypeScale::body_sm())
                 .child(
                     div()
                         .flex_1()
@@ -120,13 +120,13 @@ pub(super) fn vram_meter(
     p: &ThemePalette,
 ) -> impl IntoElement {
     v_flex()
-        .gap_1p5()
+        .gap_1()
         .min_w_0()
         .child(
             h_flex()
                 .justify_between()
                 .gap_2()
-                .text_size(px(12.0))
+                .text_size(TypeScale::body())
                 .child(
                     div()
                         .flex_1()

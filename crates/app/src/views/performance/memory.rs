@@ -10,7 +10,7 @@ use crate::assets::{TabularStyled as _, tabular_font_features};
 use crate::components::charts::{ChartConfig, ChartValueFormatter, area_chart};
 use crate::format::{format_bytes, format_percent};
 use crate::i18n::tr;
-use crate::theme::{ThemePalette, ThemeStyle};
+use crate::theme::{ThemePalette, ThemeStyle, TypeScale};
 
 use super::widgets::*;
 use super::*;
@@ -46,7 +46,7 @@ pub(super) fn render_memory_detail(
         .child(
             div()
                 .whitespace_nowrap()
-                .text_size(px(20.0))
+                .text_size(TypeScale::display())
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_color(p.text_primary)
                 .child(s.perf_memory),
@@ -55,7 +55,7 @@ pub(super) fn render_memory_detail(
             div()
                 .whitespace_nowrap()
                 .font_features(tabular_font_features())
-                .text_size(px(20.0))
+                .text_size(TypeScale::display())
                 .font_weight(gpui::FontWeight::BOLD)
                 .text_color(p.chart_memory)
                 .child(format_percent(mem.usage_percent)),
@@ -64,7 +64,7 @@ pub(super) fn render_memory_detail(
         .flex_shrink_0()
         .whitespace_nowrap()
         .font_features(tabular_font_features())
-        .text_size(px(13.0))
+        .text_size(TypeScale::body_lg())
         .text_color(p.text_secondary)
         .child(format!(
             "{} / {}",
@@ -94,18 +94,18 @@ pub(super) fn render_memory_detail(
             .into_any_element()
     } else {
         v_flex()
-            .gap_1p5()
+            .gap_1()
             .child(mem_title)
             .child(mem_right)
             .into_any_element()
     };
 
     v_flex()
-        .gap_5()
+        .gap_4()
         .child(mem_header)
         .child(
             v_flex()
-                .gap_1p5()
+                .gap_1()
                 .child(chart_axis_header(
                     s.perf_memory_usage,
                     &format_bytes(mem.total_physical_bytes),
@@ -146,7 +146,7 @@ pub(super) fn render_memory_detail(
                         .gap_y_1()
                         .child(
                             div()
-                                .text_size(px(12.0))
+                                .text_size(TypeScale::body())
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .text_color(p.text_secondary)
                                 .child(s.perf_composition),
@@ -156,7 +156,7 @@ pub(super) fn render_memory_detail(
                                 .flex_wrap()
                                 .gap_x_4()
                                 .gap_y_1()
-                                .text_size(px(11.5))
+                                .text_size(TypeScale::body_sm())
                                 .font_features(tabular_font_features())
                                 .child(legend_dot(
                                     p.chart_memory,

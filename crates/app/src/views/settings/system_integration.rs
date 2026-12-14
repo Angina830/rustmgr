@@ -11,7 +11,7 @@ use crate::components::controls::{
 };
 use crate::components::ellipsis::ellipsis_text;
 use crate::i18n::Strings;
-use crate::theme::ThemePalette;
+use crate::theme::{ThemePalette, TypeScale};
 
 use super::common::*;
 use super::stack_wide_setting_row;
@@ -346,7 +346,7 @@ pub(super) fn render_system_integration_card(
         .min_w_0()
         .flex_shrink_0()
         .p_4()
-        .gap_3p5()
+        .gap_3()
         .rounded(p.radius_surface)
         .bg(p.surface_bg)
         .border_1()
@@ -362,7 +362,7 @@ pub(super) fn render_system_integration_card(
                 .child(
                     h_flex()
                         .items_center()
-                        .gap_2p5()
+                        .gap_2()
                         .flex_1()
                         .min_w_0()
                         .child(
@@ -386,12 +386,12 @@ pub(super) fn render_system_integration_card(
                             v_flex()
                                 .flex_1()
                                 .min_w_0()
-                                .gap(px(1.0))
+                                .gap_1()
                                 .child(
                                     div()
                                         .w_full()
                                         .min_w_0()
-                                        .text_size(px(13.5))
+                                        .text_size(TypeScale::title())
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .text_color(p.text_primary)
                                         .child(s.settings_group_integration_title),
@@ -400,7 +400,7 @@ pub(super) fn render_system_integration_card(
                                     div()
                                         .w_full()
                                         .min_w_0()
-                                        .text_size(px(11.5))
+                                        .text_size(TypeScale::body_sm())
                                         .text_color(p.text_muted)
                                         .child(s.settings_group_integration_desc),
                                 ),
@@ -442,7 +442,7 @@ pub(super) fn render_system_integration_card(
                         .child(
                             div()
                                 .flex_shrink_0()
-                                .text_size(px(13.0))
+                                .text_size(TypeScale::body_lg())
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .text_color(p.text_primary)
                                 .child(s.settings_ifeo_title),
@@ -460,7 +460,7 @@ pub(super) fn render_system_integration_card(
                     div()
                         .w_full()
                         .min_w_0()
-                        .text_size(px(11.5))
+                        .text_size(TypeScale::body_sm())
                         .text_color(p.text_muted)
                         .child(s.settings_ifeo_desc),
                 )
@@ -470,7 +470,7 @@ pub(super) fn render_system_integration_card(
                         .min_w_0()
                         .items_start()
                         .gap_2()
-                        .px_2p5()
+                        .px_3()
                         .py_2()
                         .rounded(p.radius_control)
                         .bg(p.panel_bg)
@@ -479,7 +479,7 @@ pub(super) fn render_system_integration_card(
                         .child(
                             Icon::new(AppIcon::Shield)
                                 .size(px(13.0))
-                                .mt(px(1.5))
+                                .mt_1()
                                 .flex_shrink_0()
                                 .text_color(p.accent),
                         )
@@ -487,12 +487,12 @@ pub(super) fn render_system_integration_card(
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .text_size(px(11.0))
+                                .text_size(TypeScale::body_sm())
                                 .text_color(p.text_secondary)
                                 .child(s.settings_ifeo_safety_caption),
                         ),
                 )
-                .child(div().w_full().min_w_0().pt_0p5().child(ifeo_actions)),
+                .child(div().w_full().min_w_0().pt_1().child(ifeo_actions)),
         )
         .child(Divider::horizontal().color(p.divider))
         // Section B: Escape Hatch — Native Task Manager
@@ -521,22 +521,22 @@ pub(super) fn render_system_integration_card(
                         v_flex()
                             .w_full()
                             .min_w_0()
-                            .gap(px(2.0))
+                            .gap_1()
                             .child(
                                 div()
-                                    .text_size(px(13.0))
+                                    .text_size(TypeScale::body_lg())
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(p.text_primary)
                                     .child(s.settings_escape_hatch_title),
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.5))
+                                    .text_size(TypeScale::body_sm())
                                     .text_color(p.text_muted)
                                     .child(s.settings_escape_hatch_desc),
                             ),
                     )
-                    .child(div().pt_0p5().child(open_btn))
+                    .child(div().pt_1().child(open_btn))
                     .into_any_element()
             } else {
                 setting_row(
@@ -564,7 +564,7 @@ pub(super) fn render_system_integration_card(
                         .child(
                             div()
                                 .flex_shrink_0()
-                                .text_size(px(13.0))
+                                .text_size(TypeScale::body_lg())
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .text_color(p.text_primary)
                                 .child(s.settings_helper_svc_title),
@@ -582,7 +582,7 @@ pub(super) fn render_system_integration_card(
                     div()
                         .w_full()
                         .min_w_0()
-                        .text_size(px(11.5))
+                        .text_size(TypeScale::body_sm())
                         .text_color(p.text_muted)
                         .child(s.settings_helper_svc_desc),
                 )
@@ -590,8 +590,8 @@ pub(super) fn render_system_integration_card(
                     el.child(
                         v_flex()
                             .w_full()
-                            .gap(px(2.0))
-                            .px_2p5()
+                            .gap_1()
+                            .px_3()
                             .py_2()
                             .rounded(p.radius_control)
                             .bg(p.panel_bg)
@@ -599,7 +599,7 @@ pub(super) fn render_system_integration_card(
                             .border_color(p.border_subtle)
                             .child(
                                 div()
-                                    .text_size(px(11.0))
+                                    .text_size(TypeScale::body_sm())
                                     .text_color(p.text_secondary)
                                     .child(s.settings_helper_svc_no_binary_hint),
                             )
@@ -609,12 +609,12 @@ pub(super) fn render_system_integration_card(
                                     .min_w_0()
                                     .overflow_hidden()
                                     .font_family(p.font_mono)
-                                    .text_size(px(10.5))
+                                    .text_size(TypeScale::body_sm())
                                     .text_color(p.text_muted)
                                     .child(ellipsis_text(path_str)),
                             ),
                     )
                 })
-                .child(div().pt_0p5().child(svc_actions)),
+                .child(div().pt_1().child(svc_actions)),
         )
 }

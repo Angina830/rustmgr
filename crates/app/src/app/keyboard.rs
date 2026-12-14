@@ -282,6 +282,22 @@ impl RustMgrApp {
         self.toggle_sidebar_collapsed(cx);
     }
 
+    pub(super) fn on_toggle_split_view(
+        &mut self,
+        _: &ToggleSplitView,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.prefs.less_details {
+            self.prefs.less_details = false;
+            self.prefs.save();
+        }
+        if self.active_tab != ActiveTab::Processes {
+            self.set_active_tab(ActiveTab::Processes, cx);
+        }
+        self.toggle_split_view(cx);
+    }
+
     pub(super) fn on_cycle_theme(
         &mut self,
         _: &CycleThemeStyle,

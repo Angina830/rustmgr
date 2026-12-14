@@ -11,6 +11,7 @@ use crate::components::controls::{ICON_BTN_COMPACT, icon_btn};
 use crate::components::ellipsis::ellipsis_text;
 use crate::format::{format_bytes, format_cpu_time_ms};
 use crate::i18n::tr;
+use crate::theme::TypeScale;
 
 use super::common::*;
 use super::*;
@@ -74,11 +75,11 @@ pub fn render_app_history_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -
                 None => el.flex_1().min_w(px(200.0)),
             })
             .h_full()
-            .px_2p5()
+            .px_2()
             .items_center()
             .map(|el| if right { el.justify_end() } else { el })
             .cursor_pointer()
-            .text_size(px(11.5))
+            .text_size(TypeScale::body_sm())
             .font_weight(if active {
                 gpui::FontWeight::SEMIBOLD
             } else {
@@ -122,12 +123,12 @@ pub fn render_app_history_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -
                 ))
                 .child(
                     div()
-                        .w(px(90.0))
+                        .w(px(96.0))
                         .flex_shrink_0()
-                        .px_2p5()
+                        .px_2()
                         .flex()
                         .items_center()
-                        .text_size(px(11.5))
+                        .text_size(TypeScale::body_sm())
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(p.text_muted)
                         .child(s.col_status),
@@ -204,7 +205,7 @@ pub fn render_app_history_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -
                                             h_flex()
                                                 .flex_1()
                                                 .min_w(px(200.0))
-                                                .px_2p5()
+                                                .px_2()
                                                 .gap_2()
                                                 .items_center()
                                                 .overflow_hidden()
@@ -223,7 +224,7 @@ pub fn render_app_history_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -
                                                         .flex_1()
                                                         .min_w_0()
                                                         .overflow_hidden()
-                                                        .text_size(px(12.5))
+                                                        .text_size(TypeScale::body_lg())
                                                         .font_weight(gpui::FontWeight::MEDIUM)
                                                         .text_color(pal.text_primary)
                                                         .child(ellipsis_text(
@@ -234,11 +235,14 @@ pub fn render_app_history_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -
                                                     el.child(
                                                         div()
                                                             .flex_shrink_0()
-                                                            .px_1p5()
+                                                            .px_1()
+                                                            .h(px(16.0))
+                                                            .flex()
+                                                            .items_center()
                                                             .rounded(pal.radius_badge)
                                                             .bg(pal.elevated_bg)
                                                             .font_features(tnum.clone())
-                                                            .text_size(px(10.5))
+                                                            .text_size(TypeScale::caption())
                                                             .text_color(pal.text_muted)
                                                             .child(format!(
                                                                 "×{}",
@@ -272,10 +276,10 @@ pub fn render_app_history_view(app: &RustMgrApp, cx: &mut Context<RustMgrApp>) -
                                         )
                                         .child(
                                             h_flex()
-                                                .w(px(90.0))
+                                                .w(px(96.0))
                                                 .flex_shrink_0()
                                                 .h_full()
-                                                .px_2p5()
+                                                .px_2()
                                                 .items_center()
                                                 .child(status_pill(
                                                     ("ah-status", idx),
