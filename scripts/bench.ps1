@@ -5,17 +5,69 @@
     powershell -ExecutionPolicy Bypass -File scripts/bench.ps1
 #>
 param(
-    [switch]$GenerateChart = $true
+    [switch]$GenerateChart = $true,
+    [switch]$ChartOnly,
+    [string]$JsonPath = (Join-Path $env:TEMP 'rustmgr_bench_latest.json'),
+    # Previous release baseline (v1.0.0). Auto-downloaded via gh if missing; skipped gracefully if unavailable.
+    [string]$PrevExe = (Join-Path $env:TEMP 'rustmgr_v100\x\rustmgr.exe'),
+    [string]$PrevLabel = 'v1.0.0',
+    [string]$PrevTag = 'v1.0.0'
 )
 
 $ErrorActionPreference = "Stop"
+[System.Threading.Thread]::CurrentThread.CurrentCulture = [System.Globalization.CultureInfo]::InvariantCulture
+[System.Threading.Thread]::CurrentThread.CurrentUICulture = [System.Globalization.CultureInfo]::InvariantCulture
 $RepoRoot = Split-Path -Parent $PSScriptRoot
+
+function Invoke-BenchChart([string]$InputJson, [string]$Root) {
+    $outPath = Join-Path $Root "docs\screenshots\benchmark.png"
+    $renderScript = Join-Path $Root "scripts\render_bench_chart.py"
+    if (-not (Test-Path $renderScript)) {
+        throw "Chart renderer not found at $renderScript"
+    }
+    $pyCmd = Get-Command python -ErrorAction SilentlyContinue
+    if (-not $pyCmd) {
+        throw "Python was not found in PATH. Install Python 3 with Playwright to render $outPath."
+    }
+    Write-Host "[5/5] Generating $outPath via render_bench_chart.py..."
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    & $pyCmd.Source $renderScript --input $InputJson --output $outPath
+    $pyExit = $LASTEXITCODE
+    $ErrorActionPreference = $prevEap
+    if ($pyExit -ne 0) {
+        throw "render_bench_chart.py failed with exit code $pyExit (ensure Playwright Chromium is installed)."
+    }
+    $global:LASTEXITCODE = 0
+    Write-Host "Saved $outPath"
+}
+
+if ($ChartOnly) {
+    if (-not (Test-Path $JsonPath)) {
+        throw "Benchmark JSON not found at $JsonPath. Run bench.ps1 without -ChartOnly first."
+    }
+    Invoke-BenchChart -InputJson $JsonPath -Root $RepoRoot
+    exit 0
+}
+
 $Exe = Join-Path $RepoRoot "target\release\rustmgr.exe"
 if (-not (Test-Path $Exe)) {
     throw "Release binary not found at $Exe. Run 'cargo build --release' first."
 }
 $CargoToml = Get-Content (Join-Path $RepoRoot "Cargo.toml") -Raw
 $AppVersion = if ($CargoToml -match '(?ms)\[workspace\.package\].*?^\s*version\s*=\s*"([^"]+)"') { "v$($Matches[1])" } else { "v1.0.0" }
+
+if (-not (Test-Path $PrevExe) -and (Get-Command gh -ErrorAction SilentlyContinue)) {
+    try {
+        $dl = Join-Path $env:TEMP 'rustmgr_v100'
+        New-Item -ItemType Directory -Force $dl | Out-Null
+        gh release download $PrevTag -p '*windows-x64.zip' -D $dl --clobber 2>$null
+        $zip = Get-ChildItem $dl -Filter '*windows-x64.zip' | Select-Object -First 1
+        if ($zip) { Expand-Archive $zip.FullName (Join-Path $dl 'x') -Force }
+    } catch { }
+    $global:LASTEXITCODE = 0
+}
+if (-not (Test-Path $PrevExe)) { Write-Warning "Previous release baseline not found at $PrevExe; skipping $PrevLabel comparison."; $PrevExe = $null }
 
 function Start-NativeTaskmgrForBench($rustExe) {
     $ifeo = Get-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\taskmgr.exe' -ErrorAction SilentlyContinue
@@ -26,7 +78,6 @@ function Start-NativeTaskmgrForBench($rustExe) {
     }
 }
 
-Add-Type -AssemblyName System.Drawing
 Add-Type @"
 using System;
 using System.Diagnostics;
@@ -119,8 +170,22 @@ function Measure-SteadyProcess($proc, [int]$sampleSeconds) {
 
 Write-Host "[1/5] Running sys-core microbenchmarks..."
 Push-Location $RepoRoot
-$coreJson = cargo run --release -p sys-core --example bench -- --json | Select-Object -Last 1
+$cargoErr = Join-Path $env:TEMP 'rustmgr_bench_cargo_stderr.txt'
+$prevEap = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
+$coreLines = & cargo run --release -p sys-core --example bench -- --json 2>$cargoErr
+$cargoExit = $LASTEXITCODE
+$ErrorActionPreference = $prevEap
 Pop-Location
+if ($cargoExit -ne 0) {
+    $errText = if (Test-Path $cargoErr) { Get-Content $cargoErr -Raw } else { "" }
+    Remove-Item $cargoErr -Force -ErrorAction SilentlyContinue
+    throw "cargo run sys-core bench failed with exit code ${cargoExit}: $errText"
+}
+Remove-Item $cargoErr -Force -ErrorAction SilentlyContinue
+$global:LASTEXITCODE = 0
+$coreJson = $coreLines | Where-Object { $_ -match '^\s*\{' } | Select-Object -Last 1
+if (-not $coreJson) { throw "sys-core bench did not emit JSON output." }
 $coreData = $coreJson | ConvertFrom-Json
 
 Write-Host "[2/5] Measuring cold start (5 runs) and warm IPC activation (5 runs)..."
@@ -142,6 +207,20 @@ $coldVisMed = [Math]::Round((Get-Percentile $coldVisRuns 0.5), 1)
 $coldMed = [Math]::Round((Get-Percentile $coldReadyRuns 0.5), 1)
 $coldP95 = [Math]::Round((Get-Percentile $coldReadyRuns 0.95), 1)
 
+# Previous release cold start: always from an isolated copy (same methodology)
+$prevCold = $null
+$prevSizeMb = $null
+if ($PrevExe) {
+    $prevSizeMb = [Math]::Round((Get-Item $PrevExe).Length / 1MB, 2)
+    $prevIso = Join-Path $env:TEMP 'rustmgr_prev_cold_bench_tmp.exe'
+    Copy-Item $PrevExe $prevIso -Force
+    $null = [RustMgrBenchWin]::MeasureWindowColdMs($prevIso, '--allow-multiple')
+    $ps = 1..5 | ForEach-Object { [RustMgrBenchWin]::MeasureWindowColdMs($prevIso, '--allow-multiple') }
+    Remove-Item $prevIso -Force -ErrorAction SilentlyContinue
+    $pv = @($ps | ForEach-Object { $_.VisibleMs }); $pr = @($ps | ForEach-Object { $_.ReadyMs })
+    $prevCold = [PSCustomObject]@{ visible_median_ms = [Math]::Round((Get-Percentile $pv 0.5), 1); ready_median_ms = [Math]::Round((Get-Percentile $pr 0.5), 1); ready_p95_ms = [Math]::Round((Get-Percentile $pr 0.95), 1) }
+}
+
 # Warm IPC: launch primary without --allow-multiple (only if no primary running)
 $ipcMed = $null
 $existing = Get-Process rustmgr -ErrorAction SilentlyContinue
@@ -159,11 +238,19 @@ if (-not $existing) {
 
 Write-Host "[3/5] Measuring steady-state CPU/RAM/Handles across views..."
 $prefsPath = "$env:LOCALAPPDATA\rustmgr\preferences.json"
+$prefsDir = Split-Path -Parent $prefsPath
 $prefsBackup = "$env:TEMP\rustmgr_bench_prefs_bak.json"
-if (Test-Path $prefsPath) { Copy-Item $prefsPath $prefsBackup -Force }
-$pJson = Get-Content $prefsPath -Raw | ConvertFrom-Json
-$pJson.sidebar_collapsed = $false
-$pJson.poll_interval_ms = 1000
+$hadPrefs = Test-Path $prefsPath
+if ($hadPrefs) { Copy-Item $prefsPath $prefsBackup -Force }
+try {
+if ($hadPrefs) {
+    $pJson = Get-Content $prefsPath -Raw | ConvertFrom-Json
+} else {
+    New-Item -ItemType Directory -Force $prefsDir | Out-Null
+    $pJson = [PSCustomObject]@{}
+}
+if ($pJson.PSObject.Properties['sidebar_collapsed']) { $pJson.sidebar_collapsed = $false } else { $pJson | Add-Member -NotePropertyName sidebar_collapsed -NotePropertyValue $false }
+if ($pJson.PSObject.Properties['poll_interval_ms']) { $pJson.poll_interval_ms = 1000 } else { $pJson | Add-Member -NotePropertyName poll_interval_ms -NotePropertyValue 1000 }
 if ($pJson.PSObject.Properties['eco_charts_1fps']) { $pJson.eco_charts_1fps = $false } else { $pJson | Add-Member -NotePropertyName eco_charts_1fps -NotePropertyValue $false }
 $pJson | ConvertTo-Json -Depth 5 | Set-Content $prefsPath -Encoding UTF8
 
@@ -205,9 +292,27 @@ Stop-Process -Id $pPerfEco.Id -Force -ErrorAction SilentlyContinue
 $pJson.eco_charts_1fps = $false
 $pJson | ConvertTo-Json -Depth 5 | Set-Content $prefsPath -Encoding UTF8
 
-# Windows Taskmgr.exe steady-state baseline (IFEO-aware launch)
+# Previous release (same methodology: Processes, Performance CPU, Minimized)
+$mPrevProc = $null; $mPrevPerf = $null; $mPrevMin = $null
+if ($PrevExe) {
+    $pp = Start-Process $PrevExe -ArgumentList '--allow-multiple' -PassThru
+    Start-Sleep -Seconds 6
+    $mPrevProc = Measure-SteadyProcess $pp 5
+    Stop-Process -Id $pp.Id -Force -ErrorAction SilentlyContinue
+    $pp = Start-Process $PrevExe -ArgumentList '--allow-multiple','--tab=performance' -PassThru
+    Start-Sleep -Seconds 6
+    $hp = [RustMgrBenchWin]::FindMainWindow([uint32]$pp.Id)
+    $mPrevPerf = Measure-SteadyProcess $pp 5
+    if ($hp -ne [IntPtr]::Zero) { [RustMgrBenchWin]::ShowWindow($hp, 6) | Out-Null }
+    Start-Sleep -Seconds 1
+    $mPrevMin = Measure-SteadyProcess $pp 5
+    Stop-Process -Id $pp.Id -Force -ErrorAction SilentlyContinue
+}
+
+# Windows Taskmgr.exe steady-state baseline (IFEO-aware launch; never kill pre-existing Taskmgr.exe)
 $mTaskmgr = $null
 $tmStartedHere = $false
+$preExistingTaskmgrIds = @(Get-Process Taskmgr -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id)
 $tm = Get-Process Taskmgr -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
 if (-not $tm) {
     Start-NativeTaskmgrForBench $Exe
@@ -221,7 +326,9 @@ if (-not $tm) {
 }
 if ($tm) {
     $mTaskmgr = Measure-SteadyProcess $tm 5
-    if ($tmStartedHere) { Stop-Process -Id $tm.Id -Force -ErrorAction SilentlyContinue }
+    if ($tmStartedHere -and ($preExistingTaskmgrIds -notcontains $tm.Id)) {
+        Stop-Process -Id $tm.Id -Force -ErrorAction SilentlyContinue
+    }
 }
 
 Write-Host "[4/5] Running 20s fast-poll (250ms) memory & handle soak test..."
@@ -238,14 +345,43 @@ $soakPriv1 = [Math]::Round($pSoak.PrivateMemorySize64 / 1MB, 2)
 $soakHnd1 = $pSoak.HandleCount
 Stop-Process -Id $pSoak.Id -Force -ErrorAction SilentlyContinue
 
-if (Test-Path $prefsBackup) { Copy-Item $prefsBackup $prefsPath -Force; Remove-Item $prefsBackup -Force }
+} finally {
+    if ($hadPrefs -and (Test-Path $prefsBackup)) {
+        Copy-Item $prefsBackup $prefsPath -Force
+        Remove-Item $prefsBackup -Force -ErrorAction SilentlyContinue
+    } elseif (-not $hadPrefs -and (Test-Path $prefsPath)) {
+        Remove-Item $prefsPath -Force -ErrorAction SilentlyContinue
+    }
+}
 
 $cpuName = (Get-CimInstance Win32_Processor | Select-Object -First 1 -ExpandProperty Name).Trim()
 $ramGb = [Math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB)
 
 $summary = [PSCustomObject]@{
-    env = "$cpuName | ${ramGb} GB RAM | Windows $([Environment]::OSVersion.Version) | $($coreData.process_count) processes"
-    startup = [PSCustomObject]@{ cold_visible_median_ms = $coldVisMed; cold_median_ms = $coldMed; cold_p95_ms = $coldP95; warm_ipc_ms = $ipcMed }
+    env = [PSCustomObject]@{
+        cpu           = $cpuName
+        ram_gb        = $ramGb
+        os            = "Windows $([Environment]::OSVersion.Version)"
+        core_count    = [Environment]::ProcessorCount
+        process_count = $coreData.process_count
+    }
+    versions = [PSCustomObject]@{
+        current = $AppVersion
+        prev    = $(if ($PrevExe) { $PrevLabel } else { $null })
+    }
+    exe_mb = [PSCustomObject]@{
+        current = [Math]::Round((Get-Item $Exe).Length / 1MB, 2)
+        prev    = $prevSizeMb
+    }
+    startup = [PSCustomObject]@{
+        cold_visible_ms = $coldVisMed
+        cold_median_ms  = $coldMed
+        cold_p95_ms     = $coldP95
+        prev_visible_ms = $(if ($prevCold) { $prevCold.visible_median_ms } else { $null })
+        prev_median_ms  = $(if ($prevCold) { $prevCold.ready_median_ms } else { $null })
+        prev_p95_ms     = $(if ($prevCold) { $prevCold.ready_p95_ms } else { $null })
+        warm_ipc_ms     = $ipcMed
+    }
     views = [PSCustomObject]@{
         processes    = $mProcesses
         perf_cpu     = $mPerfCpu
@@ -254,6 +390,11 @@ $summary = [PSCustomObject]@{
         perf_gpu     = $mPerfGpu
         minimized    = $mMinimized
         taskmgr      = $mTaskmgr
+    }
+    prev_views = [PSCustomObject]@{
+        processes = $mPrevProc
+        perf_cpu  = $mPrevPerf
+        minimized = $mPrevMin
     }
     soak_20s_250ms = [PSCustomObject]@{
         priv_start_mb = $soakPriv0
@@ -266,138 +407,14 @@ $summary = [PSCustomObject]@{
     sys_core = $coreData.results
 }
 
-$summary | ConvertTo-Json -Depth 6
+$jsonDir = Split-Path -Parent $JsonPath
+if ($jsonDir -and -not (Test-Path $jsonDir)) { New-Item -ItemType Directory -Force $jsonDir | Out-Null }
+$jsonText = $summary | ConvertTo-Json -Depth 6
+[System.IO.File]::WriteAllText($JsonPath, $jsonText, [System.Text.UTF8Encoding]::new($false))
+Write-Host "Saved benchmark JSON to $JsonPath"
+Write-Output $jsonText
 
 if ($GenerateChart) {
-    Write-Host "[5/5] Generating docs/screenshots/benchmark.png..."
-    $outPath = Join-Path $RepoRoot "docs\screenshots\benchmark.png"
-    $w = 1120; $h = 680
-    $bmp = New-Object System.Drawing.Bitmap $w, $h
-    $g = [System.Drawing.Graphics]::FromImage($bmp)
-    $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
-    $g.TextRenderingHint = [System.Drawing.Text.TextRenderingHint]::ClearTypeGridFit
-
-    $bg = [System.Drawing.Color]::FromArgb(15, 17, 21)
-    $card = [System.Drawing.Color]::FromArgb(24, 27, 33)
-    $border = [System.Drawing.Color]::FromArgb(45, 50, 62)
-    $textMain = [System.Drawing.Color]::FromArgb(236, 240, 246)
-    $textMuted = [System.Drawing.Color]::FromArgb(142, 151, 168)
-    $blue = [System.Drawing.Color]::FromArgb(88, 166, 255)
-    $green = [System.Drawing.Color]::FromArgb(63, 185, 80)
-    $purple = [System.Drawing.Color]::FromArgb(163, 113, 247)
-    $gray = [System.Drawing.Color]::FromArgb(110, 118, 129)
-    $trackBg = [System.Drawing.Color]::FromArgb(34, 38, 46)
-
-    $g.Clear($bg)
-
-    $fTitle = New-Object System.Drawing.Font("Segoe UI", 14, [System.Drawing.FontStyle]::Bold)
-    $fSub = New-Object System.Drawing.Font("Segoe UI", 9.5)
-    $fCardTitle = New-Object System.Drawing.Font("Segoe UI", 11, [System.Drawing.FontStyle]::Bold)
-    $fItem = New-Object System.Drawing.Font("Segoe UI", 9)
-    $fVal = New-Object System.Drawing.Font("Consolas", 9, [System.Drawing.FontStyle]::Bold)
-
-    $bMain = New-Object System.Drawing.SolidBrush $textMain
-    $bMuted = New-Object System.Drawing.SolidBrush $textMuted
-    $bCard = New-Object System.Drawing.SolidBrush $card
-    $bTrack = New-Object System.Drawing.SolidBrush $trackBg
-    $penBorder = New-Object System.Drawing.Pen $border, 1
-
-    $g.DrawString("rustmgr $AppVersion - Performance & Overhead Benchmark", $fTitle, $bMain, 24, 18)
-    $g.DrawString($summary.env, $fSub, $bMuted, 24, 44)
-
-    function Draw-Panel($x, $y, $pw, $ph, $title, $sub) {
-        $g.FillRectangle($bCard, $x, $y, $pw, $ph)
-        $g.DrawRectangle($penBorder, $x, $y, $pw, $ph)
-        $g.DrawString($title, $fCardTitle, $bMain, $x + 18, $y + 14)
-        $g.DrawString($sub, $fSub, $bMuted, $x + 18, $y + 36)
-    }
-
-    function Draw-Bars($x, $y, $pw, $rows, $maxVal, $unit) {
-        $labelW = 195
-        $valW = 75
-        $barW = $pw - 36 - $labelW - $valW
-        $rowY = $y
-        foreach ($row in $rows) {
-            $g.DrawString($row.Label, $fItem, $bMain, $x + 18, $rowY + 2)
-            $g.FillRectangle($bTrack, $x + 18 + $labelW, $rowY + 4, $barW, 13)
-            $fillW = [int]([Math]::Max(4, [Math]::Min($barW, ($row.Val / $maxVal) * $barW)))
-            $g.FillRectangle((New-Object System.Drawing.SolidBrush $row.Color), $x + 18 + $labelW, $rowY + 4, $fillW, 13)
-            $valStr = "{0}{1}" -f $row.Val, $unit
-            $g.DrawString($valStr, $fVal, (New-Object System.Drawing.SolidBrush $row.Color), $x + 18 + $labelW + $barW + 10, $rowY + 2)
-            $rowY += 32
-        }
-    }
-
-    # Panel 1 (Top-Left): Idle CPU Usage across views
-    Draw-Panel 24 76 526 278 "1. Steady-State CPU Usage (%)" "Lower is better (5s average after 6s warmup, 1.0s poll)"
-    $cpuRows = @(
-        @{ Label = "rustmgr - Minimized"; Val = $mMinimized.CpuPct; Color = $green },
-        @{ Label = "rustmgr - Processes"; Val = $mProcesses.CpuPct; Color = $blue },
-        @{ Label = "rustmgr - Perf (CPU)"; Val = $mPerfCpu.CpuPct; Color = $blue },
-        @{ Label = "rustmgr - Perf (GPU 0)"; Val = $mPerfGpu.CpuPct; Color = $blue },
-        @{ Label = "rustmgr - Perf (12 Cores)"; Val = $mPerfPerCore.CpuPct; Color = $purple }
-    )
-    if ($mTaskmgr) {
-        $cpuRows += @{ Label = "Windows Taskmgr.exe"; Val = $mTaskmgr.CpuPct; Color = $gray }
-    }
-    $cpuMax = [Math]::Max(1.0, (($cpuRows | ForEach-Object { $_.Val } | Measure-Object -Maximum).Maximum * 1.2))
-    Draw-Bars 24 142 526 $cpuRows $cpuMax "%"
-
-    # Panel 2 (Top-Right): Memory Footprint & Handles
-    Draw-Panel 570 76 526 278 "2. Memory Footprint (Working Set MB)" "Lower is better (steady-state with 400+ live processes)"
-    $memRows = @(
-        @{ Label = "rustmgr - Processes (WS)"; Val = $mProcesses.WsMb; Color = $blue },
-        @{ Label = "rustmgr - Processes (Priv)"; Val = $mProcesses.PrivMb; Color = $purple },
-        @{ Label = "rustmgr - Perf (WS)"; Val = $mPerfCpu.WsMb; Color = $blue },
-        @{ Label = "rustmgr - Minimized (WS)"; Val = $mMinimized.WsMb; Color = $green }
-    )
-    if ($mTaskmgr) {
-        $memRows += @{ Label = "Taskmgr.exe (WS)"; Val = $mTaskmgr.WsMb; Color = $gray }
-        $memRows += @{ Label = "Taskmgr.exe (Priv)"; Val = $mTaskmgr.PrivMb; Color = $gray }
-    }
-    $memMax = [Math]::Max(100.0, (($memRows | ForEach-Object { $_.Val } | Measure-Object -Maximum).Maximum * 1.15))
-    Draw-Bars 570 142 526 $memRows $memMax " MB"
-
-    # Panel 3 (Bottom-Left): sys-core Backend Latency (p50 vs p95)
-    Draw-Panel 24 374 526 282 "3. Backend Telemetry Latency (sys-core)" "Median (p50) over 30-500 iterations on $($coreData.process_count) live processes"
-    $pick = @("live_full_tick", "process_collect_ntapi", "telemetry_cpu", "telemetry_memory", "telemetry_gpu", "telemetry_network")
-    $coreRows = @()
-    foreach ($name in $pick) {
-        $r = $coreData.results | Where-Object { $_.name -eq $name } | Select-Object -First 1
-        if ($r) {
-            $ms = [Math]::Round($r.p50_us / 1000.0, 2)
-            $col = if ($name -eq "live_full_tick") { $purple } else { $blue }
-            $coreRows += @{ Label = $name; Val = $ms; Color = $col }
-        }
-    }
-    $coreMax = [Math]::Max(12.0, (($coreRows | ForEach-Object { $_.Val } | Measure-Object -Maximum).Maximum * 1.15))
-    Draw-Bars 24 440 526 $coreRows $coreMax " ms"
-
-    # Panel 4 (Bottom-Right): Sub-millisecond UI Projections, Startup & Soak
-    Draw-Panel 570 374 526 282 "4. Startup, UI Projections & 20s Soak" "Cold start, warm IPC, view projection speed, leak check"
-    $subRows = @(
-        @{ Label = "Cold start to window (p50)"; Val = "$coldMed ms"; Col = $blue },
-        @{ Label = "Cold start to window (p95)"; Val = "$coldP95 ms"; Col = $blue },
-        @{ Label = "Warm IPC activate (p50)"; Val = $(if ($ipcMed) { "$ipcMed ms" } else { "N/A" }); Col = $green }
-    )
-    $flat = ($coreData.results | Where-Object { $_.name -eq "view_project_flat" } | Select-Object -First 1)
-    $grp = ($coreData.results | Where-Object { $_.name -eq "view_project_grouped" } | Select-Object -First 1)
-    $fuzz = ($coreData.results | Where-Object { $_.name -eq "fuzzy_search_svchost" } | Select-Object -First 1)
-    if ($flat) { $subRows += @{ Label = "Flat view ($($coreData.process_count) procs, p50)"; Val = "$([Math]::Round($flat.p50_us,1)) us"; Col = $purple } }
-    if ($grp)  { $subRows += @{ Label = "Grouped view ($($coreData.process_count) procs, p50)"; Val = "$([Math]::Round($grp.p50_us,1)) us"; Col = $purple } }
-    if ($fuzz) { $subRows += @{ Label = "Fuzzy search (p50)"; Val = "$([Math]::Round($fuzz.p50_us,1)) us"; Col = $purple } }
-    $deltaSign = if ($summary.soak_20s_250ms.priv_delta_mb -ge 0) { "+" } else { "" }
-    $hDeltaSign = if ($summary.soak_20s_250ms.handles_delta -ge 0) { "+" } else { "" }
-    $subRows += @{ Label = "20s soak @250ms (RAM / Handles)"; Val = "${deltaSign}$($summary.soak_20s_250ms.priv_delta_mb) MB / ${hDeltaSign}$($summary.soak_20s_250ms.handles_delta)"; Col = $green }
-
-    $ry = 438
-    foreach ($sr in $subRows) {
-        $g.DrawString($sr.Label, $fItem, $bMuted, 588, $ry)
-        $g.DrawString($sr.Val, $fVal, (New-Object System.Drawing.SolidBrush $sr.Col), 890, $ry)
-        $ry += 30
-    }
-
-    $bmp.Save($outPath, [System.Drawing.Imaging.ImageFormat]::Png)
-    $g.Dispose(); $bmp.Dispose()
-    Write-Host "Saved $outPath"
+    Invoke-BenchChart -InputJson $JsonPath -Root $RepoRoot
 }
+exit 0

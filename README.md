@@ -56,7 +56,7 @@ Process data comes straight from `NtQuerySystemInformation`, is collected on bac
 
 ## Benchmark
 
-Measured on **AMD Ryzen 5 5600 (6C/12T), 32 GB RAM, Windows 10 22H2 (10.0.19045.0)** with **295 live processes** (`rustmgr` optimized release build with ThinLTO, `/DELAYLOAD`, and non-blocking async PDH startup; 1.0 s polling interval, steady-state 5 s average after 6 s warmup).
+Measured on **AMD Ryzen 5 5600 (6C/12T), 32 GB RAM, Windows 10 22H2 (10.0.19045.0)** with **327 live processes** (`v1.3.0` vs `v1.0.0` & `Taskmgr.exe`; `rustmgr` optimized release build with ThinLTO, `/DELAYLOAD`, and non-blocking async PDH startup; 1.0 s polling interval, steady-state 5 s average after 6 s warmup).
 
 ![Benchmark](docs/screenshots/benchmark.png)
 
@@ -91,21 +91,24 @@ Measured via `PrintWindow` pixel-change detection from click / `Ctrl+Tab` to the
 | **Details** | 60.1 ms | **35.1 ms** | **1.7x** |
 | **Average (all 7 tabs)** | **177.5 ms** | **27.0 ms** | **6.57x** |
 
-### Desktop App Overhead (`scripts/bench.ps1`, `v1.3.0`)
+### Desktop App Overhead (`scripts/bench.ps1`, `v1.3.0` vs `v1.0.0` & `Taskmgr.exe`)
 
-Measured on **AMD Ryzen 5 5600 (6C/12T), 32 GB RAM, Windows 10 22H2 (10.0.19045.0)** with **323 live processes** (`v1.3.0` release build):
+Measured on **AMD Ryzen 5 5600 (6C/12T), 32 GB RAM, Windows 10 22H2 (10.0.19045.0)** with **327 live processes** (1.0 s polling, steady-state 5 s average after 6 s warmup):
 
 | Scenario | CPU (%) | Working Set | Private Bytes | Handles |
 | --- | :---: | :---: | :---: | :---: |
-| `rustmgr` — Minimized | **0.03%** | **2.4 MB** | 65.7 MB | 1,314 |
-| `rustmgr` — Performance (**Eco 1 FPS** chart) | 0.31% | **20.9 MB** | 66.6 MB | 1,314 |
-| `rustmgr` — Processes | 0.21% | **23.9 MB** | 60.5 MB | 1,316 |
-| `rustmgr` — Performance (CPU / Per-Core / GPU, 20 FPS charts) | 0.65–0.73% | **21.1–22.0 MB** | 67.0–68.1 MB | 1,318 |
-| `Taskmgr.exe` (Windows baseline, active Processes tab) | **0.13%** | 65.2 MB | **36.7 MB** | **777** |
+| `rustmgr v1.3.0` — Minimized | 0.13% | **3.0 MB** | — | — |
+| `rustmgr v1.0.0` — Minimized | 0.26% | 71.0 MB | — | — |
+| `rustmgr v1.3.0` — Processes | 0.29% | **29.5 MB** | 68.0 MB | 1,302 |
+| `rustmgr v1.0.0` — Processes | 0.39% | 80.9 MB | 90.1 MB | 1,435 |
+| `rustmgr v1.3.0` — Performance (CPU / GPU 0 / 12 Cores, 20 FPS charts; Eco 1 FPS) | 0.60% / 0.81% / 0.62% (`0.21%` Eco) | **19.9 MB** (CPU) | — | — |
+| `rustmgr v1.0.0` — Performance (CPU) | 0.42% | 71.0 MB | — | — |
+| `Taskmgr.exe` (Windows baseline, active Processes tab) | **0.10%** | 65.5 MB | **36.7 MB** | **772** |
 
-- **Working Set reduction (`v1.2.1` -> `v1.3.0`, `footprint_audit`)**: `87.58 MB -> 21.40 MB` on **Processes** (`61.20 -> 59.94 MB` Private, `1,437 -> 1,331` Handles), `69.47 MB -> 17.85 MB` on **Performance** (`66.85 -> 66.52 MB` Private, `37 -> 34` Threads, `1,340 -> 1,331` Handles), and `69.61 MB -> 20.43 MB` at 1.5 s (`2.4 MB` at 5 s steady state in `bench.ps1`) when **Minimized** (`67.51 -> 67.12 MB` Private, `1,341 -> 1,332` Handles). Active Working Set (`2.4–23.9 MB`) is **~2.7–3x lower** than `Taskmgr.exe`'s `65.2 MB` WS; the remaining `60.5–68.1 MB` Private Bytes and `~1.3k` kernel handles reflect the unedited vendored Direct3D 11 / DXGI / DirectWrite runtime floor.
-- **End-to-end startup (`scripts/bench.ps1`, isolated binary, `v1.3.0`)**: `198.6 ms` window visible median, **`209.1 ms` interactive ready** median (`p95`: **`210.6 ms`**).
-- **20 s fast-poll soak test** (250 ms polling): **`1,210 -> 1,211`** handles (**+1** handle).
+- **Working Set reduction (`v1.2.1` -> `v1.3.0`, `footprint_audit`)**: `87.58 MB -> 21.40 MB` on **Processes** (`61.20 -> 59.94 MB` Private, `1,437 -> 1,331` Handles), `69.47 MB -> 17.85 MB` on **Performance** (`66.85 -> 66.52 MB` Private, `37 -> 34` Threads, `1,340 -> 1,331` Handles), and `69.61 MB -> 20.43 MB` at 1.5 s (`3.0 MB` at 5 s steady state in `bench.ps1`) when **Minimized** (`67.51 -> 67.12 MB` Private, `1,341 -> 1,332` Handles).
+- **`v1.0.0` -> `v1.3.0` (`scripts/bench.ps1`, `327` processes, Processes view)**: Working Set `80.9 -> 29.5 MB` (`-63.5%`, **2.22x lower** than `Taskmgr.exe`'s `65.5 MB` WS; Minimized WS `71.0 -> 3.0 MB`, `-95.8%`), Private Bytes `90.1 -> 68.0 MB` (`-24.5%`), Handles `1,435 -> 1,302` (`-9.3%`), and Release EXE `25.61 -> 21.54 MB` (`-15.9%`). Honest tradeoff: steady CPU is sub-1% and noisy run-to-run (Processes `0.39% -> 0.29%`, Performance CPU `0.42% -> 0.60%` with 20 FPS charts / `0.21%` in Eco 1 FPS mode, Minimized `0.26% -> 0.13%`), and Private Bytes (`68.0 MB`) / Handles (`1,302`) remain above `Taskmgr.exe` (`36.7 MB` / `772`) due to the unedited vendored Direct3D 11 / DXGI / DirectWrite runtime floor.
+- **End-to-end startup (`scripts/bench.ps1`, isolated binary, `v1.3.0` vs `v1.0.0`)**: `188.4 ms` vs `195.0 ms` window visible (`-3.4%`), **`209.2 ms` interactive ready** median (`p95`: **`209.8 ms`**) vs `563.9 ms` (`p95`: `569.5 ms`) — **2.70x faster** (`-62.9%`).
+- **20 s fast-poll soak test** (250 ms polling): **`+3.74 MB` RAM / `+1` handle**.
 
 ### Backend Microbenchmarks (`sys-core`)
 
@@ -113,17 +116,17 @@ Reproduce locally with `cargo run --release -p sys-core --example bench` (or `sc
 
 | Benchmark | Iterations | Min | Median (p50) | p95 | Max |
 | --- | :---: | :---: | :---: | :---: | :---: |
-| `process_collect_ntapi` (`NtQuerySystemInformation`, 295 procs) | 100 | 1.63 ms | **2.18 ms** | 2.78 ms | 3.11 ms |
-| `view_project_flat` (sort 295 procs by CPU) | 500 | 10.7 us | **13.4 us** | 16.7 us | 58.7 us |
-| `view_project_tree` (PPID hierarchy, 295 procs) | 500 | 17.6 us | **18.4 us** | 28.0 us | 35.5 us |
-| `view_project_grouped` (group & aggregate, 295 procs) | 500 | 56.5 us | **65.3 us** | 85.6 us | 121.8 us |
-| `fuzzy_search_svchost` (`nucleo-matcher`, 295 procs) | 500 | 59.4 us | **60.9 us** | 67.4 us | 108.4 us |
-| `telemetry_cpu` (system + 12 logical cores) | 500 | 1.59 ms | **2.30 ms** | 2.93 ms | 4.46 ms |
-| `telemetry_memory` (RAM, commit, pools) | 500 | 1.47 ms | **1.90 ms** | 2.53 ms | 3.09 ms |
-| `telemetry_network` (`GetIfTable2`, all adapters) | 100 | 485.4 us | **491.9 us** | 627.6 us | 761.6 us |
-| `telemetry_disk` (PDH + volumes) | 40 | 41.4 us | **49.6 us** | 128.2 us | 130.8 us |
-| `telemetry_gpu` (DXGI + PDH engines) | 40 | 551.2 us | **555.7 us** | 646.4 us | 889.0 us |
-| `live_full_tick` (all collectors + history update) | 30 | 6.85 ms | **8.19 ms** | 9.81 ms | 10.29 ms |
+| `process_collect_ntapi` (`NtQuerySystemInformation`, 327 procs) | 100 | 1.89 ms | **2.43 ms** | 3.40 ms | 3.87 ms |
+| `view_project_flat` (sort 327 procs by CPU) | 500 | 12.2 us | **12.3 us** | 17.4 us | 29.2 us |
+| `view_project_tree` (PPID hierarchy, 327 procs) | 500 | 17.8 us | **18.4 us** | 19.2 us | 36.6 us |
+| `view_project_grouped` (group & aggregate, 327 procs) | 500 | 63.5 us | **66.4 us** | 77.4 us | 125.8 us |
+| `fuzzy_search_svchost` (`nucleo-matcher`, 327 procs) | 500 | 60.7 us | **104.7 us** | 141.2 us | 2.82 ms |
+| `telemetry_cpu` (system + 12 logical cores) | 500 | 2.02 ms | **2.61 ms** | 3.25 ms | 5.41 ms |
+| `telemetry_memory` (RAM, commit, pools) | 500 | 1.97 ms | **2.74 ms** | 6.29 ms | 14.67 ms |
+| `telemetry_network` (`GetIfTable2`, all adapters) | 100 | 486.0 us | **493.8 us** | 609.5 us | 659.8 us |
+| `telemetry_disk` (PDH + volumes) | 40 | 37.9 us | **40.1 us** | 101.8 us | 120.6 us |
+| `telemetry_gpu` (DXGI + PDH engines) | 40 | 716.8 us | **729.4 us** | 916.9 us | 941.6 us |
+| `live_full_tick` (all collectors + history update) | 30 | 8.89 ms | **10.92 ms** | 12.57 ms | 13.17 ms |
 
 ## Installation
 
@@ -229,10 +232,10 @@ MIT, see [LICENSE-MIT](LICENSE-MIT).
 
 ### Краткие итоги бенчмарков (подробнее в [таблицах выше](#benchmark))
 
-- **Холодный старт (`v1.3.0`):** `198.6 мс` до показа окна, **`209.1 мс`** медиана до интерактивной готовности (`210.6 мс` p95), что примерно в **2.86× быстрее** предыдущего `v1.0.0 @ 77ed482` (`597.7 мс`; `20.94 MiB` EXE вместо `25.60 MiB`, `-18.2%`).
+- **Холодный старт (`v1.3.0` vs `v1.0.0`):** `188.4 мс` до показа окна (против `195.0 мс`, `-3.4%`), **`209.2 мс`** медиана до интерактивной готовности (`209.8 мс` p95) против `563.9 мс` (`569.5 мс` p95) — в **2.70× быстрее** (`-62.9%`); релизный EXE `21.54 MB` вместо `25.61 MB` (`-15.9%`).
 - **Переключение вкладок в среднем в 6.57× быстрее**, чем в стандартном Диспетчере задач Windows (`27.0 мс` против `177.5 мс`; на `Пользователях` и `Службах` — в `24–38×` быстрее).
-- **CPU и память (`v1.3.0`, `323` процесса):** `0.03%` CPU и **`2.4 MB` Working Set** в свёрнутом состоянии, `0.21%` CPU и **`23.9 MB` WS** в `Процессах`, `0.31%` CPU и **`20.9 MB` WS** в **Eco-режиме 1 FPS**, `0.65–0.73%` CPU и **`21.1–22.0 MB` WS** на живых 20 FPS графиках (`Performance`); 20-секундный soak @ 250 мс дал `1,210 -> 1,211` хэндлов (`+1`).
-- **Баланс и компромиссы:** рабочий набор (`2.4–23.9 MB` WS) в **~2.7–3× ниже**, чем у `Taskmgr.exe` (`65.2 MB` WS), тогда как Private Bytes (`60.5–68.1 MB` против `36.7 MB` у `Taskmgr.exe`) и `~1,314–1,318` хэндлов (против `777` у `Taskmgr.exe`) отражают базовый слой неизменённого вендорного Direct3D 11 / DXGI / DirectWrite рантайма; изолированный холодный запуск до показа окна — `198.6 мс` против `163.2 мс` у `Taskmgr.exe`.
+- **CPU и память (`v1.3.0` vs `v1.0.0`, `327` процессов):** в `Процессах` — Working Set `29.5 MB` (против `80.9 MB`, `-63.5%`), Private Bytes `68.0 MB` (против `90.1 MB`, `-24.5%`), хэндлы `1,302` (против `1,435`, `-9.3%`), CPU `0.29%` (против `0.39%`); в свёрнутом состоянии — `0.13%` CPU (против `0.26%`) и **`3.0 MB` WS** (против `71.0 MB`, `-95.8%`); на живых 20 FPS графиках `Performance` — `0.60%` / `0.81%` / `0.62%` CPU (CPU / GPU 0 / 12 Cores; `0.21%` в режиме `Eco 1 FPS`) и **`19.9 MB` WS** (против `0.42%` CPU и `71.0 MB` WS у `v1.0.0`); 20-секундный soak @ 250 мс дал **`+3.74 MB` RAM / `+1` хэндл**.
+- **Баланс и компромиссы:** рабочий набор (`3.0–29.5 MB` WS) в **~2.22–22× ниже**, чем у `Taskmgr.exe` (`65.5 MB` WS в `Процессах`), CPU остаётся ниже 1% и шумит от запуска к запуску (`0.39% -> 0.29%` в `Процессах`, `0.42% -> 0.60%` в `Performance` при 20 FPS графиках), тогда как Private Bytes (`68.0 MB` против `36.7 MB` у `Taskmgr.exe`) и `1,302` хэндлов (против `772` у `Taskmgr.exe`) отражают базовый слой неизменённого вендорного Direct3D 11 / DXGI / DirectWrite рантайма.
 
 ### Сборка и запуск
 
