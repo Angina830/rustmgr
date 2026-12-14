@@ -6,14 +6,16 @@ use std::time::{Instant, SystemTime};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 
+use crossbeam_channel::{Receiver, TryRecvError, bounded};
+
 use crate::error::Result;
 use crate::poller::{PollerConfig, SnapshotProducer, TelemetryPoller};
 use crate::process::collector::reconcile_process_cpu_with_system;
 use crate::process::{ProcessCollector, ProcessInfo, ProcessKey};
 use crate::snapshot::SystemSnapshot;
-use crate::telemetry::cpu::CpuCollector;
-use crate::telemetry::disk::DiskCollector;
-use crate::telemetry::gpu::GpuCollector;
+use crate::telemetry::cpu::{CpuCollector, CpuPdhQuery, init_cpu_pdh};
+use crate::telemetry::disk::{DiskCollector, DiskDeferredData, init_disk_deferred};
+use crate::telemetry::gpu::{GpuCollector, GpuPdhQuery, init_gpu_pdh};
 use crate::telemetry::memory::collect_memory_telemetry;
 use crate::telemetry::network::NetworkCollector;
 use crate::telemetry::ring_buffer::{DEFAULT_HISTORY_CAPACITY, RingBuffer};
@@ -262,6 +264,29 @@ impl AppHistoryTracker {
     }
 }
 
+#[derive(Default)]
+struct PendingPdhChannels {
+    cpu: Option<Receiver<Option<CpuPdhQuery>>>,
+    disk: Option<Receiver<DiskDeferredData>>,
+    gpu: Option<Receiver<Option<GpuPdhQuery>>>,
+}
+
+fn poll_pending_slot<T>(slot: &mut Option<Receiver<T>>, attach: impl FnOnce(T)) {
+    let Some(rx) = slot.as_ref() else {
+        return;
+    };
+    match rx.try_recv() {
+        Ok(val) => {
+            *slot = None;
+            attach(val);
+        }
+        Err(TryRecvError::Empty) => {}
+        Err(TryRecvError::Disconnected) => {
+            *slot = None;
+        }
+    }
+}
+
 /// Complete live Windows telemetry collector implementing [`SnapshotProducer`].
 pub struct LiveSystemCollector {
     processes: ProcessCollector,
@@ -269,19 +294,29 @@ pub struct LiveSystemCollector {
     disk: DiskCollector,
     network: NetworkCollector,
     gpu: GpuCollector,
+    pending_pdh: PendingPdhChannels,
     history: PerformanceHistory,
     app_history: AppHistoryTracker,
 }
 
 impl LiveSystemCollector {
-    /// Initializes all live Windows collectors with the default 60-interval (+2 off-edge
-    /// anchor samples for C1-continuous Bézier conveyor scrolling) capacity.
+    /// Initializes all live Windows collectors synchronously (including PDH setup).
+    ///
+    /// For zero-stall cold startup, prefer [`Self::new_fast`] or [`TelemetryPoller::start_live`].
     #[must_use]
     pub fn new() -> Self {
         Self::with_history_capacity(DEFAULT_HISTORY_CAPACITY + 2)
     }
 
-    /// Initializes all live Windows collectors with a custom history ring-buffer capacity.
+    /// Initializes all live Windows collectors with non-blocking background PDH setup so
+    /// the first snapshot completes in ~10–15 ms (processes, RAM, network, volumes, GPU VRAM,
+    /// and NTAPI CPU) while heavy PDH counters attach seamlessly once ready.
+    #[must_use]
+    pub fn new_fast() -> Self {
+        Self::with_history_capacity_fast(DEFAULT_HISTORY_CAPACITY + 2)
+    }
+
+    /// Initializes all live Windows collectors synchronously with a custom history capacity.
     #[must_use]
     pub fn with_history_capacity(history_capacity: usize) -> Self {
         let cpu = CpuCollector::new();
@@ -292,9 +327,73 @@ impl LiveSystemCollector {
             disk: DiskCollector::new(),
             network: NetworkCollector::new(),
             gpu: GpuCollector::new(),
+            pending_pdh: PendingPdhChannels::default(),
             history: PerformanceHistory::with_capacity(history_capacity, cores),
             app_history: AppHistoryTracker::default(),
         }
+    }
+
+    /// Initializes live collectors with custom history capacity and background PDH initialization.
+    #[must_use]
+    pub fn with_history_capacity_fast(history_capacity: usize) -> Self {
+        let cpu = CpuCollector::new_deferred();
+        let cores = cpu.static_info().logical_processors as usize;
+
+        let (cpu_tx, cpu_rx) = bounded(1);
+        let (disk_tx, disk_rx) = bounded(1);
+        let (gpu_tx, gpu_rx) = bounded(1);
+
+        // Initialize all PDH queries sequentially on one dedicated background thread to avoid
+        // contention on `pdh.dll`'s internal global registry/provider initialization lock.
+        let spawned = std::thread::Builder::new()
+            .name("rustmgr-pdh-init".to_string())
+            .spawn(move || {
+                let _ = cpu_tx.send(init_cpu_pdh());
+                let _ = disk_tx.send(init_disk_deferred());
+                let _ = gpu_tx.send(init_gpu_pdh());
+            });
+
+        let pending_pdh = if spawned.is_ok() {
+            PendingPdhChannels {
+                cpu: Some(cpu_rx),
+                disk: Some(disk_rx),
+                gpu: Some(gpu_rx),
+            }
+        } else {
+            PendingPdhChannels::default()
+        };
+
+        Self {
+            processes: ProcessCollector::new(),
+            cpu,
+            disk: DiskCollector::new_deferred(),
+            network: NetworkCollector::new(),
+            gpu: GpuCollector::new_deferred(),
+            pending_pdh,
+            history: PerformanceHistory::with_capacity(history_capacity, cores),
+            app_history: AppHistoryTracker::default(),
+        }
+    }
+
+    fn attach_ready_pdh(&mut self) {
+        let cpu = &mut self.cpu;
+        poll_pending_slot(&mut self.pending_pdh.cpu, |pdh_opt| {
+            if let Some(pdh) = pdh_opt {
+                cpu.attach_pdh(pdh);
+            }
+        });
+
+        let disk = &mut self.disk;
+        poll_pending_slot(&mut self.pending_pdh.disk, |data| {
+            disk.attach_deferred(data);
+        });
+
+        let gpu = &mut self.gpu;
+        poll_pending_slot(&mut self.pending_pdh.gpu, |pdh_opt| {
+            if let Some(pdh) = pdh_opt {
+                gpu.attach_pdh(pdh);
+            }
+        });
     }
 }
 
@@ -312,6 +411,7 @@ impl SnapshotProducer for LiveSystemCollector {
 
     fn collect_next(&mut self, next_sequence: u64) -> Result<SystemSnapshot> {
         let start = Instant::now();
+        self.attach_ready_pdh();
         let mut processes = self.processes.collect()?;
         let cpu = self.cpu.collect()?;
         reconcile_process_cpu_with_system(&mut processes, cpu.total_percent);
@@ -414,9 +514,10 @@ impl SnapshotProducer for LiveSystemCollector {
 }
 
 impl TelemetryPoller {
-    /// Convenience constructor starting a background poller backed by [`LiveSystemCollector`].
+    /// Convenience constructor starting a background poller backed by a non-blocking
+    /// [`LiveSystemCollector::new_fast`] built entirely on the background thread.
     pub fn start_live(config: PollerConfig) -> Result<Self> {
-        Self::start(LiveSystemCollector::new(), config)
+        Self::start_with_factory(LiveSystemCollector::new_fast, config)
     }
 }
 
@@ -430,6 +531,7 @@ mod tests {
     fn live_poller_collects_full_system_snapshot_and_updates_history() {
         let poller = TelemetryPoller::start_live(PollerConfig {
             interval: Duration::from_millis(120),
+            warmup_interval: None,
             start_paused: false,
             on_snapshot: None,
         })
@@ -509,5 +611,24 @@ mod tests {
         assert_eq!(tick2[0].total_cpu_ms, 4_200_500);
         assert_eq!(tick2[0].total_read_bytes, 1_250_000);
         assert_eq!(tick2[0].display_name, "Windows Explorer");
+    }
+
+    #[test]
+    fn fast_collector_initializes_without_blocking_and_collects_immediately() {
+        let t0 = Instant::now();
+        let mut collector = LiveSystemCollector::new_fast();
+        let ctor_elapsed = t0.elapsed();
+        let snap1 = collector.collect_next(1).expect("first fast tick");
+        assert!(snap1.processes.len() > 10);
+        assert!(snap1.memory.total_physical_bytes > 0);
+        assert!(!snap1.cpu.per_core_percent.is_empty());
+        assert!(
+            ctor_elapsed < Duration::from_millis(200),
+            "deferred constructor should not block on PDH: {ctor_elapsed:?}"
+        );
+
+        // Second tick should also succeed cleanly (and attach PDH once background init completes).
+        let snap2 = collector.collect_next(2).expect("second fast tick");
+        assert!(snap2.processes.len() > 10);
     }
 }

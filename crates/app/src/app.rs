@@ -1029,17 +1029,77 @@ pub struct RustMgrApp {
     pub(crate) _subscriptions: Vec<Subscription>,
 }
 
+/// Background telemetry poller and system-integration probe started before `Application::new()`
+/// so process/CPU/memory collection runs concurrently with DirectX/DirectWrite initialization.
+pub(crate) struct EarlyStartupHandles {
+    pub(crate) poller: TelemetryPoller,
+    pub(crate) wake_rx: flume::Receiver<()>,
+    pub(crate) integration_rx: Option<flume::Receiver<SystemIntegrationSnapshot>>,
+}
+
+impl EarlyStartupHandles {
+    /// Launches background telemetry collection and IFEO/service status probing in `< 1 ms`.
+    pub(crate) fn spawn(poll_interval_ms: u64) -> Self {
+        let poll_ms = poll_interval_ms.clamp(250, 5000);
+        let (wake_tx, wake_rx) = flume::bounded::<()>(1);
+        let poller = TelemetryPoller::start_live(PollerConfig {
+            interval: Duration::from_millis(poll_ms),
+            warmup_interval: Some(Duration::from_millis(65)),
+            start_paused: false,
+            on_snapshot: Some(Arc::new(move || {
+                let _ = wake_tx.try_send(());
+            })),
+        })
+        .expect("failed to start live TelemetryPoller");
+
+        let (int_tx, int_rx) = flume::bounded::<SystemIntegrationSnapshot>(1);
+        let integration_rx = if std::thread::Builder::new()
+            .name("rustmgr-sys-probe".to_string())
+            .spawn(move || {
+                let _ = int_tx.send(query_system_integration_snapshot());
+                prewarm_ui_subsystems();
+            })
+            .is_ok()
+        {
+            Some(int_rx)
+        } else {
+            None
+        };
+
+        Self {
+            poller,
+            wake_rx,
+            integration_rx,
+        }
+    }
+}
+
+/// Complete launch configuration and pre-spawned background handles passed into [`RustMgrApp::new`].
+pub(crate) struct AppLaunchContext {
+    pub(crate) prefs: AppPreferences,
+    pub(crate) initial_tab: ActiveTab,
+    pub(crate) single_instance: Option<SingleInstanceGuard>,
+    pub(crate) is_elevated: bool,
+    pub(crate) allow_multiple: bool,
+    pub(crate) early: EarlyStartupHandles,
+}
+
 impl RustMgrApp {
-    /// Initializes the live `TelemetryPoller`, theme, inputs, motion animators, and IPC hook.
-    pub fn new(
-        prefs: AppPreferences,
-        initial_tab: ActiveTab,
-        single_instance: Option<SingleInstanceGuard>,
-        is_elevated: bool,
-        allow_multiple: bool,
+    /// Initializes the live UI state over a pre-warmed [`AppLaunchContext`], theme, inputs,
+    /// motion animators, and IPC hook.
+    pub(crate) fn new(
+        launch: AppLaunchContext,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let AppLaunchContext {
+            prefs,
+            initial_tab,
+            single_instance,
+            is_elevated,
+            allow_multiple,
+            early,
+        } = launch;
         let palette = ThemePalette::for_theme(prefs.theme);
         palette.apply_to_gpui_theme(cx);
         window.set_background_appearance(palette.window_background);
@@ -1049,16 +1109,15 @@ impl RustMgrApp {
         }
 
         let poll_ms = prefs.poll_interval_ms.clamp(250, 5000);
-        let (wake_tx, wake_rx) = flume::bounded::<()>(1);
-        let poller = TelemetryPoller::start_live(PollerConfig {
-            interval: Duration::from_millis(poll_ms),
-            start_paused: false,
-            on_snapshot: Some(Arc::new(move || {
-                let _ = wake_tx.try_send(());
-            })),
-        })
-        .expect("failed to start live TelemetryPoller");
+        let EarlyStartupHandles {
+            poller,
+            wake_rx,
+            mut integration_rx,
+        } = early;
 
+        // Drain any wake signal emitted before reading the initial snapshot; any newer
+        // snapshot published afterward re-signals `wake_rx` cleanly.
+        while wake_rx.try_recv().is_ok() {}
         let initial_snapshot = poller.snapshot();
 
         cx.spawn(async move |this, cx| {
@@ -1267,9 +1326,32 @@ impl RustMgrApp {
         } else if initial_tab == ActiveTab::Services {
             app.refresh_services_list(cx);
         }
-        // Always probe IFEO & helper-service availability off-UI at startup so TitleBar
-        // status, transparent process/inspector fallbacks, and Settings are ready immediately.
-        app.refresh_system_integration_status(cx);
+        // Consume pre-spawned IFEO & helper-service probe if already finished during GPU init,
+        // or await completion off the UI thread.
+        match integration_rx.take() {
+            Some(rx) => match rx.try_recv() {
+                Ok(snap) => {
+                    app.apply_system_integration_snapshot(snap, cx);
+                }
+                Err(_) => {
+                    let req_gen = app.system_integration_gen;
+                    cx.spawn(async move |this, cx| {
+                        let Ok(snap) = rx.recv_async().await else {
+                            return;
+                        };
+                        let _ = this.update(cx, |app, cx| {
+                            if app.system_integration_gen != req_gen {
+                                return;
+                            }
+                            app.apply_system_integration_snapshot(snap, cx);
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                }
+            },
+            None => app.refresh_system_integration_status(cx),
+        }
 
         app
     }
@@ -5029,7 +5111,7 @@ impl Render for RustMgrApp {
 }
 
 /// Snapshot of IFEO replacement and optional `rustmgr-svc` helper service status gathered off-UI.
-struct SystemIntegrationSnapshot {
+pub(crate) struct SystemIntegrationSnapshot {
     ifeo: IfeoStatus,
     service_info: HelperServiceInfo,
     service_connected: bool,
@@ -5047,9 +5129,52 @@ enum IntegrationActionOutcome {
     },
 }
 
+/// Pre-warms Windows COM drag-drop registration (`CLSID_DragDropHelper`) and the shared
+/// DirectWrite system font collection in parallel while the main thread initializes D3D11/DXGI.
+fn prewarm_ui_subsystems() {
+    use windows::Win32::Graphics::DirectWrite::{
+        DWRITE_FACTORY_TYPE_SHARED, DWriteCreateFactory, IDWriteFactory,
+    };
+    use windows::Win32::System::Com::{
+        CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+        CoUninitialize,
+    };
+    use windows::core::{GUID, IUnknown};
+
+    const CLSID_DRAG_DROP_HELPER: GUID = GUID::from_u128(0x4657_278a_411b_11d2_839a_00c0_4fd9_18d0);
+
+    // SAFETY: Balanced COM initialization/cleanup on this dedicated background thread.
+    let com_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
+    if com_ok {
+        // SAFETY: Instantiates and immediately drops `CLSID_DragDropHelper` to load its
+        // in-proc server (`shell32.dll`) concurrently with D3D11 device setup.
+        if let Ok(helper) = unsafe {
+            CoCreateInstance::<_, IUnknown>(&CLSID_DRAG_DROP_HELPER, None, CLSCTX_INPROC_SERVER)
+        } {
+            drop(helper);
+        }
+        // SAFETY: Paired with successful `CoInitializeEx` on this thread.
+        unsafe {
+            CoUninitialize();
+        }
+    }
+
+    // SAFETY: Creates the process-shared DirectWrite factory and touches the system font
+    // collection ALPC cache without retaining COM ownership.
+    if let Ok(factory) =
+        unsafe { DWriteCreateFactory::<IDWriteFactory>(DWRITE_FACTORY_TYPE_SHARED) }
+    {
+        let mut collection = None;
+        // SAFETY: Reads the cached system font collection pointer.
+        let _ = unsafe { factory.GetSystemFontCollection(&mut collection, false) };
+        drop(collection);
+        drop(factory);
+    }
+}
+
 /// Queries IFEO status, SCM service installation state, sibling binary presence, and Named Pipe
 /// reachability. Blocking Win32 helper — MUST only be invoked on `cx.background_executor()`.
-fn query_system_integration_snapshot() -> SystemIntegrationSnapshot {
+pub(crate) fn query_system_integration_snapshot() -> SystemIntegrationSnapshot {
     let current_exe = std::env::current_exe().ok();
     let ifeo = current_exe
         .as_deref()

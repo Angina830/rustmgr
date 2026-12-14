@@ -23,6 +23,7 @@ serde_json.workspace = true
 smallvec.workspace = true
 sys-core = { path = "../sys-core" }
 tracing.workspace = true
+windows.workspace = true
 
 [lints]
 workspace = true

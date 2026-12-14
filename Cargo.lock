@@ -5012,6 +5012,7 @@ dependencies = [
  "smallvec",
  "sys-core",
  "tracing",
+ "windows 0.101.0",
 ]
 
 [[package]]

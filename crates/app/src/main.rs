@@ -35,7 +35,8 @@ use sys_core::single_instance::{IpcCommand, SingleInstanceGuard, SingleInstanceO
 use sys_core::win32::privilege::{enable_debug_privilege, is_elevated};
 
 use crate::app::{
-    HeadlessCommand, LaunchOptions, RustMgrApp, bind_app_keys, window_title_for_elevation,
+    AppLaunchContext, EarlyStartupHandles, HeadlessCommand, LaunchOptions, RustMgrApp,
+    bind_app_keys, window_title_for_elevation,
 };
 use crate::assets::{AppAssets, register_embedded_fonts};
 use crate::i18n::{Language, tr};
@@ -227,6 +228,11 @@ fn main() {
     let initial_tab = launch.initial_tab;
     let allow_multiple = launch.allow_multiple;
 
+    // Kick off non-blocking background telemetry collection + metadata resolution + IFEO/service
+    // probe + COM/DirectWrite warmup BEFORE `Application::new()` so they run concurrently
+    // with DirectX/DirectWrite initialization.
+    let early = EarlyStartupHandles::spawn(prefs.poll_interval_ms);
+
     Application::new()
         .with_assets(AppAssets)
         .run(move |cx: &mut App| {
@@ -260,11 +266,14 @@ fn main() {
             let open_result = cx.open_window(options, move |window, cx| {
                 let app_view = cx.new(|cx| {
                     RustMgrApp::new(
-                        prefs,
-                        initial_tab,
-                        single_instance,
-                        elevated,
-                        allow_multiple,
+                        AppLaunchContext {
+                            prefs,
+                            initial_tab,
+                            single_instance,
+                            is_elevated: elevated,
+                            allow_multiple,
+                            early,
+                        },
                         window,
                         cx,
                     )

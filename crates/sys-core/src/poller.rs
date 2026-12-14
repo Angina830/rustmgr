@@ -36,6 +36,9 @@ pub type RepaintCallback = Arc<dyn Fn() + Send + Sync>;
 pub struct PollerConfig {
     /// Interval between consecutive automatic polls.
     pub interval: Duration,
+    /// Optional shorter wait after the very first snapshot so rate/CPU% counters
+    /// populate quickly without waiting a full `interval`.
+    pub warmup_interval: Option<Duration>,
     /// Whether polling starts in the paused state.
     pub start_paused: bool,
     /// Optional callback invoked on the background thread right after publishing a new snapshot.
@@ -46,6 +49,7 @@ impl std::fmt::Debug for PollerConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PollerConfig")
             .field("interval", &self.interval)
+            .field("warmup_interval", &self.warmup_interval)
             .field("start_paused", &self.start_paused)
             .field("has_on_snapshot", &self.on_snapshot.is_some())
             .finish()
@@ -56,6 +60,7 @@ impl Default for PollerConfig {
     fn default() -> Self {
         Self {
             interval: DEFAULT_POLL_INTERVAL,
+            warmup_interval: None,
             start_paused: false,
             on_snapshot: None,
         }
@@ -80,6 +85,16 @@ pub struct TelemetryPoller {
 impl TelemetryPoller {
     /// Starts a new background polling thread driving `producer`.
     pub fn start<P: SnapshotProducer>(producer: P, config: PollerConfig) -> Result<Self> {
+        Self::start_with_factory(move || producer, config)
+    }
+
+    /// Starts a new background polling thread constructing the [`SnapshotProducer`]
+    /// inside the worker thread so heavy initialization never blocks the UI thread.
+    pub fn start_with_factory<F, P>(factory: F, config: PollerConfig) -> Result<Self>
+    where
+        F: FnOnce() -> P + Send + 'static,
+        P: SnapshotProducer,
+    {
         let initial_interval = config.interval.max(Duration::from_millis(50));
         let latest = Arc::new(ArcSwap::from(SystemSnapshot::empty_arc()));
         let paused = Arc::new(AtomicBool::new(config.start_paused));
@@ -89,16 +104,19 @@ impl TelemetryPoller {
         let latest_worker = Arc::clone(&latest);
         let paused_worker = Arc::clone(&paused);
         let interval_worker = Arc::clone(&interval_ms);
+        let warmup_interval = config.warmup_interval;
         let on_snapshot = config.on_snapshot;
 
         let worker = thread::Builder::new()
             .name("rustmgr-poller".to_string())
             .spawn(move || {
+                let producer = factory();
                 run_poller_loop(
                     producer,
                     latest_worker,
                     paused_worker,
                     interval_worker,
+                    warmup_interval,
                     ctrl_rx,
                     on_snapshot,
                 );
@@ -170,6 +188,7 @@ fn run_poller_loop<P: SnapshotProducer>(
     latest: Arc<ArcSwap<SystemSnapshot>>,
     paused: Arc<AtomicBool>,
     interval_ms: Arc<AtomicU64>,
+    warmup_interval: Option<Duration>,
     ctrl_rx: Receiver<ControlMsg>,
     on_snapshot: Option<RepaintCallback>,
 ) {
@@ -180,8 +199,17 @@ fn run_poller_loop<P: SnapshotProducer>(
         collect_and_publish(&mut producer, &mut sequence, &latest, &on_snapshot);
     }
 
+    let mut pending_warmup = if paused.load(Ordering::SeqCst) {
+        None
+    } else {
+        warmup_interval
+    };
+
     loop {
-        let wait_duration = Duration::from_millis(interval_ms.load(Ordering::SeqCst).max(50));
+        let wait_duration = pending_warmup
+            .take()
+            .map(|w| w.max(Duration::from_millis(20)))
+            .unwrap_or_else(|| Duration::from_millis(interval_ms.load(Ordering::SeqCst).max(50)));
         match ctrl_rx.recv_timeout(wait_duration) {
             Ok(ControlMsg::Shutdown) => {
                 debug!("telemetry poller shutting down cleanly");
@@ -254,6 +282,7 @@ mod tests {
             CountingProducer,
             PollerConfig {
                 interval: Duration::from_millis(60),
+                warmup_interval: None,
                 start_paused: false,
                 on_snapshot: Some(Arc::new(move || {
                     notify_clone.fetch_add(1, Ordering::SeqCst);

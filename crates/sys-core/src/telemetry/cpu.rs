@@ -6,9 +6,7 @@ use std::ptr::{null, null_mut};
 
 use serde::{Deserialize, Serialize};
 use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS};
-use windows_sys::Win32::System::Performance::{
-    PDH_HCOUNTER, PDH_HQUERY, PdhCloseQuery, PdhCollectQueryData, PdhOpenQueryW,
-};
+use windows_sys::Win32::System::Performance::{PDH_HCOUNTER, PdhCollectQueryData};
 use windows_sys::Win32::System::ProcessStatus::{GetPerformanceInfo, PERFORMANCE_INFORMATION};
 use windows_sys::Win32::System::Registry::{
     HKEY_LOCAL_MACHINE, KEY_READ, REG_DWORD, REG_SZ, RegOpenKeyExW, RegQueryValueExW,
@@ -19,7 +17,7 @@ use windows_sys::Win32::System::SystemInformation::{
 };
 
 use crate::error::{Result, SysError};
-use crate::telemetry::disk::{add_english_counter, read_pdh_array_with_buf};
+use crate::telemetry::disk::{OwnedPdhQuery, add_english_counter, read_pdh_array_with_buf};
 use crate::win32::handle::OwnedRegKey;
 use crate::win32::ntapi::{
     SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION_CLASS, SystemProcessorPerformanceInformation,
@@ -63,52 +61,72 @@ pub struct CpuTelemetry {
     pub handle_count: u32,
 }
 
+/// Primed PDH query for Windows Task Manager `% Processor Utility` & `% Processor Performance`.
+pub(crate) struct CpuPdhQuery {
+    query: OwnedPdhQuery,
+    utility_counter: PDH_HCOUNTER,
+    perf_counter: PDH_HCOUNTER,
+    primed: bool,
+}
+
+// SAFETY: `PDH_HCOUNTER` handles belong exclusively to `query` (`OwnedPdhQuery: Send`).
+unsafe impl Send for CpuPdhQuery {}
+
+/// Opens and primes `% Processor Utility` and `% Processor Performance` PDH counters.
+pub(crate) fn init_cpu_pdh() -> Option<CpuPdhQuery> {
+    let query = OwnedPdhQuery::open()?;
+    let raw = query.raw();
+    let utility_counter =
+        add_english_counter(raw, r"\Processor Information(*)\% Processor Utility");
+    let perf_counter = add_english_counter(
+        raw,
+        r"\Processor Information(_Total)\% Processor Performance",
+    );
+    // SAFETY: `raw` is an open PDH query handle.
+    let primed = unsafe { PdhCollectQueryData(raw) } == ERROR_SUCCESS;
+    Some(CpuPdhQuery {
+        query,
+        utility_counter,
+        perf_counter,
+        primed,
+    })
+}
+
 /// Stateful CPU collector tracking previous kernel/user/idle ticks per logical core,
 /// augmented with Windows Task Manager's `% Processor Utility` PDH counters.
 pub struct CpuCollector {
     static_info: CpuStaticInfo,
     prev_cores: Vec<SystemProcessorPerformanceInformation>,
-    pdh_query: PDH_HQUERY,
-    utility_counter: PDH_HCOUNTER,
-    perf_counter: PDH_HCOUNTER,
-    pdh_primed: bool,
+    pdh: Option<CpuPdhQuery>,
     pdh_scratch: Vec<u8>,
 }
 
-// SAFETY: Opaque PDH handles are exclusively owned and accessed via `&mut self`.
-unsafe impl Send for CpuCollector {}
-
 impl CpuCollector {
-    /// Creates a new CPU collector and queries static processor topology & model metadata.
+    /// Creates a new CPU collector and queries static processor topology, model metadata,
+    /// and PDH `% Processor Utility` counters synchronously.
     #[must_use]
     pub fn new() -> Self {
-        let static_info = query_cpu_static_info();
-        let mut pdh_query: PDH_HQUERY = null_mut();
-        let mut utility_counter: PDH_HCOUNTER = null_mut();
-        let mut perf_counter: PDH_HCOUNTER = null_mut();
-        let mut pdh_primed = false;
+        let mut collector = Self::new_deferred();
+        collector.pdh = init_cpu_pdh();
+        collector
+    }
 
-        // SAFETY: Standard PDH query open for Windows 10/11 `% Processor Utility`.
-        if unsafe { PdhOpenQueryW(null(), 0, &mut pdh_query) } == ERROR_SUCCESS {
-            utility_counter =
-                add_english_counter(pdh_query, r"\Processor Information(*)\% Processor Utility");
-            perf_counter = add_english_counter(
-                pdh_query,
-                r"\Processor Information(_Total)\% Processor Performance",
-            );
-            // SAFETY: `pdh_query` is open.
-            pdh_primed = unsafe { PdhCollectQueryData(pdh_query) } == ERROR_SUCCESS;
-        }
-
+    /// Creates a non-blocking CPU collector skipping synchronous PDH initialization
+    /// (`< 1 ms`), using NTAPI `SystemProcessorPerformanceInformation` until [`Self::attach_pdh`]
+    /// attaches background-primed PDH counters.
+    #[must_use]
+    pub fn new_deferred() -> Self {
         Self {
-            static_info,
+            static_info: query_cpu_static_info(),
             prev_cores: Vec::new(),
-            pdh_query,
-            utility_counter,
-            perf_counter,
-            pdh_primed,
+            pdh: None,
             pdh_scratch: Vec::with_capacity(8 * 1024),
         }
+    }
+
+    /// Attaches background-primed PDH `% Processor Utility` counters.
+    pub(crate) fn attach_pdh(&mut self, pdh: CpuPdhQuery) {
+        self.pdh = Some(pdh);
     }
 
     /// Returns static processor hardware metadata.
@@ -179,11 +197,11 @@ impl CpuCollector {
 
         // Refine with Windows 10/11 Task Manager's `% Processor Utility` & `% Processor Performance`
         // so Turbo Boost / P-state frequency scaling matches native Task Manager accurately.
-        if !self.pdh_query.is_null() {
+        if let Some(pdh) = self.pdh.as_mut() {
             // SAFETY: Valid open PDH query handle.
-            let ok = unsafe { PdhCollectQueryData(self.pdh_query) } == ERROR_SUCCESS;
-            if ok && self.pdh_primed {
-                let util_map = read_pdh_array_with_buf(self.utility_counter, &mut self.pdh_scratch);
+            let ok = unsafe { PdhCollectQueryData(pdh.query.raw()) } == ERROR_SUCCESS;
+            if ok && pdh.primed {
+                let util_map = read_pdh_array_with_buf(pdh.utility_counter, &mut self.pdh_scratch);
                 if let Some(&total_util) = util_map.get("_Total") {
                     let util_clamped = total_util.clamp(0.0, 100.0) as f32;
                     let nt_active = kernel_percent + user_percent;
@@ -211,7 +229,7 @@ impl CpuCollector {
                     }
                 }
 
-                let perf_map = read_pdh_array_with_buf(self.perf_counter, &mut self.pdh_scratch);
+                let perf_map = read_pdh_array_with_buf(pdh.perf_counter, &mut self.pdh_scratch);
                 if let Some(&perf_pct) = perf_map.get("_Total")
                     && perf_pct > 5.0
                     && self.static_info.base_speed_mhz > 0
@@ -222,7 +240,7 @@ impl CpuCollector {
                     current_speed_mhz = scaled;
                 }
             } else if ok {
-                self.pdh_primed = true;
+                pdh.primed = true;
             }
         }
 
@@ -244,18 +262,6 @@ impl CpuCollector {
             thread_count,
             handle_count,
         })
-    }
-}
-
-impl Drop for CpuCollector {
-    fn drop(&mut self) {
-        if !self.pdh_query.is_null() {
-            // SAFETY: Closes owned PDH query handle once.
-            unsafe {
-                PdhCloseQuery(self.pdh_query);
-            }
-            self.pdh_query = null_mut();
-        }
     }
 }
 

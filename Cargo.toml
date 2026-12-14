@@ -66,8 +66,10 @@ windows-sys = { version = "0.101", features = [
 ] }
 windows = { version = "0.101", features = [
     "Win32_Foundation",
+    "Win32_Graphics_DirectWrite",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
+    "Win32_System_Com",
 ] }
 
 [workspace.lints.rust]
@@ -75,3 +77,9 @@ unsafe_op_in_unsafe_fn = "warn"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

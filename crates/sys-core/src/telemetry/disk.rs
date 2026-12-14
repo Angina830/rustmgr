@@ -89,53 +89,86 @@ pub struct DiskTelemetry {
 /// Refresh logical volume free-space queries every N ticks (free space changes slowly).
 const VOLUME_REFRESH_STRIDE: u32 = 5;
 
-/// Stateful PDH disk performance collector using locale-independent English counter names.
-pub struct DiskCollector {
-    query: PDH_HQUERY,
+/// Owned PDH query handle closed automatically on drop.
+pub(crate) struct OwnedPdhQuery(PDH_HQUERY);
+
+// SAFETY: Opaque PDH query handle has no thread affinity once transferred exclusively
+// to the single owning collector thread that performs `PdhCollectQueryData`.
+unsafe impl Send for OwnedPdhQuery {}
+
+impl OwnedPdhQuery {
+    pub(crate) fn open() -> Option<Self> {
+        let mut query: PDH_HQUERY = null_mut();
+        // SAFETY: Standard PDH query open.
+        if unsafe { PdhOpenQueryW(null(), 0, &mut query) } == ERROR_SUCCESS && !query.is_null() {
+            Some(Self(query))
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn raw(&self) -> PDH_HQUERY {
+        self.0
+    }
+}
+
+impl Drop for OwnedPdhQuery {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: Closes owned PDH query handle once.
+            unsafe {
+                PdhCloseQuery(self.0);
+            }
+            self.0 = null_mut();
+        }
+    }
+}
+
+/// Primed PDH query and physical disk counters.
+pub(crate) struct DiskPdhQuery {
+    query: OwnedPdhQuery,
     active_counter: PDH_HCOUNTER,
     read_counter: PDH_HCOUNTER,
     write_counter: PDH_HCOUNTER,
     latency_counter: PDH_HCOUNTER,
     queue_counter: PDH_HCOUNTER,
     primed: bool,
-    pdh_scratch: Vec<u8>,
-    /// Static `(model, media_type)` cached once by physical disk index (`0`, `1`, ...).
-    disk_static_info: FxHashMap<u32, (String, String)>,
-    cached_volumes: Vec<LogicalVolumeInfo>,
-    ticks_until_volume_refresh: u32,
 }
 
-// SAFETY: `PDH_HQUERY` and `PDH_HCOUNTER` are opaque handles accessed exclusively from the
-// single owner (`&mut self`) on the poller thread.
-unsafe impl Send for DiskCollector {}
+// SAFETY: `PDH_HCOUNTER` handles belong exclusively to `query` (`OwnedPdhQuery: Send`).
+unsafe impl Send for DiskPdhQuery {}
 
-impl DiskCollector {
-    /// Initializes a PDH query with English `\PhysicalDisk(*)\...` counters.
-    ///
-    /// Gracefully degrades to a no-op PDH handle if Windows performance counters are disabled.
-    #[must_use]
-    pub fn new() -> Self {
-        let disk_static_info = query_static_physical_disk_info();
-        let mut query: PDH_HQUERY = null_mut();
-        // SAFETY: Standard PDH query open.
-        if unsafe { PdhOpenQueryW(null(), 0, &mut query) } != ERROR_SUCCESS {
-            debug!("PdhOpenQueryW failed for DiskCollector; continuing with volume-only data");
-            return Self::empty(disk_static_info);
-        }
+/// Background-initialized static disk metadata and PDH counters attached asynchronously.
+pub(crate) struct DiskDeferredData {
+    static_info: FxHashMap<u32, (String, String)>,
+    pdh: Option<DiskPdhQuery>,
+}
 
-        let active_counter = add_english_counter(query, r"\PhysicalDisk(*)\% Disk Time");
-        let read_counter = add_english_counter(query, r"\PhysicalDisk(*)\Disk Read Bytes/sec");
-        let write_counter = add_english_counter(query, r"\PhysicalDisk(*)\Disk Write Bytes/sec");
-        let latency_counter =
-            add_english_counter(query, r"\PhysicalDisk(*)\Avg. Disk sec/Transfer");
-        let queue_counter =
-            add_english_counter(query, r"\PhysicalDisk(*)\Current Disk Queue Length");
+/// Initializes static physical disk metadata and primes English `\PhysicalDisk(*)` PDH counters.
+pub(crate) fn init_disk_deferred() -> DiskDeferredData {
+    let static_info = query_static_physical_disk_info();
+    let Some(query) = OwnedPdhQuery::open() else {
+        debug!("PdhOpenQueryW failed for DiskCollector; continuing with volume-only data");
+        return DiskDeferredData {
+            static_info,
+            pdh: None,
+        };
+    };
 
-        // Prime rate counters so the next poll already has a baseline sample.
-        // SAFETY: `query` is an open PDH query handle.
-        let primed = unsafe { PdhCollectQueryData(query) } == ERROR_SUCCESS;
+    let raw = query.raw();
+    let active_counter = add_english_counter(raw, r"\PhysicalDisk(*)\% Disk Time");
+    let read_counter = add_english_counter(raw, r"\PhysicalDisk(*)\Disk Read Bytes/sec");
+    let write_counter = add_english_counter(raw, r"\PhysicalDisk(*)\Disk Write Bytes/sec");
+    let latency_counter = add_english_counter(raw, r"\PhysicalDisk(*)\Avg. Disk sec/Transfer");
+    let queue_counter = add_english_counter(raw, r"\PhysicalDisk(*)\Current Disk Queue Length");
 
-        Self {
+    // Prime rate counters so the next poll already has a baseline sample.
+    // SAFETY: `raw` is an open PDH query handle.
+    let primed = unsafe { PdhCollectQueryData(raw) } == ERROR_SUCCESS;
+
+    DiskDeferredData {
+        static_info,
+        pdh: Some(DiskPdhQuery {
             query,
             active_counter,
             read_counter,
@@ -143,27 +176,50 @@ impl DiskCollector {
             latency_counter,
             queue_counter,
             primed,
+        }),
+    }
+}
+
+/// Stateful PDH disk performance collector using locale-independent English counter names.
+pub struct DiskCollector {
+    pdh: Option<DiskPdhQuery>,
+    pdh_scratch: Vec<u8>,
+    /// Static `(model, media_type)` cached once by physical disk index (`0`, `1`, ...).
+    disk_static_info: FxHashMap<u32, (String, String)>,
+    cached_volumes: Vec<LogicalVolumeInfo>,
+    ticks_until_volume_refresh: u32,
+}
+
+impl DiskCollector {
+    /// Initializes a PDH query with English `\PhysicalDisk(*)\...` counters.
+    ///
+    /// Gracefully degrades to a no-op PDH handle if Windows performance counters are disabled.
+    #[must_use]
+    pub fn new() -> Self {
+        let mut collector = Self::new_deferred();
+        collector.attach_deferred(init_disk_deferred());
+        collector
+    }
+
+    /// Creates a non-blocking collector without initializing PDH or querying disk IOCTLs yet.
+    ///
+    /// Logical volume capacity/free-space collection works immediately; physical disk throughput
+    /// begins as soon as [`Self::attach_deferred`] supplies background-primed handles.
+    #[must_use]
+    pub fn new_deferred() -> Self {
+        Self {
+            pdh: None,
             pdh_scratch: Vec::with_capacity(16 * 1024),
-            disk_static_info,
+            disk_static_info: FxHashMap::default(),
             cached_volumes: Vec::new(),
             ticks_until_volume_refresh: 0,
         }
     }
 
-    fn empty(disk_static_info: FxHashMap<u32, (String, String)>) -> Self {
-        Self {
-            query: null_mut(),
-            active_counter: null_mut(),
-            read_counter: null_mut(),
-            write_counter: null_mut(),
-            latency_counter: null_mut(),
-            queue_counter: null_mut(),
-            primed: false,
-            pdh_scratch: Vec::new(),
-            disk_static_info,
-            cached_volumes: Vec::new(),
-            ticks_until_volume_refresh: 0,
-        }
+    /// Attaches background-initialized disk static info and PDH counters.
+    pub(crate) fn attach_deferred(&mut self, data: DiskDeferredData) {
+        self.disk_static_info = data.static_info;
+        self.pdh = data.pdh;
     }
 
     /// Forces the next [`Self::collect`] tick to refresh logical volume capacities immediately.
@@ -185,24 +241,24 @@ impl DiskCollector {
             ..DiskTelemetry::default()
         };
 
-        if self.query.is_null() {
+        let Some(pdh) = self.pdh.as_mut() else {
+            return out;
+        };
+
+        // SAFETY: `pdh.query` is a valid open PDH query handle.
+        if unsafe { PdhCollectQueryData(pdh.query.raw()) } != ERROR_SUCCESS {
+            return out;
+        }
+        if !pdh.primed {
+            pdh.primed = true;
             return out;
         }
 
-        // SAFETY: `self.query` is a valid open PDH query handle.
-        if unsafe { PdhCollectQueryData(self.query) } != ERROR_SUCCESS {
-            return out;
-        }
-        if !self.primed {
-            self.primed = true;
-            return out;
-        }
-
-        let active_map = read_pdh_array_with_buf(self.active_counter, &mut self.pdh_scratch);
-        let read_map = read_pdh_array_with_buf(self.read_counter, &mut self.pdh_scratch);
-        let write_map = read_pdh_array_with_buf(self.write_counter, &mut self.pdh_scratch);
-        let latency_map = read_pdh_array_with_buf(self.latency_counter, &mut self.pdh_scratch);
-        let queue_map = read_pdh_array_with_buf(self.queue_counter, &mut self.pdh_scratch);
+        let active_map = read_pdh_array_with_buf(pdh.active_counter, &mut self.pdh_scratch);
+        let read_map = read_pdh_array_with_buf(pdh.read_counter, &mut self.pdh_scratch);
+        let write_map = read_pdh_array_with_buf(pdh.write_counter, &mut self.pdh_scratch);
+        let latency_map = read_pdh_array_with_buf(pdh.latency_counter, &mut self.pdh_scratch);
+        let queue_map = read_pdh_array_with_buf(pdh.queue_counter, &mut self.pdh_scratch);
 
         let mut names: Vec<String> = active_map
             .keys()
@@ -258,18 +314,6 @@ impl DiskCollector {
 impl Default for DiskCollector {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-impl Drop for DiskCollector {
-    fn drop(&mut self) {
-        if !self.query.is_null() {
-            // SAFETY: Closes owned PDH query handle once.
-            unsafe {
-                PdhCloseQuery(self.query);
-            }
-            self.query = null_mut();
-        }
     }
 }
 

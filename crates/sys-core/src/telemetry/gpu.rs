@@ -1,7 +1,5 @@
 //! GPU telemetry: DXGI adapter & Dedicated/Shared VRAM + PDH 3D/Copy/Video/Compute engine usage.
 
-use std::ptr::{null, null_mut};
-
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use tracing::debug;
@@ -12,11 +10,9 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::core::Interface;
 use windows_sys::Win32::Foundation::ERROR_SUCCESS;
-use windows_sys::Win32::System::Performance::{
-    PDH_HCOUNTER, PDH_HQUERY, PdhCloseQuery, PdhCollectQueryData, PdhOpenQueryW,
-};
+use windows_sys::Win32::System::Performance::{PDH_HCOUNTER, PdhCollectQueryData};
 
-use crate::telemetry::disk::{add_english_counter, for_each_pdh_array_item};
+use crate::telemetry::disk::{OwnedPdhQuery, add_english_counter, for_each_pdh_array_item};
 use crate::win32::strings::from_wide_null;
 
 /// Recycle the wildcard `\GPU Engine(*)` PDH query periodically so Windows `pdh.dll`
@@ -66,16 +62,47 @@ pub struct GpuTelemetry {
     pub per_process_gpu_percent: FxHashMap<u32, f32>,
 }
 
-/// Stateful GPU collector combining cached DXGI memory budgets with locale-independent PDH GPU Engine counters.
-pub struct GpuCollector {
-    dxgi_factory: Option<IDXGIFactory1>,
-    cached_adapters: Vec<CachedDxgiAdapter>,
-    pdh_query: PDH_HQUERY,
+/// Primed PDH query for `\GPU Engine(*)` and `\GPU Adapter Memory(*)` counters.
+pub(crate) struct GpuPdhQuery {
+    query: OwnedPdhQuery,
     engine_counter: PDH_HCOUNTER,
     dedicated_mem_counter: PDH_HCOUNTER,
     shared_mem_counter: PDH_HCOUNTER,
     primed: bool,
-    ticks_since_pdh_open: u32,
+    ticks_since_open: u32,
+}
+
+// SAFETY: `PDH_HCOUNTER` handles belong exclusively to `query` (`OwnedPdhQuery: Send`).
+unsafe impl Send for GpuPdhQuery {}
+
+/// Opens and primes GPU PDH engine and adapter-memory counters.
+pub(crate) fn init_gpu_pdh() -> Option<GpuPdhQuery> {
+    let Some(query) = OwnedPdhQuery::open() else {
+        debug!("PdhOpenQueryW failed for GpuCollector; falling back to DXGI-only VRAM");
+        return None;
+    };
+    let raw = query.raw();
+    let engine_counter = add_english_counter(raw, r"\GPU Engine(*)\Utilization Percentage");
+    let dedicated_mem_counter = add_english_counter(raw, r"\GPU Adapter Memory(*)\Dedicated Usage");
+    let shared_mem_counter = add_english_counter(raw, r"\GPU Adapter Memory(*)\Shared Usage");
+
+    // SAFETY: Valid open PDH query handle.
+    let primed = unsafe { PdhCollectQueryData(raw) } == ERROR_SUCCESS;
+    Some(GpuPdhQuery {
+        query,
+        engine_counter,
+        dedicated_mem_counter,
+        shared_mem_counter,
+        primed,
+        ticks_since_open: 0,
+    })
+}
+
+/// Stateful GPU collector combining cached DXGI memory budgets with locale-independent PDH GPU Engine counters.
+pub struct GpuCollector {
+    dxgi_factory: Option<IDXGIFactory1>,
+    cached_adapters: Vec<CachedDxgiAdapter>,
+    pdh: Option<GpuPdhQuery>,
     pdh_scratch: Vec<u8>,
 }
 
@@ -86,57 +113,33 @@ impl GpuCollector {
     /// Initializes cached DXGI adapters and GPU PDH counters; gracefully degrades if unavailable.
     #[must_use]
     pub fn new() -> Self {
-        let mut this = Self {
-            dxgi_factory: None,
-            cached_adapters: Vec::new(),
-            pdh_query: null_mut(),
-            engine_counter: null_mut(),
-            dedicated_mem_counter: null_mut(),
-            shared_mem_counter: null_mut(),
-            primed: false,
-            ticks_since_pdh_open: 0,
-            pdh_scratch: Vec::with_capacity(64 * 1024),
-        };
+        let mut this = Self::new_deferred();
         this.refresh_dxgi_adapters();
-        this.open_pdh_query();
+        this.pdh = init_gpu_pdh();
         this
     }
 
-    fn close_pdh_query(&mut self) {
-        if !self.pdh_query.is_null() {
-            // SAFETY: Closes owned PDH query handle once.
-            unsafe {
-                PdhCloseQuery(self.pdh_query);
-            }
-            self.pdh_query = null_mut();
-            self.engine_counter = null_mut();
-            self.dedicated_mem_counter = null_mut();
-            self.shared_mem_counter = null_mut();
-            self.primed = false;
+    /// Creates a non-blocking GPU collector deferring DXGI enumeration to the first `collect()`
+    /// call and waiting for [`Self::attach_pdh`] before reading per-engine PDH utilization.
+    #[must_use]
+    pub fn new_deferred() -> Self {
+        Self {
+            dxgi_factory: None,
+            cached_adapters: Vec::new(),
+            pdh: None,
+            pdh_scratch: Vec::with_capacity(64 * 1024),
         }
     }
 
-    fn open_pdh_query(&mut self) {
-        self.close_pdh_query();
-        let mut query: PDH_HQUERY = null_mut();
-        // SAFETY: Standard PDH query initialization.
-        if unsafe { PdhOpenQueryW(null(), 0, &mut query) } != ERROR_SUCCESS {
-            debug!("PdhOpenQueryW failed for GpuCollector; falling back to DXGI-only VRAM");
-            return;
-        }
-        let engine_counter = add_english_counter(query, r"\GPU Engine(*)\Utilization Percentage");
-        let dedicated_mem_counter =
-            add_english_counter(query, r"\GPU Adapter Memory(*)\Dedicated Usage");
-        let shared_mem_counter = add_english_counter(query, r"\GPU Adapter Memory(*)\Shared Usage");
+    /// Attaches background-primed GPU PDH counters.
+    pub(crate) fn attach_pdh(&mut self, pdh: GpuPdhQuery) {
+        self.pdh = Some(pdh);
+    }
 
-        // SAFETY: Valid open PDH query handle.
-        let primed = unsafe { PdhCollectQueryData(query) } == ERROR_SUCCESS;
-        self.pdh_query = query;
-        self.engine_counter = engine_counter;
-        self.dedicated_mem_counter = dedicated_mem_counter;
-        self.shared_mem_counter = shared_mem_counter;
-        self.primed = primed;
-        self.ticks_since_pdh_open = 0;
+    fn recycle_pdh_query(&mut self) {
+        // Drop old handle BEFORE opening replacement so `pdh.dll` frees exited process descriptors.
+        self.pdh = None;
+        self.pdh = init_gpu_pdh();
     }
 
     fn refresh_dxgi_adapters(&mut self) {
@@ -214,36 +217,38 @@ impl GpuCollector {
 
         let mut acc = GpuPdhAccumulator::default();
 
-        if !self.pdh_query.is_null() {
+        let mut recycle_needed = false;
+        if let Some(pdh) = self.pdh.as_mut() {
             // SAFETY: Valid open PDH query handle.
-            let ok = unsafe { PdhCollectQueryData(self.pdh_query) } == ERROR_SUCCESS;
-            if ok && self.primed {
-                for_each_pdh_array_item(self.engine_counter, &mut self.pdh_scratch, |inst, val| {
+            let ok = unsafe { PdhCollectQueryData(pdh.query.raw()) } == ERROR_SUCCESS;
+            if ok && pdh.primed {
+                for_each_pdh_array_item(pdh.engine_counter, &mut self.pdh_scratch, |inst, val| {
                     acc.record_engine_sample(inst, val);
                 });
 
                 for_each_pdh_array_item(
-                    self.dedicated_mem_counter,
+                    pdh.dedicated_mem_counter,
                     &mut self.pdh_scratch,
                     |inst, val| {
                         acc.record_dedicated_memory(inst, val);
                     },
                 );
                 for_each_pdh_array_item(
-                    self.shared_mem_counter,
+                    pdh.shared_mem_counter,
                     &mut self.pdh_scratch,
                     |inst, val| {
                         acc.record_shared_memory(inst, val);
                     },
                 );
 
-                self.ticks_since_pdh_open = self.ticks_since_pdh_open.saturating_add(1);
-                if self.ticks_since_pdh_open >= GPU_PDH_RECYCLE_INTERVAL_TICKS {
-                    self.open_pdh_query();
-                }
+                pdh.ticks_since_open = pdh.ticks_since_open.saturating_add(1);
+                recycle_needed = pdh.ticks_since_open >= GPU_PDH_RECYCLE_INTERVAL_TICKS;
             } else if ok {
-                self.primed = true;
+                pdh.primed = true;
             }
+        }
+        if recycle_needed {
+            self.recycle_pdh_query();
         }
 
         acc.finish(adapters)
@@ -340,12 +345,6 @@ impl GpuPdhAccumulator {
 impl Default for GpuCollector {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-impl Drop for GpuCollector {
-    fn drop(&mut self) {
-        self.close_pdh_query();
     }
 }
 

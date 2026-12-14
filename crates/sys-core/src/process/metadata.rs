@@ -227,10 +227,14 @@ impl ProcessMetadataCache {
         let worker = thread::Builder::new()
             .name("rustmgr-metadata".to_string())
             .spawn(move || {
-                // Initialize STA COM on this worker thread for `SHGetFileInfoW`.
-                // SAFETY: Paired with `CoUninitialize` before thread exit if succeeded.
-                let com_hr = unsafe { CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32) };
-                let com_ok = com_hr >= 0;
+                // Only initialize STA COM when this worker extracts shell icons eagerly;
+                // lazy icon extraction runs on `GlobalLazyIconCache`'s dedicated STA thread.
+                let com_ok = if !lazy_icons {
+                    // SAFETY: Paired with `CoUninitialize` before thread exit if succeeded.
+                    unsafe { CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32) >= 0 }
+                } else {
+                    false
+                };
 
                 while !shutdown_worker.load(Ordering::Acquire) {
                     // Always prioritize on-demand visible icon requests ahead of bulk metadata.
