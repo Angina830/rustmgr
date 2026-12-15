@@ -10,6 +10,8 @@ English | [Installation](#installation) | [Comparison](#why-rustmgr) | [Benchmar
 A fast, GPU-rendered Task Manager alternative for Windows, written in Rust with [GPUI](https://www.gpui.rs/).
 Process data comes straight from `NtQuerySystemInformation`, is collected on background threads, and reaches the UI as immutable snapshots, so the interface never blocks on system calls.
 
+https://github.com/user-attachments/assets/b8c18c74-f562-42b0-a009-33f29c4b10b5
+
 > **Status: all 7 roadmap phases shipped (`7 / 7`).** Core Task Manager, Deep Process Inspector with Virtual Memory Map & `.dmp` minidumps (Phases 3 & 6), reversible IFEO `taskmgr.exe` replacement + hardened `rustmgr-svc` helper service (Phase 4), RAM optimization / Eco 1 FPS charts / High-DPI & multi-GPU hardening, and NSIS/Scoop/WinGet release packaging (Phase 6) are complete (see [ROADMAP.md](ROADMAP.md)).
 >
 > **AI Disclosure:** This project was built with heavy assistance from AI coding agents (code generation, Win32/GPUI UI layout, refactoring, and benchmark scripts) under human direction, live testing, and strict automated checks (`cargo test`, `cargo clippy -D warnings`).
