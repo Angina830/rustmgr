@@ -5,11 +5,12 @@ use gpui::{Context, Entity, SharedString, Window, prelude::*};
 use gpui_component::WindowExt as _;
 use gpui_component::input::{InputEvent, InputState};
 use rustc_hash::FxHashSet;
+use sys_core::inspector::handles::enumerate_process_handles_cancellable;
 use sys_core::inspector::{
-    ModuleInfo, SignatureStatus, enumerate_process_handles, enumerate_process_modules,
-    enumerate_process_sockets, enumerate_process_threads, find_file_lockers, find_sockets_by_port,
-    global_signature_cache, inspect_memory_map, inspect_peb, inspect_token, parse_port_query,
-    resume_thread, suspend_thread, terminate_thread,
+    ModuleInfo, SignatureStatus, enumerate_process_modules, enumerate_process_sockets,
+    enumerate_process_threads, find_file_lockers, find_sockets_by_port, global_signature_cache,
+    inspect_memory_map, inspect_peb, inspect_token, parse_port_query, resume_thread,
+    suspend_thread, terminate_thread,
 };
 use sys_core::process::{is_windows_explorer, kill_process, process_group_key, restart_explorer};
 use sys_core::service_ipc::ServiceClient;
@@ -411,17 +412,25 @@ impl RustMgrApp {
     }
 
     pub(super) fn load_inspector_handles(&mut self, pid: u32, cx: &mut Context<Self>) {
-        let req_gen = self.inspector.next_handles_gen();
-        self.inspector.handles = LoadState::Loading;
+        let Some((req_gen, scan)) = self.inspector.begin_handle_scan() else {
+            return;
+        };
         cx.spawn(async move |this, cx| {
-            let res = cx
+            let Some(res) = cx
                 .background_executor()
-                .spawn(async move { enumerate_process_handles(pid) })
-                .await;
+                .spawn(async move {
+                    enumerate_process_handles_cancellable(pid, || scan.strong_count() == 0)
+                })
+                .await
+                .transpose()
+            else {
+                return;
+            };
             let _ = this.update(cx, |app, cx| {
                 if app.inspector.handles_gen != req_gen {
                     return;
                 }
+                app.inspector.handle_scan = None;
                 app.inspector.handles = map_sys_result(res);
                 cx.notify();
             });
@@ -489,8 +498,11 @@ impl RustMgrApp {
             self.prefs.save();
         }
         self.inspector.active_tab = InspectorTab::Handles;
-        // Force a fresh handle scan even when the target PID was already selected earlier.
-        self.inspector.handles = LoadState::Idle;
+        // Refresh cached results, but reuse a running scan. A target change cancels
+        // the old request in sync_inspector_for_selection.
+        if !matches!(self.inspector.handles, LoadState::Loading) {
+            self.inspector.handles = LoadState::Idle;
+        }
 
         let key = proc_info.key();
 

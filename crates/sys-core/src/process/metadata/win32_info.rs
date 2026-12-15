@@ -18,6 +18,23 @@ use crate::process::types::ProcessMetadata;
 use crate::win32::handle::OwnedHandle;
 use crate::win32::strings::{from_wide_null, from_wide_ptr, to_wide_null};
 
+fn open_for_query(pid: u32) -> Option<OwnedHandle> {
+    if matches!(pid, 0 | 4) {
+        return None;
+    }
+    // SAFETY: Read-only access for a short-lived metadata lookup.
+    OwnedHandle::new(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) })
+}
+
+/// Read both fields from the same process, even if Windows reuses the PID mid-query.
+/// A failed account lookup must not discard a readable image path, or vice versa.
+pub(super) fn query_process_identity(pid: u32) -> (Option<PathBuf>, Option<String>, Option<bool>) {
+    let process = open_for_query(pid);
+    let path = process.as_ref().and_then(exe_path_from_handle);
+    let (username, elevated) = account_from_handle(pid, process.as_ref());
+    (path, username, elevated)
+}
+
 /// Queries the Windows account username (e.g. `"zakur"` or `"SYSTEM"`) owning `pid`.
 #[must_use]
 pub fn query_process_username(pid: u32) -> Option<String> {
@@ -28,12 +45,14 @@ pub fn query_process_username(pid: u32) -> Option<String> {
 /// `pid` in a single `OpenProcessToken(TOKEN_QUERY)` pass.
 #[must_use]
 pub fn query_process_account_info(pid: u32) -> (Option<String>, Option<bool>) {
+    account_from_handle(pid, open_for_query(pid).as_ref())
+}
+
+fn account_from_handle(pid: u32, process: Option<&OwnedHandle>) -> (Option<String>, Option<bool>) {
     if pid == 0 || pid == 4 {
         return (Some("SYSTEM".to_string()), Some(true));
     }
-    // SAFETY: Limited read-only process handle.
-    let raw_proc = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
-    let Some(proc_handle) = OwnedHandle::new(raw_proc) else {
+    let Some(proc_handle) = process else {
         return (None, None);
     };
 
@@ -129,13 +148,10 @@ pub fn query_process_account_info(pid: u32) -> (Option<String>, Option<bool>) {
 /// Queries the full Win32 executable path of `pid` using `PROCESS_QUERY_LIMITED_INFORMATION`.
 #[must_use]
 pub fn query_process_exe_path(pid: u32) -> Option<PathBuf> {
-    if pid == 0 || pid == 4 {
-        return None;
-    }
-    // SAFETY: `OpenProcess` with `PROCESS_QUERY_LIMITED_INFORMATION` is read-only.
-    let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
-    let handle = OwnedHandle::new(raw)?;
+    exe_path_from_handle(&open_for_query(pid)?)
+}
 
+fn exe_path_from_handle(handle: &OwnedHandle) -> Option<PathBuf> {
     let mut buf = vec![0u16; 1024];
     let mut len = buf.len() as u32;
     // SAFETY: `buf` is valid writable UTF-16 memory of `len` elements.

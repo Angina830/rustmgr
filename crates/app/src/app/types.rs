@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use rustc_hash::FxHashMap;
 use sys_core::ifeo::IfeoStatus;
@@ -178,6 +178,8 @@ pub struct InspectorState {
     pub modules_gen: u64,
     pub sockets_gen: u64,
     pub handles_gen: u64,
+    /// Only the current request owns a strong reference. Dropping it cancels the worker.
+    pub(super) handle_scan: Option<Arc<()>>,
     pub memory_gen: u64,
     pub peb: LoadState<PebInfo>,
     pub token: LoadState<TokenInfo>,
@@ -202,7 +204,7 @@ impl InspectorState {
         self.threads_gen = self.threads_gen.wrapping_add(1);
         self.modules_gen = self.modules_gen.wrapping_add(1);
         self.sockets_gen = self.sockets_gen.wrapping_add(1);
-        self.handles_gen = self.handles_gen.wrapping_add(1);
+        self.release_handles();
         self.memory_gen = self.memory_gen.wrapping_add(1);
         self.target_key = key;
         self.peb = LoadState::Idle;
@@ -212,7 +214,6 @@ impl InspectorState {
         self.modules = LoadState::Idle;
         self.modules_sig_verifying = false;
         self.sockets = LoadState::Idle;
-        self.handles = LoadState::Idle;
         self.memory_map = LoadState::Idle;
         self.env_expanded = false;
         self.privs_expanded = false;
@@ -225,14 +226,13 @@ impl InspectorState {
         self.threads_gen = self.threads_gen.wrapping_add(1);
         self.modules_gen = self.modules_gen.wrapping_add(1);
         self.sockets_gen = self.sockets_gen.wrapping_add(1);
-        self.handles_gen = self.handles_gen.wrapping_add(1);
+        self.release_handles();
         self.memory_gen = self.memory_gen.wrapping_add(1);
         self.threads = LoadState::Idle;
         self.prev_thread_sample = None;
         self.modules = LoadState::Idle;
         self.modules_sig_verifying = false;
         self.sockets = LoadState::Idle;
-        self.handles = LoadState::Idle;
         self.memory_map = LoadState::Idle;
     }
 
@@ -258,7 +258,7 @@ impl InspectorState {
 
     /// Releases the Handles payload when switching away from the Handles tab.
     pub fn release_handles(&mut self) {
-        self.handles_gen = self.handles_gen.wrapping_add(1);
+        self.next_handles_gen();
         self.handles = LoadState::Idle;
     }
 
@@ -300,8 +300,19 @@ impl InspectorState {
     }
 
     pub fn next_handles_gen(&mut self) -> u64 {
+        self.handle_scan = None;
         self.handles_gen = self.handles_gen.wrapping_add(1);
         self.handles_gen
+    }
+
+    pub(super) fn begin_handle_scan(&mut self) -> Option<(u64, Weak<()>)> {
+        if matches!(self.handles, LoadState::Loading) {
+            return None;
+        }
+        let generation = self.next_handles_gen();
+        self.handles = LoadState::Loading;
+        let owner = self.handle_scan.insert(Arc::new(()));
+        Some((generation, Arc::downgrade(owner)))
     }
 
     pub fn next_memory_gen(&mut self) -> u64 {

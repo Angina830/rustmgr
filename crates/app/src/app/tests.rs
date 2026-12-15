@@ -141,6 +141,25 @@ fn perf_frame_interval_and_footer_uptime_adapt_to_view_and_width() {
 }
 
 #[test]
+fn handle_scan_coalesces_refreshes_and_stops_when_invalidated() {
+    let mut state = InspectorState::default();
+    let (first, scan) = state.begin_handle_scan().unwrap();
+    assert!(state.begin_handle_scan().is_none());
+    assert_eq!(state.handles_gen, first);
+    state.release_threads();
+    assert!(scan.upgrade().is_some());
+    state.release_handles();
+    assert!(scan.upgrade().is_none());
+    let (second, scan) = state.begin_handle_scan().unwrap();
+    assert_ne!(first, second);
+    state.reset_for_target(None);
+    assert!(scan.upgrade().is_none());
+    let (_, scan) = state.begin_handle_scan().unwrap();
+    state.release_all_payloads();
+    assert!(scan.upgrade().is_none());
+}
+
+#[test]
 fn inspector_state_per_tab_generations_stay_isolated_and_reset_together() {
     let mut st = InspectorState {
         active_tab: InspectorTab::Handles,

@@ -3,7 +3,7 @@
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, RECT};
@@ -34,9 +34,10 @@ use crate::win32::strings::from_unicode_string;
 const THREAD_STATE_WAITING: u32 = 5;
 /// Wait reason 5 (`Suspended`) in Windows kernel `KWAIT_REASON`.
 const WAIT_REASON_SUSPENDED: u32 = 5;
-/// Refresh EcoQoS (`NtQueryInformationProcess`) for 1/N of existing processes per tick
-/// to avoid ~400 `OpenProcess` + `CloseHandle` kernel round-trips every single second.
+/// Refresh one group of cached EcoQoS states at most once per second. Fast CPU
+/// and I/O sampling must not multiply OpenProcess calls for this slow-changing flag.
 const ECO_REFRESH_STRIDE: u64 = 4;
+const ECO_BATCH_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Determines whether `pid` should re-query EcoQoS on `tick`.
 ///
@@ -65,7 +66,8 @@ pub struct ProcessCollector {
     prev_samples: FxHashMap<ProcessKey, PrevProcessSample>,
     eco_cache: FxHashMap<ProcessKey, bool>,
     name_intern: FxHashMap<Box<str>, Arc<str>>,
-    collect_tick: u64,
+    eco_batch: u64,
+    last_eco_batch: Option<Instant>,
     metadata_cache: ProcessMetadataCache,
     system_root_lower: String,
 }
@@ -86,7 +88,8 @@ impl ProcessCollector {
             prev_samples: FxHashMap::default(),
             eco_cache: FxHashMap::default(),
             name_intern: FxHashMap::default(),
-            collect_tick: 0,
+            eco_batch: 0,
+            last_eco_batch: None,
             metadata_cache: ProcessMetadataCache::new(),
             system_root_lower,
         }
@@ -96,6 +99,19 @@ impl ProcessCollector {
     /// (called on explicit `refresh_now()` after user actions like toggling Efficiency Mode).
     pub fn invalidate_eco_cache(&mut self) {
         self.eco_cache.clear();
+        self.last_eco_batch = None;
+    }
+
+    fn due_eco_batch(&mut self, now: Instant) -> Option<u64> {
+        // The first sample (including after a manual refresh) reads all cache misses.
+        let last = self.last_eco_batch.get_or_insert(now);
+        if now.duration_since(*last) < ECO_BATCH_INTERVAL {
+            return None;
+        }
+        *last = now;
+        let batch = self.eco_batch;
+        self.eco_batch = batch.wrapping_add(1);
+        Some(batch)
     }
 
     /// Releases the NTAPI query buffer, clears interned process names, and trims metadata
@@ -133,8 +149,7 @@ impl ProcessCollector {
         let elapsed_100ns = elapsed_secs * 10_000_000.0;
 
         let visible_window_pids = collect_visible_window_pids();
-        let tick = self.collect_tick;
-        self.collect_tick = self.collect_tick.wrapping_add(1);
+        let eco_batch = self.due_eco_batch(now);
 
         let mut processes = Vec::with_capacity(self.prev_samples.len().max(128));
         let mut cycle_deltas: Vec<u64> = Vec::with_capacity(self.prev_samples.len().max(128));
@@ -238,7 +253,11 @@ impl ProcessCollector {
                 ProcessStatus::Suspended
             } else if pid > 4 {
                 let is_eco = match self.eco_cache.get(&key) {
-                    Some(&cached) if !should_refresh_eco(pid, tick) => cached,
+                    Some(&cached)
+                        if !eco_batch.is_some_and(|batch| should_refresh_eco(pid, batch)) =>
+                    {
+                        cached
+                    }
                     _ => is_efficiency_mode_enabled(pid),
                 };
                 next_eco.insert(key, is_eco);
@@ -684,6 +703,30 @@ mod tests {
                 proc.name
             );
         }
+    }
+
+    #[test]
+    fn fast_polling_limits_cached_eco_queries_but_manual_refresh_bypasses_cache() {
+        let mut collector = ProcessCollector::new();
+        let start = Instant::now();
+        let batches: Vec<_> = (0..=16)
+            .filter_map(|i| collector.due_eco_batch(start + Duration::from_millis(i * 250)))
+            .collect();
+        assert_eq!(batches, [0, 1, 2, 3]);
+        // A long pause must not queue a burst of catch-up batches.
+        let resumed = start + Duration::from_secs(60);
+        assert_eq!(collector.due_eco_batch(resumed), Some(4));
+        assert_eq!(collector.due_eco_batch(resumed), None);
+        collector.eco_cache.insert(
+            ProcessKey {
+                pid: 8,
+                create_time_100ns: 1,
+            },
+            true,
+        );
+        collector.invalidate_eco_cache();
+        assert!(collector.eco_cache.is_empty());
+        assert_eq!(collector.due_eco_batch(resumed + ECO_BATCH_INTERVAL), None);
     }
 
     #[test]

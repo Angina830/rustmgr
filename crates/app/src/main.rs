@@ -239,7 +239,7 @@ fn main() {
 
     // Kick off non-blocking background telemetry collection BEFORE `Application::new()` so initial
     // process/CPU/memory sampling runs concurrently with DirectX/DirectWrite initialization.
-    let early = EarlyStartupHandles::spawn(prefs.poll_interval_ms);
+    let early = EarlyStartupHandles::spawn(&prefs, initial_tab);
 
     Application::new()
         .with_assets(AppAssets)

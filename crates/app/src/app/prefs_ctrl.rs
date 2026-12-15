@@ -53,16 +53,28 @@ pub(crate) fn collector_demand_for_state(
     }
 }
 
+pub(super) fn demand_for_prefs(
+    prefs: &AppPreferences,
+    active_tab: ActiveTab,
+    minimized: bool,
+) -> CollectorDemand {
+    collector_demand_for_state(
+        minimized,
+        active_tab,
+        prefs.split_view,
+        prefs.less_details,
+        prefs.visible_columns.gpu,
+    )
+}
+
 impl RustMgrApp {
     /// Returns the active visibility-gated [`CollectorDemand`] for this window.
     #[must_use]
     pub(crate) fn compute_collector_demand(&self) -> CollectorDemand {
-        collector_demand_for_state(
-            self.window_minimized_or_hidden,
+        demand_for_prefs(
+            &self.prefs,
             self.active_tab,
-            self.prefs.split_view,
-            self.prefs.less_details,
-            self.prefs.visible_columns.gpu,
+            self.window_minimized_or_hidden,
         )
     }
 

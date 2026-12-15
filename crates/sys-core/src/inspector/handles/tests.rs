@@ -14,6 +14,48 @@ use windows_sys::Win32::System::Pipes::{
 };
 
 #[test]
+fn only_duplicate_handles_that_need_more_information() {
+    assert!(needs_duplicate(None));
+    for kind in [
+        "Process",
+        "Thread",
+        "File",
+        "Key",
+        "Event",
+        "Mutant",
+        "Section",
+        "ALPC Port",
+    ] {
+        assert!(needs_duplicate(Some(kind)), "{kind}");
+    }
+    for kind in [
+        "EtwRegistration",
+        "IoCompletion",
+        "WaitCompletionPacket",
+        "TpWorkerFactory",
+    ] {
+        assert!(!needs_duplicate(Some(kind)), "{kind}");
+    }
+}
+
+#[test]
+fn cancelled_handle_scans_do_not_publish_partial_results() {
+    use std::cell::Cell;
+    let pid = std::process::id();
+    assert!(
+        enumerate_process_handles_cancellable(pid, || true)
+            .unwrap()
+            .is_none()
+    );
+    let checks = Cell::new(0);
+    let result = enumerate_process_handles_cancellable(pid, || {
+        checks.set(checks.get() + 1);
+        checks.get() >= 4
+    });
+    assert!(result.unwrap().is_none());
+}
+
+#[test]
 fn enumerates_own_process_handles_including_open_temp_file() {
     let tmp = std::env::temp_dir().join(format!(
         "rustmgr_handle_enum_test_{}.tmp",

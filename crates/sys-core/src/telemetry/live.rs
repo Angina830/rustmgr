@@ -562,7 +562,20 @@ impl TelemetryPoller {
     /// Convenience constructor starting a background poller backed by a non-blocking
     /// [`LiveSystemCollector::new_fast`] built entirely on the background thread.
     pub fn start_live(config: PollerConfig) -> Result<Self> {
-        Self::start_with_factory(LiveSystemCollector::new_fast, config)
+        Self::start_live_with_demand(config, CollectorDemand::default())
+    }
+
+    /// Apply visibility before the first sample. The poller takes that sample before
+    /// reading control messages, so a later set_demand cannot prevent eager PDH setup.
+    pub fn start_live_with_demand(config: PollerConfig, demand: CollectorDemand) -> Result<Self> {
+        Self::start_with_factory(
+            move || {
+                let mut collector = LiveSystemCollector::new_fast();
+                collector.on_demand_changed(demand);
+                collector
+            },
+            config,
+        )
     }
 }
 
@@ -571,6 +584,32 @@ mod tests {
     use super::*;
     use std::thread;
     use std::time::Duration;
+
+    #[test]
+    fn initial_demand_applies_before_first_snapshot() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let poller = TelemetryPoller::start_live_with_demand(
+            PollerConfig {
+                interval: Duration::from_secs(60),
+                warmup_interval: None,
+                start_paused: false,
+                on_snapshot: Some(Arc::new(move || {
+                    let _ = tx.send(());
+                })),
+            },
+            CollectorDemand::performance(),
+        )
+        .unwrap();
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let first = poller.snapshot();
+        assert_eq!(first.sequence, 1);
+        assert_eq!(first.history.cpu_total.len(), 1);
+        poller.set_demand(CollectorDemand::processes_default(false, false));
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let next = poller.snapshot();
+        assert_eq!(next.sequence, 2);
+        assert!(next.history.cpu_total.is_empty());
+    }
 
     #[test]
     fn live_poller_collects_full_system_snapshot_and_updates_history() {

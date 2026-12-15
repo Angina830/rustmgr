@@ -24,7 +24,7 @@ Workspace crates: `crates/sys-core` (zero-GUI Win32/NTAPI core), `crates/service
   - `strings.rs` — UTF-16 helpers & `DosDeviceMapper` (`\Device\HarddiskVolumeN` -> drive letters).
   - `tray.rs` — Win32 notification-area tray icon + popup menu controller over `flume` channel.
 - `src/telemetry/` — live hardware metrics:
-  - `live.rs` — orchestrates collectors and updates 60 s rolling history buffers.
+  - `live.rs` — applies initial `CollectorDemand` before the first poll, orchestrates collectors and updates 60 s rolling history buffers.
   - `ring_buffer.rs` — fixed-capacity `RingBuffer<f32>` history storage.
   - `cpu.rs` — total & per-logical-core usage, kernel/user/DPC/IRQ, clock, uptime, handle/thread totals.
   - `memory.rs` — physical RAM, commit, standby/cached/free (`SystemMemoryListInformation`), paged/non-paged pools.
@@ -33,12 +33,12 @@ Workspace crates: `crates/sys-core` (zero-GUI Win32/NTAPI core), `crates/service
   - `gpu.rs` — DXGI adapters (distinct-LUID deduplication, VRAM) + PDH GPU engines + per-PID GPU%.
 - `src/process/` — process collection, search, sorting, metadata, and control:
   - `types.rs` — `ProcessInfo` (`Arc<str>` name & interned username), `ProcessKey`, `ProcessCategory`, `ProcessStatus`, `ProcessPriority`, `IconImage`.
-  - `collector.rs` — single-syscall `NtQuerySystemInformation(SystemProcessInformation)` + cycle-time CPU & disk I/O deltas + idle shrink.
+  - `collector.rs` — `SystemProcessInformation`, cycle-time CPU & disk I/O deltas, staggered EcoQoS checks (one cached group per second at most), idle shrink.
   - `view.rs` — flat, grouped (`Apps`/`Background`/`Windows`), and PPID-tree builders.
   - `search.rs` — fuzzy search (`nucleo-matcher`) over name, PID, description, path.
   - `metadata/` — async `ProcessMetadataCache` & bounded lazy `GlobalLazyIconCache`:
     - `mod.rs` — cache structs, bounded LRU icon store (`MAX_CACHED_ICONS = 64`), global lazy icon service.
-    - `win32_info.rs` — process username, token elevation, exe path, file version info.
+    - `win32_info.rs` — shares one short-lived process handle for path, username and elevation queries. Also reads file version info.
     - `shell_icon.rs` — COM-free small-icon RGBA extraction (`PrivateExtractIconsW`).
     - `tests.rs` — metadata & lazy icon unit tests.
   - `actions/` — process control & shell operations:
@@ -57,7 +57,7 @@ Workspace crates: `crates/sys-core` (zero-GUI Win32/NTAPI core), `crates/service
   - `handles/` — `NtQueryObject`-safe handle enumeration & lock scan:
     - `mod.rs` — `HandleInfo`, `HandleScanResult`, `FileLockerInfo`, type-index cache.
     - `object_name.rs` — timeout-isolated `NtQueryObject` workers + `CancelSynchronousIo` hang guard.
-    - `enumerate.rs` — single-pass filtered `SystemExtendedHandleInformation` scanner per PID.
+    - `enumerate.rs` — cancellable per-PID `SystemExtendedHandleInformation` scan, duplicating only handles that need additional queries.
     - `file_locks.rs` — Restart Manager + NT handle scan ("Who locks this file?") + 8.3/NT-to-DOS matching.
     - `tests.rs` — handle & file-lock unit tests.
 - `src/ifeo/` — HKLM IFEO `taskmgr.exe` replacement & recovery:
@@ -105,7 +105,7 @@ Workspace crates: `crates/sys-core` (zero-GUI Win32/NTAPI core), `crates/service
   - `animation.rs` — `ScrollTarget`, `SmoothScrollState`, `ScalarAnim`, snapshot diff/flashes, frame pacing, smooth wheel math.
   - `tray.rs` — `format_tray_tooltip`, Win32 tray menu sync, direct `flume::recv_async()` event loop.
   - `prefs_ctrl.rs` — sorting, filters, columns, `compute_collector_demand` / `sync_collector_demand`, tab-switch cache & working-set reclamation.
-  - `inspector_ctrl.rs` — async per-tab inspector loaders, module signature verify, thread actions, File Lock Finder scan/kill.
+  - `inspector_ctrl.rs` — async loaders, coalesced handle scans cancelled on invalidation, module signature checks, thread actions, File Lock Finder scan/kill.
   - `process_actions.rs` — toasts, kill/kill-tree/suspend/Eco/priority/affinity/restart/dump/properties/VirusTotal/Run Task dialogs.
   - `extra_actions.rs` — Startup toggle, Service start/stop/restart, jump-to-details, CSV/JSON table export.
   - `system_integration.rs` — UAC elevation, IFEO enable/disable, `rustmgr-svc` SCM actions, transparent `retry_via_service`.

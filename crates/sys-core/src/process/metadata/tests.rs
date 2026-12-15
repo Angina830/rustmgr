@@ -2,6 +2,24 @@ use super::*;
 use std::time::{Duration, Instant};
 
 #[test]
+fn shared_process_query_preserves_identity_and_special_pids() {
+    let pid = std::process::id();
+    let (path, user, elevated) = win32_info::query_process_identity(pid);
+    assert_eq!(path, query_process_exe_path(pid));
+    assert_eq!((user, elevated), query_process_account_info(pid));
+    for pid in [0, 4] {
+        assert_eq!(
+            win32_info::query_process_identity(pid),
+            (None, Some("SYSTEM".into()), Some(true))
+        );
+    }
+    assert_eq!(
+        win32_info::query_process_identity(u32::MAX),
+        (None, None, None)
+    );
+}
+
+#[test]
 fn resolves_current_process_exe_path_and_system_exe_metadata() {
     let own_pid = std::process::id();
     let path = query_process_exe_path(own_pid).expect("own exe path must be queryable");

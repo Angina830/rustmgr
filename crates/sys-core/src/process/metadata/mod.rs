@@ -720,8 +720,7 @@ pub(super) fn resolve_and_store(
     key: ProcessKey,
     lazy_icons: bool,
 ) -> Arc<ProcessMetadata> {
-    let exe_path = query_process_exe_path(key.pid);
-    let (username, elevated) = query_process_account_info(key.pid);
+    let (exe_path, username, elevated) = win32_info::query_process_identity(key.pid);
 
     if let Some(path) = &exe_path {
         let path_key = normalize_exe_path_key(path);

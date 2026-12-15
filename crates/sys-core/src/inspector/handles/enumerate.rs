@@ -154,14 +154,55 @@ pub fn count_process_handles_by_type(pid: u32) -> Result<Vec<(String, usize)>> {
 /// Enumerates open handles for `pid` using `NtQuerySystemInformation(SystemExtendedHandleInformation)`
 /// with hang-proof bounded timeouts on `NtQueryObject(ObjectNameInformation)`.
 pub fn enumerate_process_handles(pid: u32) -> Result<HandleScanResult> {
+    enumerate_process_handles_cancellable(pid, || false)
+        .map(|scan| scan.expect("unconditional scan cannot be cancelled"))
+}
+
+pub(super) fn needs_object_name(kind: &str) -> bool {
+    matches!(
+        kind,
+        "File"
+            | "Key"
+            | "Mutant"
+            | "Event"
+            | "Section"
+            | "Semaphore"
+            | "Directory"
+            | "SymbolicLink"
+            | "ALPC Port"
+            | "Job"
+            | "Desktop"
+            | "WindowStation"
+    )
+}
+
+pub(super) fn needs_duplicate(kind: Option<&str>) -> bool {
+    match kind {
+        None | Some("Process" | "Thread") => true,
+        Some(kind) => needs_object_name(kind),
+    }
+}
+
+/// Returns `None` if the caller loses interest. Check between entries so an
+/// in-flight name query retains its existing ownership and timeout guarantees.
+pub fn enumerate_process_handles_cancellable(
+    pid: u32,
+    cancelled: impl Fn() -> bool,
+) -> Result<Option<HandleScanResult>> {
+    if cancelled() {
+        return Ok(None);
+    }
     ensure_type_index_cache_populated();
     let pid_usize = pid as usize;
     let (_total_system_handles, mut pid_entries) =
         query_system_handles_filtered(|e| e.unique_process_id == pid_usize)?;
     let total_handles = pid_entries.len();
 
+    if cancelled() {
+        return Ok(None);
+    }
     if total_handles == 0 {
-        return Ok(HandleScanResult::default());
+        return Ok(Some(HandleScanResult::default()));
     }
 
     // Prioritize high-value object types (`File`, `Key`, named IPC/sync objects) BEFORE applying
@@ -207,6 +248,9 @@ pub fn enumerate_process_handles(pid: u32) -> Result<HandleScanResult> {
     let mut truncated = false;
 
     for (idx, entry) in pid_entries.into_iter().enumerate() {
+        if cancelled() {
+            return Ok(None);
+        }
         if idx >= MAX_DISPLAY_HANDLES {
             truncated = true;
             break;
@@ -220,7 +264,9 @@ pub fn enumerate_process_handles(pid: u32) -> Result<HandleScanResult> {
         let mut name: Option<String> = None;
         let mut timed_out = false;
 
+        // Type, access mask and handle value are already present in the snapshot.
         if let Some(ref src_proc) = proc_handle
+            && needs_duplicate(object_type.as_deref())
             && let Some(dup) = duplicate_from_process(src_proc.raw(), entry.handle_value)
         {
             if object_type.is_none()
@@ -243,21 +289,7 @@ pub fn enumerate_process_handles(pid: u32) -> Result<HandleScanResult> {
                 if target_tid != 0 {
                     name = Some(format!("TID {target_tid}"));
                 }
-            } else if matches!(
-                type_str,
-                "File"
-                    | "Key"
-                    | "Mutant"
-                    | "Event"
-                    | "Section"
-                    | "Semaphore"
-                    | "Directory"
-                    | "SymbolicLink"
-                    | "ALPC Port"
-                    | "Job"
-                    | "Desktop"
-                    | "WindowStation"
-            ) {
+            } else if needs_object_name(type_str) {
                 if entry.object != 0
                     && (timed_out_objects.contains(&entry.object)
                         || is_object_actively_stuck(entry.object))
@@ -315,13 +347,13 @@ pub fn enumerate_process_handles(pid: u32) -> Result<HandleScanResult> {
             .then_with(|| a.handle_value.cmp(&b.handle_value))
     });
 
-    Ok(HandleScanResult {
+    Ok(Some(HandleScanResult {
         handles,
         total_handles,
         access_denied,
         timed_out_count,
         truncated,
-    })
+    }))
 }
 
 pub(super) fn handle_sort_rank(h: &HandleInfo) -> u8 {

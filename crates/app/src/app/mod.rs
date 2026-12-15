@@ -284,17 +284,21 @@ pub(crate) struct EarlyStartupHandles {
 
 impl EarlyStartupHandles {
     /// Launches background telemetry collection in `< 1 ms` (without eager SCM/IFEO/COM probes).
-    pub(crate) fn spawn(poll_interval_ms: u64) -> Self {
-        let poll_ms = poll_interval_ms.clamp(250, 5000);
+    pub(crate) fn spawn(prefs: &AppPreferences, initial_tab: ActiveTab) -> Self {
+        let poll_ms = prefs.poll_interval_ms.clamp(250, 5000);
+        let demand = prefs_ctrl::demand_for_prefs(prefs, initial_tab, false);
         let (wake_tx, wake_rx) = flume::bounded::<()>(1);
-        let poller = TelemetryPoller::start_live(PollerConfig {
-            interval: Duration::from_millis(poll_ms),
-            warmup_interval: Some(Duration::from_millis(65)),
-            start_paused: false,
-            on_snapshot: Some(Arc::new(move || {
-                let _ = wake_tx.try_send(());
-            })),
-        })
+        let poller = TelemetryPoller::start_live_with_demand(
+            PollerConfig {
+                interval: Duration::from_millis(poll_ms),
+                warmup_interval: Some(Duration::from_millis(65)),
+                start_paused: false,
+                on_snapshot: Some(Arc::new(move || {
+                    let _ = wake_tx.try_send(());
+                })),
+            },
+            demand,
+        )
         .expect("failed to start live TelemetryPoller");
 
         Self { poller, wake_rx }
@@ -564,7 +568,6 @@ impl RustMgrApp {
             _subscriptions: vec![search_sub, extra_search_sub],
         };
 
-        app.sync_collector_demand();
         if initial_tab == ActiveTab::Startup {
             app.refresh_startup_entries(cx);
         } else if initial_tab == ActiveTab::Services {
